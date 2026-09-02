@@ -118,7 +118,7 @@ def _child_project_dirs(project_dir: Path) -> list[Path]:
     for child in project_dir.iterdir():
         if not child.is_dir() or child.name.startswith("."):
             continue
-        if child.name.lower() in {"source", "videos", "calibration", "pose", "pose-sync", "pose-3d", "kinematics"}:
+        if child.name.lower() in {"source", "videos", "calibration", "pose", "pose-sync", "pose-3d", "kinematics", "forcepose", "caliscope_workspace"}:
             continue
         if (child / "Config.toml").exists() or (child / "videos").exists() or list(child.glob("*.mp4")):
             children.append(child)

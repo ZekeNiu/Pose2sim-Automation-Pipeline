@@ -7,6 +7,11 @@
 !/assets/checkerboards/generated/.gitkeep
 
 # Runtime caches and logs
+/tools/forcepose/
+/tools/forcepose_downloads/
+/.forcepose_cache/
+/.playwright-cli/
+/output/playwright/
 __pycache__/
 *.py[cod]
 *.pyo

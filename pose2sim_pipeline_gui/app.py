@@ -28,6 +28,7 @@ from .environment import (
     update_pose2sim,
 )
 from .models import PipelineSettings
+from .forcepose_ui import ForcePosePanel
 from .paths import OUTPUTS_DIR, SPORTS3D_PYTHON, ensure_workspace
 from .project_state import ProjectStatus
 from .report import diagnostic_issue_lines, find_report_outputs, quality_diagnostics_for_project
@@ -129,6 +130,7 @@ class Pose2SimChineseApp(ctk.CTk):
         self.workspace: ProjectWorkspace | None = None
         self.project_status_info: ProjectStatus | None = None
         self.runner = PipelineRunner(SPORTS3D_PYTHON)
+        self.analysis_running = False
         self.update_button: ctk.CTkButton | None = None
         self.caliscope_repair_button: ctk.CTkButton | None = None
         self._build_ui()
@@ -288,6 +290,8 @@ class Pose2SimChineseApp(ctk.CTk):
             command=self.repair_caliscope_gui,
         )
         self.caliscope_repair_button.pack(side="left")
+        ctk.CTkButton(buttons, text="ForcePose 组件", width=125,
+                      command=lambda: self._open_forcepose()).pack(side="left", padx=(8, 0))
         self.environment_text = ctk.CTkTextbox(tab, height=480)
         self.environment_text.grid(row=3, column=0, sticky="nsew", padx=18, pady=12)
         self._step_nav(tab, "环境", 4)
@@ -821,14 +825,39 @@ class Pose2SimChineseApp(ctk.CTk):
     def _build_run_tab(self) -> None:
         tab = self.tabs.tab("运行")
         self._title(tab, "6. 运行与输出", 0)
-        buttons = ctk.CTkFrame(tab, fg_color="transparent")
-        buttons.grid(row=1, column=0, sticky="ew", padx=18, pady=8)
-        ctk.CTkButton(buttons, text="运行输出", command=self.run_pipeline).pack(side="left", padx=(0, 8))
+        self.run_mode = ctk.CTkSegmentedButton(tab, values=["动作分析", "受力估算"], command=self._change_run_mode)
+        self.run_mode.grid(row=1, column=0, sticky="w", padx=18, pady=8)
+        self.run_mode.set("动作分析")
+        self.analysis_frame = ctk.CTkFrame(tab, fg_color="transparent")
+        self.analysis_frame.grid(row=2, column=0, sticky="nsew")
+        self.analysis_frame.grid_columnconfigure(0, weight=1)
+        self.analysis_frame.grid_rowconfigure(1, weight=1)
+        buttons = ctk.CTkFrame(self.analysis_frame, fg_color="transparent")
+        buttons.grid(row=0, column=0, sticky="ew", padx=18, pady=8)
+        self.analysis_button = ctk.CTkButton(buttons, text="运行输出", command=self.run_pipeline)
+        self.analysis_button.pack(side="left", padx=(0, 8))
         ctk.CTkButton(buttons, text="打开输出目录", command=self.open_output_dir).pack(side="left")
-        self.run_text = ctk.CTkTextbox(tab)
-        self.run_text.grid(row=2, column=0, sticky="nsew", padx=18, pady=12)
+        self.run_text = ctk.CTkTextbox(self.analysis_frame)
+        self.run_text.grid(row=1, column=0, sticky="nsew", padx=18, pady=12)
+        self.forcepose_panel = ForcePosePanel(tab, self)
+        self.forcepose_panel.grid(row=2, column=0, sticky="nsew", padx=18)
+        self.forcepose_panel.grid_remove()
         self._step_nav(tab, "运行", 3)
         tab.grid_rowconfigure(2, weight=1)
+
+    def _change_run_mode(self, mode: str) -> None:
+        if mode == "受力估算":
+            self.analysis_frame.grid_remove()
+            self.forcepose_panel.grid()
+            self.forcepose_panel.refresh()
+        else:
+            self.forcepose_panel.grid_remove()
+            self.analysis_frame.grid()
+
+    def _open_forcepose(self) -> None:
+        self.tabs.set("运行")
+        self.run_mode.set("受力估算")
+        self._change_run_mode("受力估算")
 
     def _current_workspace(self) -> ProjectWorkspace:
         if self.workspace is None:
@@ -1822,6 +1851,9 @@ class Pose2SimChineseApp(ctk.CTk):
             return config
 
     def run_pipeline(self) -> None:
+        if self.analysis_running or self.forcepose_panel.busy:
+            messagebox.showinfo("正在处理", "请等待当前任务完成后再运行。")
+            return
         try:
             workspace = self._current_workspace()
             self._prepare_intrinsics_frames_for_pose2sim(workspace)
@@ -1889,9 +1921,29 @@ class Pose2SimChineseApp(ctk.CTk):
             self._log(f"运行输出结束，退出码 {result.return_code}。")
             self.after(0, lambda: self._show_run_result(result, workspace.project_dir, workspace.output_dir))
 
-        self._thread(task, "开始运行输出...")
+        self._launch_analysis_task(task, "开始运行输出...")
+
+    def _launch_analysis_task(self, task, message: str) -> None:
+        def guarded_task() -> None:
+            try:
+                task()
+            except Exception as exc:
+                self._log(f"运行失败：{exc}")
+            finally:
+                self.after(0, self._finish_analysis)
+
+        self.analysis_running = True
+        self.analysis_button.configure(state="disabled")
+        self._thread(guarded_task, message)
+
+    def _finish_analysis(self) -> None:
+        self.analysis_running = False
+        self.analysis_button.configure(state="normal")
 
     def run_existing_config(self) -> None:
+        if self.analysis_running or self.forcepose_panel.busy:
+            messagebox.showinfo("正在处理", "请等待当前任务完成后再运行。")
+            return
         try:
             workspace = self._current_workspace()
             if not (workspace.project_dir / "Config.toml").exists():
@@ -1909,9 +1961,12 @@ class Pose2SimChineseApp(ctk.CTk):
             self._log(f"按现有 Config 运行结束，退出码 {result.return_code}。")
             self.after(0, lambda: self._show_run_result(result, workspace.project_dir, workspace.output_dir))
 
-        self._thread(task, "开始按现有 Config.toml 运行 Pose2Sim...")
+        self._launch_analysis_task(task, "开始按现有 Config.toml 运行 Pose2Sim...")
 
     def run_missing_steps(self) -> None:
+        if self.analysis_running or self.forcepose_panel.busy:
+            messagebox.showinfo("正在处理", "请等待当前任务完成后再运行。")
+            return
         try:
             workspace = self._current_workspace()
             if not (workspace.project_dir / "Config.toml").exists():
@@ -1931,9 +1986,12 @@ class Pose2SimChineseApp(ctk.CTk):
             self._log(f"缺失阶段运行结束，退出码 {result.return_code}。")
             self.after(0, lambda: self._show_run_result(result, workspace.project_dir, workspace.output_dir))
 
-        self._thread(task, "开始从缺失阶段继续运行 Pose2Sim...")
+        self._launch_analysis_task(task, "开始从缺失阶段继续运行 Pose2Sim...")
 
     def generate_reports(self) -> None:
+        if self.analysis_running or self.forcepose_panel.busy:
+            messagebox.showinfo("正在处理", "请等待当前任务完成后再运行。")
+            return
         try:
             workspace = self._current_workspace()
         except Exception as exc:
@@ -1945,7 +2003,7 @@ class Pose2SimChineseApp(ctk.CTk):
             self._log(f"报告生成结束，退出码 {result.return_code}。")
             self.after(0, lambda: self._show_run_result(result, workspace.project_dir, workspace.output_dir))
 
-        self._thread(task, "开始生成报告...")
+        self._launch_analysis_task(task, "开始生成报告...")
 
     def open_output_dir(self) -> None:
         try:

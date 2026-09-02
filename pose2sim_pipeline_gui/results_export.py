@@ -89,7 +89,7 @@ def _export_single_project(project_dir: Path, output_dir: Path) -> None:
 def _is_trial_dir(path: Path) -> bool:
     if not path.is_dir() or path.name.startswith("."):
         return False
-    if path.name.lower() in {"source", "videos", "calibration", "pose", "pose-sync", "pose-associated", "pose-3d", "kinematics"}:
+    if path.name.lower() in {"source", "videos", "calibration", "pose", "pose-sync", "pose-associated", "pose-3d", "kinematics", "forcepose", "caliscope_workspace"}:
         return False
     return (path / "Config.toml").exists() or any((path / dirname).exists() for dirname in RESULT_DIRECTORIES)
 
