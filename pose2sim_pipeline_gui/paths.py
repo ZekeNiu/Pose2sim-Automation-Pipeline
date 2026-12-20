@@ -4,7 +4,8 @@ import re
 import os
 from pathlib import Path
 
-WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
+CODE_ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE_ROOT = Path(os.environ.get("POSE2SIM_WORKSPACE") or CODE_ROOT).expanduser().resolve()
 PROJECTS_DIR = WORKSPACE_ROOT / "projects"
 OUTPUTS_DIR = WORKSPACE_ROOT / "outputs"
 ASSETS_DIR = WORKSPACE_ROOT / "assets"
@@ -30,7 +31,10 @@ def sanitize_project_name(name: str) -> str:
         raise ValueError("项目名称不能为空。")
     if cleaned in {".", ".."}:
         raise ValueError("项目名称不能是特殊路径。")
-    return cleaned[:80]
+    cleaned = cleaned[:80].rstrip(". ")
+    if not cleaned or cleaned in {".", ".."} or Path(cleaned).is_reserved():
+        raise ValueError("项目名不能是 Windows 保留名称。")
+    return cleaned
 
 
 def assert_under_workspace(path: Path) -> Path:

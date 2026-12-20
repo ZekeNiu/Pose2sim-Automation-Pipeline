@@ -1,0 +1,43 @@
+动衡 · 第三方组件
+
+本地桌面版使用以下运行时和第三方项目，原作者保留各自权利。安装目录的
+licenses 子目录收录部分许可文本及版本清单，Python 包自带的其他声明位于
+runtime/Lib/site-packages 下相应的 .dist-info、licenses 或软件包目录。
+
+Python 3.11.15 由 python-build-standalone 提供，许可见 runtime/LICENSE.txt。
+https://github.com/astral-sh/python-build-standalone
+
+Pose2Sim 0.10.51 遵循 BSD-3-Clause。使用官方 Python 包的程序、OpenSim
+模型与几何文件、标记增强资源和 Demo_SinglePerson 四机位示例。
+https://pypi.org/project/pose2sim/0.10.51/
+https://github.com/perfanalytics/pose2sim/tree/v0.10.51
+
+OpenSim 4.5.2 使用 opensim-org 的 Windows x64 构建 py311np125 中的
+Python 模块及其动态库。OpenSim 许可见 OpenSim.txt。
+https://github.com/opensim-org/opensim-core/tree/4.5.2
+https://anaconda.org/opensim-org/opensim/files
+
+Stanford 标记增强方法参考项目及许可见 MarkerEnhancer.txt。
+https://github.com/stanfordnmbl/marker-enhancer
+
+本应用使用 Qt 与 Qt for Python 6.11.1 的开源组件，动态加载可替换的
+PySide6 和 Shiboken6 共享库。用户可为调试其对 LGPL 组件的修改而进行
+逆向工程。许可见 Qt-LGPL-3.0.txt、Qt-GPL-3.0.txt。对应源代码与第三方声明见
+https://download.qt.io/archive/qt/6.11/6.11.1/
+https://code.qt.io/cgit/pyside/pyside-setup.git/tag/?h=v6.11.1
+https://doc.qt.io/qtforpython-6.11/licenses.html
+https://doc.qt.io/qt-6.11/licenses-used-in-qt.html
+
+程序以独立进程调用 Gyan 版 FFmpeg 和 FFprobe 8.1.1，采用 GPLv3。
+许可、版本、编译选项及第三方组件见 FFmpeg-LICENSE、FFmpeg-README.txt。
+https://www.gyan.dev/ffmpeg/builds/
+https://github.com/FFmpeg/FFmpeg/commit/239f2c733d
+https://ffmpeg.org/legal.html
+
+RTMLib 0.0.15 采用 Apache-2.0。YOLOX 和 RTMPose 平衡档模型由用户
+选择后从 OpenMMLab 提供的地址下载。模型使用和再发布条件须分别核对。
+https://github.com/Tau-J/rtmlib
+https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose
+
+本地安装包未随附第三方项目的完整源码。对外发布前请逐项落实对应版本的
+源码提供、再分发、版权声明及其他许可要求。

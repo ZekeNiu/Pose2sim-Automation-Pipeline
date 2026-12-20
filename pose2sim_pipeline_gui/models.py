@@ -19,6 +19,11 @@ class PipelineSettings:
     pose_model: str = "Body_with_feet"
     speed_preset: str = "balanced"
     calibration_mode: str = "scene"
+    intrinsics_board_type: str = "chess"
+    extrinsics_board_type: str = "chess"
+    intrinsic_resolution: int = 5
+    extrinsic_resolution: int = 5
+    edit_board: bool = False
     intrinsics_inner_corners: tuple[int, int] = (4, 7)
     intrinsics_square_size_mm: float = 35.0
     intrinsics_extension: str = "mp4"

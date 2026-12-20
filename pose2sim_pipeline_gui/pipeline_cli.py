@@ -13,6 +13,7 @@ from .environment import (
     pose2sim_uses_percent_trimmed_extrema,
     uses_modern_calibration,
 )
+from .kineo_compat import rectified_reprojection
 from .paths import WORKSPACE_ROOT, output_dir
 from .project_state import calibration_import_pending
 from .report import generate_reports_for_project
@@ -97,6 +98,12 @@ def prepare_calibration(session_dir: Path, calibration: dict) -> None:
 
 
 def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = False) -> None:
+    accelerate = False
+    if "poseEstimation" in steps:
+        from .acceleration import enable_cuda
+        accelerator = enable_cuda()
+        print(accelerator, flush=True)
+        accelerate = "CUDA 已加载" in accelerator
     from Pose2Sim.Pose2Sim import Pose2SimPipeline
 
     project_dir = project_dir.resolve()
@@ -105,6 +112,14 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
         raise FileNotFoundError(f"未找到配置文件: {project_dir / 'Config.toml'}")
     pipeline = Pose2SimPipeline(str(project_dir))
     normalize_config_dicts_for_runtime(pipeline.config_dicts, project_dir)
+    # Upstream auto-selection checks torch even for independent ONNX CUDA runtimes.
+    if accelerate:
+        for config in pipeline.config_dicts:
+            pose = config.get("pose", {})
+            if pose.get("backend", "auto") == pose.get("device", "auto") == "auto":
+                pose.update(backend="onnxruntime", device="cuda")
+                if pose.get("parallel_workers_pose") == "auto":
+                    pose["parallel_workers_pose"] = 1
     marker_aug_failed = False
     stage_methods = {
         "calibration": pipeline.calibration,
@@ -146,7 +161,8 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
         else:
             if step not in stage_methods:
                 raise ValueError(f"未知运行阶段: {step}")
-            stage_methods[step]()
+            with rectified_reprojection(step, pipeline.config_dicts):
+                stage_methods[step]()
         print(f"==== 完成：{STEP_LABELS.get(step, step)} ====", flush=True)
 
 

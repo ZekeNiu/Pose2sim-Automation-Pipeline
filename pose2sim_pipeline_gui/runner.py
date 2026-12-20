@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .paths import SPORTS3D_PYTHON, WORKSPACE_ROOT
+from .paths import SPORTS3D_PYTHON, CODE_ROOT
 
 
 LogCallback = Callable[[str], None]
@@ -42,13 +43,31 @@ def summarize_error(lines: list[str], return_code: int) -> str | None:
 class PipelineRunner:
     def __init__(self, python_path: Path = SPORTS3D_PYTHON):
         self.python_path = python_path
+        self._process = None
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+        process = self._process
+        if process and process.poll() is None:
+            def terminate():
+                if os.name == "nt" and process.poll() is None:
+                    subprocess.run([str(Path(os.environ["SystemRoot"])/"System32/taskkill.exe"),
+                                    "/PID",str(process.pid),"/T","/F"],capture_output=True,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+                if process.poll() is None:
+                    process.terminate()
+            threading.Thread(target=terminate,daemon=True).start()
 
     def _run(self, args: list[str], on_log: LogCallback | None = None) -> RunResult:
+        if self.cancelled:
+            return RunResult(-1, [], "任务已取消。")
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         process = subprocess.Popen(
             [str(self.python_path), "-m", "pose2sim_pipeline_gui.pipeline_cli", *args],
-            cwd=str(WORKSPACE_ROOT),
+            cwd=str(CODE_ROOT),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -57,6 +76,9 @@ class PipelineRunner:
             errors="replace",
         )
         assert process.stdout is not None
+        self._process = process
+        if self.cancelled:
+            self.cancel()
         tail: deque[str] = deque(maxlen=80)
         for line in process.stdout:
             clean_line = line.rstrip()
@@ -64,6 +86,9 @@ class PipelineRunner:
             if on_log:
                 on_log(clean_line)
         return_code = process.wait()
+        self._process = None
+        if self.cancelled:
+            return RunResult(-1, list(tail), "任务已取消。")
         tail_lines = list(tail)
         return RunResult(
             return_code=return_code,

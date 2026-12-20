@@ -11,15 +11,21 @@ import sys
 import numpy as np
 import torch
 
+if __package__:
+    from .forcepose_artifacts import MODEL_SHA256, MODEL_SIZE, SOURCE_SHA256, verify_file
+else:
+    from forcepose_artifacts import MODEL_SHA256, MODEL_SIZE, SOURCE_SHA256, verify_file
+
 
 LEFT = [1, 3, 5, 7, 9, 11, 13, 15]
 RIGHT = [2, 4, 6, 8, 10, 12, 14, 16]
 
 
 def load_model(repo: Path, weights: Path):
+    verify_file(weights, MODEL_SIZE, MODEL_SHA256)
     source = repo / "common" / "model_poseformer.py"
     digest = hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-    if digest != "0c85af816fe0cab96ed07d10e0eb2e223fc70b09b685289855ea0b82c854ca27":
+    if digest != SOURCE_SHA256:
         raise RuntimeError("ForcePose 程序与已验证版本不一致，请修复组件。")
     spec = importlib.util.spec_from_file_location("forcepose_official_model", source)
     if spec is None or spec.loader is None:
@@ -31,6 +37,7 @@ def load_model(repo: Path, weights: Path):
                                   qk_scale=None, drop_path_rate=0, pred_force=True, multitask=False)
     # Original checkpoints also contain NumPy RNG state. Allow only these known data types.
     with torch.serialization.safe_globals([
+        np.random._pickle.__randomstate_ctor, np.random.RandomState,
         np.core.multiarray._reconstruct, np.ndarray, np.dtype,
         type(np.dtype("uint32")), type(np.dtype("float64")),
     ]):
@@ -39,6 +46,14 @@ def load_model(repo: Path, weights: Path):
     if not isinstance(state, dict):
         raise ValueError("模型包中没有官方力估算参数，请使用正确的官方模型。")
     state = {key.removeprefix("module."): value for key, value in state.items()}
+    # The pinned t2 checkpoint also contains a scoring head, unused by the
+    # released inference class. Unlike upstream strict=False, allow only these
+    # four surplus tensors. All model parameters, including head_grf, must match.
+    unused = {"head_score.0.weight", "head_score.0.bias", "head_score.1.weight", "head_score.1.bias"}
+    if state.keys() - model.state_dict().keys() != unused:
+        raise ValueError("模型参数与已核对的二维受力模型版本不符。")
+    for key in unused:
+        del state[key]
     model.load_state_dict(state, strict=True)
     return model.eval()
 

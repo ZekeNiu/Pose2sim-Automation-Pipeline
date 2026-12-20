@@ -105,6 +105,10 @@ def settings_from_config(project_name: str, config: dict[str, Any]) -> PipelineS
         pose_model=str(pose.get("pose_model", "Body_with_feet")),
         speed_preset=_speed_preset_from_pose(pose.get("mode")),
         calibration_mode=calibration_mode,
+        intrinsics_board_type=intrinsics.get("board_type", "chess"),
+        extrinsics_board_type="charuco" if extrinsics.get("extrinsics_method")=="charuco_static" else "chess",
+        intrinsic_resolution=int(intrinsics.get("marker_resolution", 5)),
+        extrinsic_resolution=int(board.get("marker_resolution", 5)),
         intrinsics_inner_corners=tuple(intrinsics.get("corners_nb", intrinsics.get("intrinsics_corners_nb", [4, 7]))),
         intrinsics_square_size_mm=float(intrinsics.get("square_size", intrinsics.get("intrinsics_square_size", 35.0))),
         intrinsics_extension=str(intrinsics.get("intrinsics_extension", "mp4")),
@@ -217,7 +221,7 @@ def merged_config(project_dir: Path, existing_config: dict[str, Any], settings: 
         calc = calibration.setdefault("calculate", {})
         intr = calc.setdefault("intrinsics", defaults["intrinsics"])
         ext = calc.setdefault("extrinsics", defaults["extrinsics"])
-        # Keep each project's field names. Board dimensions are not editable in the GUI.
+        # Preserve legacy fields until the user explicitly edits board settings.
         if any(k in intr for k in ("board_type", "corners_nb", "square_size")):
             intr["square_size"] = float(settings.intrinsics_square_size_mm)
         else:
@@ -236,6 +240,15 @@ def merged_config(project_dir: Path, existing_config: dict[str, Any], settings: 
             ext["extrinsics_extension"] = settings.extrinsics_extension
             board_method = "board"
         board["board_position"] = settings.extrinsics_board_position
+        if settings.edit_board:
+            intr.update(board_type=settings.intrinsics_board_type,
+                        corners_nb=list(settings.intrinsics_inner_corners),
+                        square_size=settings.intrinsics_square_size_mm,
+                        marker_resolution=settings.intrinsic_resolution)
+            if "static" not in defaults["extrinsics"]:
+                raise ValueError("编辑标定板类型需要 Pose2Sim 0.10.50 或更新版本。")
+            ext.setdefault("static",{}).update(defaults["extrinsics"]["static"])
+            board_method = "charuco_static" if settings.extrinsics_board_type=="charuco" else "chess_static"
         if settings.calibration_mode == "scene":
             ext["extrinsics_method"] = "scene"
             ext.setdefault("scene", {})["object_coords_3d"] = defaults["extrinsics"]["scene"]["object_coords_3d"]

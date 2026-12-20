@@ -19,6 +19,7 @@ def generate_checkerboard(
     dpi: int = 300,
     page_size: str = "A4",
     purpose: str = "checkerboard",
+    marker_resolution: int | None = None,
 ) -> tuple[Path, Path]:
     """Generate a checkerboard PNG and PDF.
 
@@ -47,12 +48,19 @@ def generate_checkerboard(
     draw = ImageDraw.Draw(image)
     x0 = (page_w - board_w) // 2
     y0 = (page_h - board_h) // 2
-    for row in range(rows):
-        for col in range(cols):
-            color = "black" if (row + col) % 2 == 0 else "white"
-            x1 = x0 + col * square_px
-            y1 = y0 + row * square_px
-            draw.rectangle([x1, y1, x1 + square_px, y1 + square_px], fill=color)
+    if marker_resolution is not None:
+        import cv2
+        dictionary = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, f"DICT_{marker_resolution}X{marker_resolution}_250"))
+        board = cv2.aruco.CharucoBoard((cols, rows), 1.0, 0.75, dictionary)
+        image.paste(Image.fromarray(board.generateImage((board_w, board_h))), (x0, y0))
+        purpose = f"ChArUco_{marker_resolution}x{marker_resolution}_{purpose}"
+    else:
+        for row in range(rows):
+            for col in range(cols):
+                color = "black" if (row + col) % 2 == 0 else "white"
+                x1 = x0 + col * square_px
+                y1 = y0 + row * square_px
+                draw.rectangle([x1, y1, x1 + square_px, y1 + square_px], fill=color)
 
     label = (
         f"Pose2Sim {purpose} | {page_key} | inner corners {inner_corners[0]}x{inner_corners[1]} "

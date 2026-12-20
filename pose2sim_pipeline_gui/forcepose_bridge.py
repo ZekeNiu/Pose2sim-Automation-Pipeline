@@ -22,7 +22,7 @@ from .forcepose_runtime import (
     FORCEPOSE_PYTHON, MODEL_NAME, REPO_DIR, UPSTREAM_COMMIT, WEIGHTS_PATH, WORKER,
     ForcePoseProcess, check_forcepose_environment,
 )
-from .paths import OUTPUTS_DIR, PROJECTS_DIR, SPORTS3D_PYTHON, WORKSPACE_ROOT, assert_under_workspace
+from .paths import CODE_ROOT, OUTPUTS_DIR, PROJECTS_DIR, SPORTS3D_PYTHON, WORKSPACE_ROOT, assert_under_workspace
 from .project_state import VIDEO_EXTENSIONS
 
 
@@ -299,7 +299,8 @@ def run_forcepose(trial: Path, settings: ForcePoseSettings, process: ForcePosePr
         complete = private / "complete.json"
         if not complete.is_file() or not any((private / "pose" / f"{video.stem}_json").glob("*.json")):
             process.run([str(SPORTS3D_PYTHON), "-m", "pose2sim_pipeline_gui.forcepose_bridge", "prepare-pose",
-                         "--trial", str(trial), "--camera", settings.camera, "--destination", str(private)], on_log)
+                         "--trial", str(trial), "--camera", settings.camera, "--destination", str(private)],
+                        on_log, cwd=CODE_ROOT)
         pose_dir = private / "pose" / f"{video.stem}_json"
         config = copy.deepcopy(config)
         config.setdefault("pose", {})["pose_model"] = "Body_with_feet"

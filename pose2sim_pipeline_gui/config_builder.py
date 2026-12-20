@@ -290,6 +290,12 @@ def build_config_dict(project_dir: Path, settings: PipelineSettings) -> dict[str
     adapt_official_fields(config)
     if uses_modern_calibration():
         calculate = config["calibration"]["calculate"]
+        if settings.intrinsics_board_type == "charuco":
+            calculate["intrinsics"].update(board_type="charuco", marker_resolution=settings.intrinsic_resolution)
+        if settings.extrinsics_board_type == "charuco":
+            calculate["extrinsics"]["static"]["marker_resolution"] = settings.extrinsic_resolution
+            if settings.calibration_mode == "board":
+                calculate["extrinsics"]["extrinsics_method"] = "charuco_static"
         for key in ("intrinsics_corners_nb", "intrinsics_square_size", "intrinsics_extension"):
             del calculate["intrinsics"][key]
         del calculate["extrinsics"]["board"], calculate["extrinsics"]["extrinsics_extension"]

@@ -9,7 +9,7 @@ from typing import Any
 
 import toml
 
-from .paths import SPORTS3D_PYTHON, WORKSPACE_ROOT, assert_under_workspace
+from .paths import CODE_ROOT, SPORTS3D_PYTHON, WORKSPACE_ROOT, assert_under_workspace
 
 
 CALISCOPE_EXPORT_NAME = "camera_array_aniposelib.toml"
@@ -299,7 +299,8 @@ def launch_caliscope_for_project(project_dir: Path, python_path: Path = SPORTS3D
     try:
         return subprocess.Popen(
             command,
-            cwd=str(WORKSPACE_ROOT),
+            cwd=str(CODE_ROOT),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

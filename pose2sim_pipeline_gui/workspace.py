@@ -67,7 +67,7 @@ class ProjectWorkspace:
         config_path = self.project_dir / "Config.toml"
         if not config_path.exists():
             return None
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_path = self.project_dir / f"Config.backup_{stamp}.toml"
         shutil.copy2(config_path, backup_path)
         return backup_path
@@ -91,8 +91,10 @@ class ProjectWorkspace:
             return ConfigApplyResult(path=config_path, changed=False)
 
         backup_path = self.backup_config() if config_path.exists() else None
-        with config_path.open("w", encoding="utf-8") as handle:
-            handle.write(preview.merged_text)
+        with tempfile.TemporaryDirectory(dir=self.project_dir) as folder:
+            pending = Path(folder) / "Config.toml"
+            pending.write_text(preview.merged_text, encoding="utf-8")
+            pending.replace(config_path)
         return ConfigApplyResult(path=config_path, changed=True, backup_path=backup_path)
 
     def preview_settings_to_config(self, settings: PipelineSettings) -> ConfigPreviewResult:
@@ -164,17 +166,42 @@ class ProjectWorkspace:
         return prepared
 
     def import_trial_videos(self, files: list[Path]) -> list[VideoInfo]:
+        if not files:
+            return []
         self.create()
         infos: list[VideoInfo] = []
-        for index, file_path in enumerate(files, start=1):
-            cam = f"cam{index:02d}"
-            source = self.project_dir / "source" / "videos" / f"{cam}{file_path.suffix.lower()}"
-            shutil.copy2(file_path, source)
-            output = self.project_dir / "videos" / f"{cam}.mp4"
-            info_before = inspect_video(source)
-            info_after = normalize_video(source, output)
-            info_after.rotation = info_before.rotation
-            infos.append(info_after)
+        with tempfile.TemporaryDirectory(dir=self.project_dir) as tmp:
+            stage = Path(tmp)
+            raw = stage / "source" / "videos"
+            active = stage / "videos"
+            raw.mkdir(parents=True)
+            active.mkdir()
+            for index, file_path in enumerate(files, start=1):
+                cam = f"cam{index:02d}"
+                source = raw / f"{cam}{file_path.suffix.lower()}"
+                shutil.copy2(file_path, source)
+                output = active / f"{cam}.mp4"
+                info_before = inspect_video(source)
+                info_after = normalize_video(source, output)
+                infos.append(replace(info_after, rotation=info_before.rotation,
+                                     path=self.project_dir / "videos" / output.name))
+            (raw / ".imported").touch()
+            archive = self.project_dir / "source/_archive" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            moves = []
+            try:
+                for replacement in (raw, active):
+                    relative = replacement.relative_to(stage)
+                    target = self.project_dir / relative
+                    backup = (archive if any(target.iterdir()) else stage / "previous") / relative
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    target.rename(backup)
+                    moves.append((backup, target))
+                    replacement.rename(target)
+                    moves.append((target, replacement))
+            except OSError:
+                for src, dest in reversed(moves):
+                    src.rename(dest)
+                raise
         return infos
 
     def import_intrinsics(self, files: list[Path]) -> list[Path]:
@@ -295,6 +322,11 @@ class ProjectWorkspace:
             return False
         newest_result_time = max(path.stat().st_mtime for path in status.mot_files if path.exists())
         input_paths = [self.project_dir / "Config.toml"]
+        for trial in {path.parent.parent for path in status.mot_files}:
+            video_dir = trial / "videos"
+            if video_dir.is_dir():
+                input_paths.extend(p for p in video_dir.iterdir() if p.suffix.lower() in VIDEO_EXTENSIONS)
+            input_paths.append(trial / "source" / "videos" / ".imported")
         if status.calibration_type != "convert":
             input_paths.extend((self.project_dir / "source").glob("calibration_*/.imported"))
         calibration_dir = self.project_dir / "calibration"
@@ -317,7 +349,7 @@ class ProjectWorkspace:
         if self.output_dir.exists():
             target = assert_under_workspace(self.output_dir)
             for item in target.iterdir():
-                if item.name.lower() == "forcepose":
+                if item.name.lower() in {"forcepose", "metrics", "captures"}:
                     continue
                 assert_under_workspace(item)
                 if item.is_dir() and not item.is_symlink():

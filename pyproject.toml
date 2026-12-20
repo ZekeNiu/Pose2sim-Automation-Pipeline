@@ -1,9 +1,10 @@
 [project]
 name = "pose2sim-automation-pipeline"
-version = "0.1.0"
-description = "Chinese BAT-launched GUI pipeline for Pose2Sim."
+version = "0.2.0"
+description = "MotionLab desktop biomechanics workspace and Pose2Sim pipeline."
 requires-python = ">=3.10"
 dependencies = [
+  "PySide6>=6.6",
   "pose2sim>=0.10.43",
   "customtkinter",
   "pandas",
@@ -12,6 +13,9 @@ dependencies = [
   "pillow",
   "toml",
 ]
+
+[project.gui-scripts]
+motionlab = "pose2sim_pipeline_gui.desktop:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

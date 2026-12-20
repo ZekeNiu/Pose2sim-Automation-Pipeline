@@ -8,7 +8,11 @@
 
 # Runtime caches and logs
 /tools/forcepose/
+/tools/forcepose-env/
 /tools/forcepose_downloads/
+/tools/kineo*/
+/tools/cuda*/
+/.lab/
 /.forcepose_cache/
 /.playwright-cli/
 /output/playwright/

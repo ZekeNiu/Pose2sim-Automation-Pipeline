@@ -1,0 +1,349 @@
+"""Interactive projections, VTP mesh view, preview thumbnails and time-domain plots."""
+
+from __future__ import annotations
+
+import ctypes as ct
+import math
+import numpy as np
+
+from PySide6.QtCore import QPointF, Qt, QRectF, Signal
+from PySide6.QtGui import QPainter, QPen, QColor, QImage, QPainterPath, QFont, QSurfaceFormat
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from PySide6.QtWidgets import QWidget, QSizePolicy
+from .lab_osim import world_vertices
+
+LINKS = [("Head", "Neck"), ("Neck", "Hip"), ("RShoulder", "LShoulder"), ("LHip", "RHip")]
+for side in "RL":
+    for chain in [
+        ("Neck", "Shoulder", "Elbow", "Wrist"),
+        ("Hip", "Knee", "Ankle", "Heel", "BigToe", "SmallToe", "Ankle"),
+        ("Shoulder", "Hip"),
+    ]:
+        pts = [side + k if k != "Neck" else k for k in chain]
+        LINKS += list(zip(pts, pts[1:]))
+SELECTABLE = {"RKnee": "right_knee", "LKnee": "left_knee", "RElbow": "right_elbow", "LElbow": "left_elbow"}
+
+
+def pen(color, width):
+    return QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+
+
+class CameraView(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(100, 80)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.image = QImage()
+        self.name = ""
+        self.points = {}
+
+    def show_frame(self, name, bgr, points=None):
+        self.name = name
+        self.points = points or {}
+        if bgr is not None:
+            bgr = np.ascontiguousarray(bgr)
+            self.image = QImage(
+                bgr.data, bgr.shape[1], bgr.shape[0], bgr.strides[0], QImage.Format_BGR888
+            ).copy()
+        else:
+            self.image = QImage()
+        self.update()
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(self.rect()), 9, 9)
+            p.fillPath(path, QColor("#f1f1ee"))
+            p.setClipPath(path)
+            if self.image.isNull():
+                p.setPen(QColor("#787870"))
+                p.drawText(self.rect(), Qt.AlignCenter, self.name or "等待画面")
+                return
+            w, h = self.image.width(), self.image.height()
+            k = min(self.width() / w, self.height() / h)
+            x, y = (self.width() - w * k) / 2, (self.height() - h * k) / 2
+            p.drawImage(QRectF(x, y, w * k, h * k), self.image)
+            pts = {n: QPointF(x + k * v[0], y + k * v[1]) for n, v in self.points.items()}
+            for color, size in (("#99000000", 3.4), ("#ffffec", 1.5)):
+                p.setPen(pen(color, size))
+                for a, b in LINKS:
+                    if a in pts and b in pts:
+                        p.drawLine(pts[a], pts[b])
+            p.setBrush(QColor("#fff"))
+            p.setPen(pen("#332d24", 1))
+            for pt in pts.values():
+                p.drawEllipse(pt, 2.5, 2.5)
+            if self.name:
+                rect = QRectF(9, 9, p.fontMetrics().horizontalAdvance(self.name) + 20, 25)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor("#bc20201d"))
+                p.drawRoundedRect(rect, 6, 6)
+                p.setPen(Qt.white)
+                p.drawText(rect, Qt.AlignCenter, self.name)
+
+
+class Orbit:
+    def start_view(self):
+        self.setMinimumSize(180, 180)
+        self.press = None
+        self.setCursor(Qt.OpenHandCursor)
+        self.reset_view()
+
+    def reset_view(self):
+        self.yaw, self.pitch, self.zoom = 0.75, -0.13, 1.0
+        self.update()
+
+    def mousePressEvent(self, event):
+        self.press = event.position()
+        self.last = self.press
+
+    def mouseMoveEvent(self, event):
+        if self.press is not None:
+            dx = event.position() - self.last
+            self.last = event.position()
+            self.yaw += dx.x() * 0.012
+            self.pitch = max(-1.4, min(1.4, self.pitch + dx.y() * 0.009))
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self.press is not None and (self.press - event.position()).manhattanLength() < 5:
+            for name, pt in getattr(self, "hits", {}).items():
+                if (pt - event.position()).manhattanLength() < 21:
+                    self.picked.emit(SELECTABLE[name])
+                    break
+        self.press = None
+
+    def mouseDoubleClickEvent(self, event):
+        self.reset_view()
+
+    def wheelEvent(self, event):
+        self.zoom = max(0.4, min(4, self.zoom * math.exp(event.angleDelta().y() / 1200)))
+        self.update()
+
+    def rotation(self):
+        a, b, c, d = math.cos(self.yaw), math.sin(self.yaw), math.cos(self.pitch), math.sin(self.pitch)
+        return np.array([[a, 0, b], [-b * d, c, a * d], [-b * c, -d, a * c]], np.float32)
+
+
+class StickView(Orbit, QWidget):
+    picked = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.start_view()
+        self.points, self.hits = {}, {}
+        self.joint = "right_knee"
+        self.message = "开始预览后显示三维骨架"
+        self.center = None
+
+    def paintEvent(self, event):
+        self.hits = {}
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.Antialiasing)
+            w, h = self.width(), self.height()
+            if not self.points:
+                p.setPen(QColor("#82827c"))
+                p.drawText(
+                    self.rect().adjusted(12, 12, -12, -12), Qt.AlignCenter | Qt.TextWordWrap, self.message
+                )
+                return
+            data = {k: np.array(v, dtype=float) for k, v in self.points.items() if np.isfinite(v).all()}
+            for key, a, b in (("Hip", "LHip", "RHip"), ("Neck", "LShoulder", "RShoulder")):
+                if key not in data and a in data and b in data:
+                    data[key] = (data[a] + data[b]) / 2
+            if "Head" not in data and "Nose" in data:
+                data["Head"] = data["Nose"]
+            if not data:
+                return
+            if self.center is None:
+                arr = np.array(list(data.values()))
+                self.center = (arr.min(0) + arr.max(0)) / 2
+                self.height_m = max(1.65, np.ptp(arr[:, 1]) * 1.1)
+            center = self.center.copy()
+            if "Hip" in data:
+                center[[0, 2]] = data["Hip"][[0, 2]]
+            rot = self.rotation()
+            scale = min(h / self.height_m, w / 1.65) * 0.88 * self.zoom
+
+            def project(v):
+                a, b, _ = rot @ (v - center)
+                return QPointF(w / 2 + a * scale, h / 2 - b * scale)
+
+            p.setPen(pen("#e7e7e1", 1))
+            for i in np.arange(-1, 1.01, 0.25):
+                for a, b in (([i, 0, -1], [i, 0, 1]), ([-1, 0, i], [1, 0, i])):
+                    p.drawLine(
+                        project(center * np.array([1, 0, 1]) + a), project(center * np.array([1, 0, 1]) + b)
+                    )
+            pts = {k: project(v) for k, v in data.items()}
+            for a, b in LINKS:
+                if a not in pts or b not in pts:
+                    continue
+                p.setPen(pen("#9b9c94" if b.startswith("L") else "#32332f", max(2.0, scale * 0.022)))
+                p.drawLine(pts[a], pts[b])
+            for k, pt in pts.items():
+                if k not in {x for e in LINKS for x in e}:
+                    continue
+                active = SELECTABLE.get(k) == self.joint
+                if k in SELECTABLE:
+                    self.hits[k] = pt
+                if active:
+                    p.setBrush(QColor("#efe6d2"))
+                    p.setPen(pen("#ae8c53", 1.2))
+                    p.drawEllipse(pt, 13, 13)
+                p.setPen(pen("#22231f", 1.7))
+                p.setBrush(QColor("#242421" if active else "white"))
+                r = 5.3 if k in SELECTABLE else 3.4
+                p.drawEllipse(pt, r, r)
+
+
+class ModelView(Orbit, QOpenGLWidget):
+    """Use the Windows OpenGL 1.1 compatibility API with a real depth buffer."""
+
+    picked = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        fmt = QSurfaceFormat()
+        fmt.setVersion(2, 1)
+        fmt.setDepthBufferSize(24)
+        fmt.setSamples(4)
+        self.setFormat(fmt)
+        self.start_view()
+        self.model = None
+        self.joint = "right_knee"
+        self.hits = {}
+        self.index = 0
+
+    def load(self, data):
+        self.model, self.index = data, 0
+        verts = world_vertices(data, 0)
+        self.center = (verts.min((0, 1)) + verts.max((0, 1))) * 0.5
+        self.span = max(1.45, float(np.ptp(verts[:, :, 1])) * 1.16)
+        self.reset_view()
+
+    def initializeGL(self):
+        self.gl = ct.WinDLL("opengl32.dll")
+        self.gl.glEnable(0x0B71)  # depth test
+
+    def paintGL(self):
+        gl = self.gl
+        gl.glClearColor(*[ct.c_float(1) for _ in range(4)])
+        gl.glClear(0x4100)
+        if self.model is None:
+            return
+        verts = world_vertices(self.model, self.index)
+        root = self.model["poses"][:, 0, :, 3]
+        center = self.center + (root[self.index] - root[0]) * [1, 0, 1]
+        v = (verts - center.astype(np.float32)) @ self.rotation().T
+        normals = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+        normals /= np.maximum(np.linalg.norm(normals, axis=1)[:, None], 1.0e-10)
+        light = np.abs(normals @ np.array([-0.34, 0.64, 0.69], np.float32))
+        shade = 0.22 + 0.68 * light + 0.07 * np.abs(normals[:, 2])
+        color = np.repeat(shade[:, None] * np.array([[0.99, 0.96, 0.89]], np.float32), 3, axis=0)
+        height = max(1, self.height())
+        scale = 2 * self.zoom / self.span * min(1, self.width() / height * 1.34)
+        aspect = height / max(1, self.width())
+        factor = np.array([scale * aspect, scale, -0.14])
+        v *= factor
+        rotation = self.rotation()
+        gl.glColor3f(*map(ct.c_float, (0.90, 0.90, 0.88)))
+        gl.glBegin(1)
+        for i in np.arange(-1, 1.01, 0.25):
+            for point in ((i, 0, -1), (i, 0, 1), (-1, 0, i), (1, 0, i)):
+                coord = (rotation @ (np.asarray(point) - [0, center[1], 0])) * factor
+                gl.glVertex3f(*map(ct.c_float, coord))
+        gl.glEnd()
+        v = np.ascontiguousarray(v, dtype=np.float32)
+        gl.glEnableClientState(0x8074)
+        gl.glEnableClientState(0x8076)
+        gl.glVertexPointer(3, 0x1406, 0, ct.c_void_p(v.ctypes.data))
+        gl.glColorPointer(3, 0x1406, 0, ct.c_void_p(color.ctypes.data))
+        gl.glDrawArrays(4, 0, v.size // 3)
+        gl.glDisableClientState(0x8076)
+        gl.glDisableClientState(0x8074)
+        self.hits = {}
+        gl.glDisable(0x0B71)
+        for name, joint in SELECTABLE.items():
+            if name not in self.model:
+                continue
+            x, y, _ = (rotation @ (self.model[name][self.index] - center)) * factor
+            self.hits[name] = QPointF((1 + x) * self.width() / 2, (1 - y) * height / 2)
+            if self.joint != joint:
+                continue
+            for radius, mode, rgb in (
+                (12, 2, (0.62, 0.46, 0.21)),
+                (5, 9, (1, 1, 1)),
+                (3, 9, (0.14, 0.14, 0.12)),
+            ):
+                gl.glColor3f(*map(ct.c_float, rgb))
+                gl.glBegin(mode)
+                for angle in np.linspace(0, math.tau, 40, endpoint=False):
+                    gl.glVertex2f(
+                        ct.c_float(x + 2 * radius * math.cos(angle) / self.width()),
+                        ct.c_float(y + 2 * radius * math.sin(angle) / height),
+                    )
+                gl.glEnd()
+        gl.glEnable(0x0B71)
+
+
+class Trace(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.samples = []
+        self.cursor = None
+        self.setMinimumHeight(86)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setFont(QFont("Segoe UI", 9))
+            pts = self.samples
+            valid = [(t, v) for t, v in pts if v is not None and math.isfinite(v)]
+            values = [v for _, v in valid] or [0.0]
+            lo, hi = min(0.0, min(values)), max(0.0, max(values))
+            if hi - lo < 0.01:
+                hi = lo + 1
+            left, right = (pts[0][0], pts[-1][0]) if pts else (0, 10)
+            x = lambda t: 56 + (self.width() - 80) * (t - left) / max(1.0e-6, right - left)
+            y = lambda v: 10 + (self.height() - 38) * (hi - v) / (hi - lo)
+            for v in sorted({lo, hi, 0.0 if lo < 0 < hi else (lo + hi) / 2}):
+                p.setPen(pen("#deded8" if v == 0 else "#edede8", 1))
+                p.drawLine(QPointF(x(left), y(v)), QPointF(x(right), y(v)))
+                p.setPen(QColor("#787870"))
+                p.drawText(QRectF(0, y(v) - 11, 45, 22), Qt.AlignRight | Qt.AlignVCenter, f"{v:.1f}")
+            precision = 1 if right - left >= 0.5 else 2 if right - left >= 0.05 else 3
+            for t in np.linspace(left, right, 6 if right > left else 1):
+                p.setPen(pen("#f1f1ee", 1))
+                p.drawLine(QPointF(x(t), 10), QPointF(x(t), self.height() - 28))
+                p.setPen(QColor("#787870"))
+                p.drawText(
+                    QRectF(x(t) - 34, self.height() - 22, 68, 20), Qt.AlignCenter, f"{t:.{precision}f} s"
+                )
+            path = QPainterPath()
+            gap = True
+            for t, v in pts:
+                if v is None or not math.isfinite(v):
+                    gap = True
+                    continue
+                (path.moveTo if gap else path.lineTo)(x(t), y(v))
+                gap = False
+            p.setPen(pen("#2d302b", 2.15))
+            p.drawPath(path)
+            if self.cursor is not None:
+                p.setPen(pen("#b19564", 1))
+                p.drawLine(QPointF(x(self.cursor), 8), QPointF(x(self.cursor), self.height() - 22))
+            point = (
+                next(((t, v) for t, v in valid if t == self.cursor), None)
+                if self.cursor is not None
+                else valid[-1]
+                if valid
+                else None
+            )
+            if point:
+                t, v = point
+                p.setBrush(QColor("#2e302b"))
+                p.setPen(pen("#fff", 2))
+                p.drawEllipse(QPointF(x(t), y(v)), 4.8, 4.8)

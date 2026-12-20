@@ -1,0 +1,131 @@
+"""Exercise the actual installer without changing shell shortcuts or the registry."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+OUT = Path(__file__).resolve().parents[1] / "outputs" / "_installer"
+SETUP = OUT / "MotionLab-Setup-x64.exe"
+
+
+def isolated_env(root: Path, install: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in ("PYTHONPATH", "PYTHONHOME", "CONDA_PREFIX", "VIRTUAL_ENV", "QT_PLUGIN_PATH", "TORCH_HOME"):
+        env.pop(key, None)
+    for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "MPLCONFIGDIR", "XDG_CACHE_HOME"):
+        (root / key).mkdir(exist_ok=True)
+        env[key] = str(root / key)
+    windows = Path(os.environ["SystemRoot"])
+    env.update(
+        PATH=os.pathsep.join([str(windows / "System32"), str(windows)]),
+        PYTHONUTF8="1", PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
+        POSE2SIM_GUI_PYTHON=str(install / "runtime/python.exe"),
+        POSE2SIM_WORKSPACE=str(root / "家庭 项目"),
+        POSE2SIM_INSTALL_ROOT=str(install),
+    )
+    return env
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--keep", action="store_true", help="Keep the extracted installation")
+    parser.add_argument("--portable", action="store_true", help="Deliver the tested copy at outputs/_installer/MotionLab")
+    parser.add_argument("--model-home", type=Path, help="Run the sample using an existing, verified TORCH_HOME")
+    args = parser.parse_args()
+    root = Path(tempfile.mkdtemp(prefix="qa-", dir=OUT))
+    install = OUT / "MotionLab" if args.portable else root / "动衡 桌面"
+    if install.exists():
+        raise FileExistsError(f"Please preserve the existing portable copy: {install}")
+    env = isolated_env(root, install)
+    print("Test root", root, flush=True)
+    # NSIS requires /D and _?= as the last, unquoted argument, including spaces.
+    command = f'"{SETUP}" /S /PORTABLE /D={install}'
+    subprocess.run(command, env=env, check=True, timeout=480)
+    if not (install / ".portable").is_file():
+        raise RuntimeError("The non-registering install mode was not applied")
+    for topic in ("动衡使用说明", "安装与迁移", "实时分析", "Kineo说明", "ForcePose接入说明"):
+        if not (install / "docs" / f"{topic}.md").read_text(encoding="utf-8").strip():
+            raise RuntimeError(f"Missing help topic: {topic}")
+    if subprocess.run(command, env=env, timeout=60).returncode == 0:
+        raise RuntimeError("Setup accepted a nonempty destination")
+    result = subprocess.run([install / "Pose2Sim.exe", "--check"], cwd=root, env=env, timeout=240)
+    print((root / "LOCALAPPDATA/MotionLab/launch.log").read_text(encoding="utf-8"), flush=True)
+    result.check_returncode()
+    python = install / "runtime/python.exe"
+    subprocess.run([python, "-IB", "-m", "pip", "check"], env=env, cwd=root, timeout=120, check=True)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["PATH"] = os.pathsep.join([
+        str(install / path) for path in ("bin", "runtime", "runtime/DLLs", "runtime/Lib/opensim",
+                                         "runtime/Lib/site-packages/PySide6")
+    ] + [env["PATH"]])
+    subprocess.run([python, "-Bs", "-c", WINDOW_CHECK], env=env, cwd=install, check=True, timeout=180)
+    if args.model_home:
+        env.update(TORCH_HOME=str(args.model_home.resolve()), MPLBACKEND="Agg")
+        subprocess.run([python, "-Bs", "-c", DEMO_CHECK], env=env, cwd=install, check=True, timeout=1200)
+    if args.keep or args.portable:
+        print("Portable copy verified:", install / "Pose2Sim.exe")
+        return
+    extra = install / "保留文件.txt"
+    extra.write_text("untouched", encoding="utf-8")
+    subprocess.run(f'"{install / "Uninstall.exe"}" /S _?={install}', env=env, cwd=root, timeout=360, check=True)
+    if (install / "Pose2Sim.exe").exists() or (install / "runtime").exists() or extra.read_text() != "untouched":
+        raise RuntimeError("Uninstall did not preserve the expected files")
+    project = Path(env["POSE2SIM_WORKSPACE"]) / "projects/MotionLab_Demo"
+    if not (project / "Config.toml").exists() or not (project / "videos/cam01.mp4").exists():
+        raise RuntimeError("Demo workspace was changed by uninstall")
+    print("Install, app startup, workspace and uninstall checks passed")
+
+
+WINDOW_CHECK = """
+from caliscope.gui.main_widget import MainWindow
+from PySide6.QtWidgets import QApplication
+from pose2sim_pipeline_gui import desktop
+from pose2sim_pipeline_gui.lab_projects import demo_project
+app = QApplication([])
+desktop.style(app)
+window = desktop.LabWindow()
+window.show()
+app.processEvents()
+project = demo_project()
+window.choose_name(project.name)
+for i in (1, 2, 3, 4, 5):
+    window.go(i)
+    app.processEvents()
+    assert window.pages.currentIndex() == i
+assert window.pages.count() == 6
+assert len(list((project.project_dir / 'videos').glob('*.mp4'))) == 4
+window.close()
+app.processEvents()
+print("Desktop created, Demo_SinglePerson loaded, Caliscope GUI imported")
+"""
+
+
+DEMO_CHECK = """
+from pose2sim_pipeline_gui.live_models import ensure_live_models
+from pose2sim_pipeline_gui.paths import OUTPUTS_DIR, PROJECTS_DIR
+from pose2sim_pipeline_gui.runner import PipelineRunner
+import opensim
+ensure_live_models(download=False)
+demo = PROJECTS_DIR / "MotionLab_Demo"
+print('Running installed offline demo', demo, flush=True)
+result = PipelineRunner().run_all(demo, False)
+if not result.ok:
+    raise RuntimeError('\\n'.join(result.tail_lines))
+motion = next((demo / "kinematics").glob("*.mot"))
+table = opensim.TimeSeriesTable(str(motion))
+assert table.getNumRows() > 0 and table.getNumColumns() > 0
+print("MOT rows", table.getNumRows(), "columns", table.getNumColumns())
+for ext in ("html", "xlsx"):
+    report = next((OUTPUTS_DIR / demo.name / "reports").glob("*." + ext))
+    assert report.stat().st_size > 0
+    print(report.name, report.stat().st_size)
+"""
+
+
+if __name__ == "__main__":
+    main()

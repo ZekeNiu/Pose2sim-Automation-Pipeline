@@ -119,6 +119,7 @@ def inspect_video(path: Path) -> VideoInfo:
             "json",
             str(path),
         ],
+        creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -183,6 +184,7 @@ def normalize_video(input_path: Path, output_path: Path) -> VideoInfo:
     command = build_normalize_command(input_path, output_path)
     result = subprocess.run(
         command,
+        creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
         capture_output=True,
         text=True,
         encoding="utf-8",

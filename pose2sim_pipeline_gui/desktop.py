@@ -1,0 +1,1082 @@
+"""MotionLab Windows entry point. Run with pythonw -m pose2sim_pipeline_gui.desktop."""
+
+from __future__ import annotations
+
+import difflib
+from pathlib import Path
+from datetime import datetime
+import sys
+import traceback
+
+from PySide6.QtCore import Qt, QUrl, QTimer, QSize, QSettings
+from PySide6.QtGui import QDesktopServices, QShortcut, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QInputDialog,
+    QListWidget,
+    QAbstractItemView,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QTextBrowser,
+    QStackedWidget,
+    QVBoxLayout,
+)
+from .lab_ui import (
+    Task,
+    box,
+    btn,
+    check,
+    col,
+    combo,
+    confirm,
+    edit,
+    form,
+    icon,
+    label,
+    line,
+    note,
+    scroll,
+    style,
+    tabs,
+)
+from .lab_forms import Setup, numbers
+from .lab_projects import (
+    fresh,
+    new_trial,
+    copy_project,
+    demo_project,
+    trial_dirs,
+    videos,
+    inputs_changed,
+    remember_inputs,
+    archive_results,
+)
+from .lab_canvas import CameraView
+from .lab_results import Results, ForceControls
+from .lab_studio import Studio
+from .paths import WORKSPACE_ROOT, CODE_ROOT, PROJECTS_DIR, SPORTS3D_PYTHON, ensure_workspace
+from .workspace import ProjectWorkspace, list_projects
+from .config_adapter import load_config, settings_from_config
+from .acceleration import HOME, enable_cuda
+from .runner import PipelineRunner
+from .models import PipelineSettings
+from .environment import check_environment, update_pose2sim, repair_caliscope_gui
+from .caliscope_bridge import launch_caliscope_for_project
+
+
+def ordered_inputs(parent, paths):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("确认机位顺序")
+    dialog.resize(620, 390)
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(note("从上往下依次对应 cam01、cam02 …　拖动文件调整顺序，所有导入资料需一一对应。"))
+    items = QListWidget()
+    items.setDragDropMode(QAbstractItemView.InternalMove)
+    items.addItems(paths)
+    layout.addWidget(items)
+    layout.addWidget(box(None, btn("取消", dialog.reject), btn("按此顺序导入", dialog.accept, "folder", True)))
+    return [Path(items.item(i).text()) for i in range(items.count())] if dialog.exec() else []
+
+
+def text_dialog(parent, title, text):
+    tab = QDialog(parent)
+    tab.resize(780, 540)
+    tab.setWindowTitle(title)
+    field = QPlainTextEdit()
+    field.setReadOnly(True)
+    field.setPlainText(text)
+    layout = QVBoxLayout(tab)
+    layout.addWidget(field)
+    layout.addWidget(box(None, btn("关闭", tab.accept)))
+    tab.exec()
+
+
+class LabWindow(QMainWindow):
+    titles = ["环境", "项目", "校准", "视频", "参数", "运行"]
+    headings = ["环境与运算", "项目", "相机校准", "视频与设备", "分析参数", "动作分析"]
+
+    def __init__(self):
+        super().__init__()
+        ensure_workspace()
+        self.setWindowTitle("MotionLab　·　动衡家庭生物力学实验室")
+        self.setWindowIcon(icon("mark", size=32))
+        self.resize(1400, 900)
+        self.setMinimumSize(1060, 705)
+        self.workspace = None
+        self.trial = None
+        self.busy = False
+        self.task = None
+        self.callback = None
+        self.cancel_fn = None
+        self.gpu_status = "待检查"
+        self.prefs = QSettings(str(WORKSPACE_ROOT / ".lab/settings.ini"), QSettings.IniFormat)
+        self.nav = []
+        for i, (title, sym) in enumerate(
+            zip(self.titles, ("machine", "folder", "cal", "cam", "tune", "pulse"))
+        ):
+            n = btn("   " + title, lambda index=i: self.go(index), sym, kind="nav")
+            n.setCheckable(True)
+            n.setAutoExclusive(True)
+            n.setIconSize(QSize(20, 20))
+            self.nav.append(n)
+            QShortcut(QKeySequence("Ctrl+" + str(i + 1)), self, activated=lambda i=i: self.go(i))
+        self.project_picker = combo([])
+        self.project_picker.setPlaceholderText("选择项目")
+        self.project_picker.activated.connect(self.choose)
+        self.project_picker.setFixedWidth(163)
+        logo = label("")
+        logo.setPixmap(icon("mark", "#21211f", 30).pixmap(30, 30))
+        rail = col(
+            box(logo, label("MotionLab", "brand"), None, gap=5),
+            label("家庭生物力学实验室", "muted"),
+            20,
+            self.project_picker,
+            17,
+            *self.nav,
+            None,
+            btn("   使用指南", self.guide, "book", kind="nav"),
+            btn("   工作目录", lambda: self.open_path(WORKSPACE_ROOT), "folder", kind="nav"),
+            gap=5,
+            margins=(16, 19, 14, 20),
+            name="rail",
+        )
+        rail.setFixedWidth(196)
+        self.breadcrumb = label("本机工作区", "status")
+        self.trials = combo([])
+        self.trials.setFixedWidth(205)
+        self.trials.currentIndexChanged.connect(self.change_trial)
+        self.prev = btn("", lambda: self.go(self.pages.currentIndex() - 1), "prev", kind="flat")
+        self.next = btn("", lambda: self.go(self.pages.currentIndex() + 1), "next", kind="flat")
+        self.prev.setToolTip("上一步")
+        self.next.setToolTip("下一步")
+        self.open_folder = btn("结果目录", self.open_results, "open", kind="flat")
+        self.console = QPlainTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setMaximumBlockCount(2200)
+        self.console.setMaximumHeight(150)
+        self.console.hide()
+        self.status = label("就绪", "muted")
+        self.stop_btn = btn("取消任务", self.cancel, "stop", kind="flat")
+        self.stop_btn.hide()
+        self.save_button = btn("保存设置", self.save_settings, "save", kind="flat")
+        bar = box(
+            self.prev,
+            self.next,
+            9,
+            self.breadcrumb,
+            None,
+            self.trials,
+            self.save_button,
+            self.open_folder,
+            margins=(3, 9, 4, 8),
+            gap=4,
+            name="bar",
+        )
+        self.title = label("项目", "title")
+        self.pages = QStackedWidget()
+        self.setup = Setup(self)
+        self.analysis = QStackedWidget()
+        self.studio = Studio(self)
+        self.reports = Results(self)
+        self.force = ForceControls(self)
+        self.actions, self.sections = tabs(["离线分析", "骨架与速度", "分析报告", "受力估算"], self.section)
+        for widget in (self.offline_page(), self.studio, self.reports, self.force.widget):
+            self.analysis.addWidget(widget)
+        for page in (
+            self.environment_page(),
+            self.project_page(),
+            self.setup.calibration,
+            self.video_page(),
+            self.setup.params,
+            self.analysis,
+        ):
+            self.pages.addWidget(page)
+        sheet = col(
+            box(self.title, None, self.actions),
+            (self.pages, 1),
+            self.console,
+            margins=(28, 21, 28, 21),
+            gap=17,
+            name="sheet",
+        )
+        footer = box(
+            (self.status, 1),
+            self.stop_btn,
+            btn("运行日志", self.toggle_log, "bars", kind="flat"),
+            margins=(12, 0, 8, 0),
+        )
+        self.setCentralWidget(
+            box(rail, (col(bar, (sheet, 1), footer, gap=1, margins=(0, 0, 14, 3)), 1), gap=0, name="shell")
+        )
+        self.refresh_picker()
+        name = self.prefs.value("recent", "")
+        if name and name in list_projects():
+            try:
+                self.choose_name(name)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self.prefs.remove("recent")
+                self.workspace = None
+                self.message(f"上次项目未能载入，请核对配置或选择其他项目。{exc}")
+        self.go(1)
+        QTimer.singleShot(30, self.accelerator)
+
+    def accelerator(self):
+        self.gpu_status = enable_cuda()
+        self.cuda_label.setText(self.gpu_status)
+
+    def go(self, i):
+        if not 0 <= i < 6:
+            return
+        if self.busy or self.studio.playing:
+            self.nav[self.pages.currentIndex()].setChecked(True)
+            return
+        if i > 1 and not self.workspace:
+            i = 1
+            self.message("先创建或打开一个项目。")
+        self.pages.setCurrentIndex(i)
+        self.nav[i].setChecked(True)
+        self.title.setText(self.headings[i])
+        self.actions.setVisible(i == 5)
+        self.prev.setEnabled(i > 0)
+        self.next.setEnabled(i < 5)
+        self.breadcrumb.setText("本机工作区    /    " + self.titles[i])
+        self.trials.setVisible(bool(self.workspace))
+        if i == 0 and not self.environment_log.toPlainText():
+            self.check()
+
+    def section(self, n):
+        if (self.studio.playing or self.busy) and self.analysis.currentIndex() != n:
+            self.sections[self.analysis.currentIndex()].setChecked(True)
+            return
+        self.sections[n].setChecked(True)
+        self.analysis.setCurrentIndex(n)
+        if n == 3 and WEIGHTS_PATH_PRESENT() and not self.force.runbtn.isEnabled() and not self.busy:
+            self.force.probe()
+
+    def preview(self, mode="trc"):
+        self.go(5)
+        self.section(1)
+        self.studio.mode.setCurrentIndex(self.studio.mode.findData(mode))
+        if mode == "osim":
+            key = self.studio.source.findData(self.reports.motion.currentData())
+            if key >= 0:
+                self.studio.source.setCurrentIndex(key)
+                joint = {
+                    "knee_angle_r": "right_knee",
+                    "knee_angle_l": "left_knee",
+                    "elbow_flex_r": "right_elbow",
+                    "elbow_flex_l": "left_elbow",
+                }.get(self.reports.joint.currentData())
+                if joint:
+                    self.studio.joint.setCurrentIndex(self.studio.joint.findData(joint))
+                    self.studio.metric.setCurrentIndex(0 if self.reports.metric.currentData() == "speed" else 1)
+                self.studio.start_frame = self.reports.slider.value()
+
+    def message(self, text):
+        text = str(text)
+        self.status.setText(text.replace("\n", " ")[:72])
+        self.status.setToolTip(text)
+        self.console.appendPlainText(text)
+
+    def toggle_log(self):
+        self.console.setVisible(self.console.isHidden())
+
+    def alert(self, text):
+        self.message(text)
+        error = QMessageBox(QMessageBox.Warning, "动衡", str(text)[:1800], parent=self)
+        error.setTextFormat(Qt.PlainText)
+        error.addButton("知道了", QMessageBox.AcceptRole)
+        error.exec()
+
+    def open_path(self, path):
+        path = Path(path)
+        if not path.exists() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            raise ValueError(f"无法打开 {path}")
+
+    def open_results(self):
+        path = self.workspace.output_dir if self.workspace else WORKSPACE_ROOT / "outputs"
+        path.mkdir(exist_ok=True, parents=True)
+        self.open_path(path)
+
+    def set_busy(self, state):
+        self.busy = state
+        for w in [
+            self.project_picker,
+            self.trials,
+            self.save_button,
+            *self.nav,
+            self.prev,
+            self.next,
+            *self.sections,
+            *self.setup.cal_choices,
+        ]:
+            w.setEnabled(not state)
+        for page in [
+            self.analysis.widget(0),
+            self.force.widget,
+            self.pages.widget(1),
+            self.pages.widget(3),
+            self.pages.widget(0),
+        ]:
+            page.setEnabled(not state)
+        for i in (0, 1):
+            self.setup.cal_pages.widget(i).setEnabled(not state)
+        self.stop_btn.setVisible(state and self.cancel_fn is not None)
+        if not state:
+            self.prev.setEnabled(self.pages.currentIndex() > 0)
+            self.next.setEnabled(self.pages.currentIndex() < 5)
+
+    def run_task(self, fn, then=None, finally_=None, cancel=None):
+        if self.busy:
+            return
+        self.cancel_fn = cancel
+        self.pending = then
+        self.finally_ = finally_
+        self.result_value = None
+        self.failure = ""
+        self.set_busy(True)
+        self.message("正在处理…")
+        self.task = Task(self, fn)
+        self.task.log.connect(self.message)
+        self.task.result.connect(self.task_result)
+        self.task.error.connect(self.task_error)
+        self.task.finished.connect(self.task_done)
+        self.task.start()
+
+    def task_result(self, result):
+        self.result_value = result
+
+    def task_error(self, text):
+        self.failure = text
+
+    def task_done(self):
+        after, finish, error, result = self.pending, self.finally_, self.failure, self.result_value
+        self.set_busy(False)
+        self.task.deleteLater()
+        self.task = self.cancel_fn = self.pending = self.result_value = self.finally_ = None
+        try:
+            if error:
+                self.alert(error)
+            elif after:
+                after(result)
+            else:
+                self.message("已完成")
+        finally:
+            if finish:
+                finish()
+
+    def cancel(self):
+        if self.cancel_fn:
+            self.cancel_fn()
+
+    def closeEvent(self, event):
+        if self.busy:
+            if self.studio.playing:
+                self.studio.stop()
+                self.message("正在释放视频源。停止后可以关闭窗口。")
+            else:
+                self.message("请先等待处理完成或取消任务。")
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def environment_page(self):
+        self.environment_log = QPlainTextEdit()
+        self.environment_log.setReadOnly(True)
+        self.environment_log.setMinimumHeight(180)
+        self.cuda_label = label("待检查", "status")
+        self.cpu_only = check("仅用 CPU（重启生效）", (HOME / "cpu-only").exists())
+        self.cpu_only.clicked.connect(self.cpu_changed)
+        return scroll(
+            col(
+                box(label("本机运行环境", "heading"), None, btn("重新检查", self.check, "back")),
+                note("应用、运算引擎和个人工作区分别管理。安装包可独立运行，姿态权重首次使用时另行下载。"),
+                self.environment_log,
+                line(),
+                label("姿态识别", "heading"),
+                box(self.cuda_label, None, self.cpu_only),
+                box(
+                    btn("准备姿态模型", self.get_models, "save", True),
+                    btn("配置 CUDA", self.configure_cuda, "machine"),
+                    btn("更新 Pose2Sim", lambda: self.install(False)),
+                    btn("修复 Caliscope", lambda: self.install(True)),
+                    None,
+                ),
+                note(f"工作区　{WORKSPACE_ROOT}"),
+                None,
+                gap=16,
+                margins=(0, 0, 14, 0),
+            )
+        )
+
+    def check(self):
+        def done(status):
+            lines = [s for s in status.to_chinese_lines() if not s.startswith("加速提示")]
+            self.environment_log.setPlainText("\n".join(lines))
+            self.message("环境检查完成" if status.ok else "发现缺失组件，请查看环境页。")
+
+        self.run_task(lambda log: check_environment(), done)
+
+    def get_models(self):
+        import threading
+        from .live import ensure_live_models
+
+        stop = threading.Event()
+        self.run_task(
+            lambda log: ensure_live_models(download=True, on_log=log, stop_event=stop),
+            lambda result: self.message("已核验两份平衡模式姿态模型。"),
+            cancel=stop.set,
+        )
+
+    def cpu_changed(self, enabled):
+        HOME.mkdir(exist_ok=True, parents=True)
+        if enabled:
+            (HOME / "cpu-only").touch()
+        else:
+            (HOME / "cpu-only").unlink(missing_ok=True)
+        self.message("已保存计算偏好。请重启应用。")
+
+    def configure_cuda(self):
+        from .acceleration import setup_cuda, DLL_FILE
+
+        if not confirm(
+            self,
+            "配置 NVIDIA 加速",
+            "请先准备姿态模型。选择可信的 CUDA 12 与 cuDNN 9 库目录，例如已安装的 PyTorch 下的 torch/lib。首次需下载约 245 MB 的 ONNX Runtime 扩展，试算成功后才会保存。",
+        ):
+            return
+        initial = DLL_FILE.read_text(encoding="utf-8-sig").strip() if DLL_FILE.is_file() else ""
+        folder = QFileDialog.getExistingDirectory(self, "选择 CUDA 和 cuDNN 所在目录", initial)
+        if not folder:
+            return
+
+        def verified(_):
+            self.cpu_only.setChecked(False)
+            self.cpu_changed(False)
+            self.message("CUDA 试算通过，请重启应用使用新配置。")
+
+        self.run_task(lambda log: setup_cuda(Path(folder), log), verified)
+
+    def install(self, caliscope):
+        if not confirm(
+            self, "更新组件", "此操作会改变当前运算环境的依赖版本。如需维持复现条件，请保留原版本。"
+        ):
+            return
+
+        def work(log):
+            p = (repair_caliscope_gui if caliscope else update_pose2sim)(SPORTS3D_PYTHON)
+            for text in p.stdout:
+                log(text.rstrip())
+            if p.wait() != 0:
+                raise ValueError("更新失败，请查看运行日志。")
+
+        self.run_task(work, lambda _: self.check())
+
+    def project_page(self):
+        self.list = QListWidget()
+        self.list.setStyleSheet(
+            "QListWidget{border:0;background:white;padding:0;} QListWidget::item{height:43px;border-radius:7px;padding-left:8px;} QListWidget::item:selected{background:#eeeee9;color:#171714;} QListWidget::item:hover:!selected{background:#f7f7f5;}"
+        )
+        self.list.itemClicked.connect(lambda item: self.choose_name(item.text()))
+        self.list.itemDoubleClicked.connect(lambda item: self.go(2))
+        self.project_title = label("打开一个项目", "heading")
+        self.description = note("从包含视频的工作区继续，也可先复制官方示例体验。")
+        self.thumbs = [CameraView(), CameraView()]
+        self.summary = note("")
+        self.project_detail = col(
+            self.project_title,
+            self.description,
+            (box(*self.thumbs), 1),
+            self.summary,
+            line(),
+            box(
+                btn("新试次", self.create_trial, "add"),
+                None,
+                btn("回放", self.preview, "play"),
+                btn("查看报告", lambda: self.open_report(".html"), "open"),
+            ),
+            gap=15,
+        )
+        self.placeholder = col(
+            None,
+            label("从一段动作开始", "title"),
+            note("可用四个机位的官方录像体验采集后的工作流程。"),
+            box(btn("载入示例项目", self.demo, "play", True), None),
+            None,
+            gap=14,
+        )
+        self.project_stack = QStackedWidget()
+        self.project_stack.addWidget(self.placeholder)
+        self.project_stack.addWidget(self.project_detail)
+        return col(
+            box(
+                label("本机项目", "heading"),
+                None,
+                btn("载入示例", self.demo),
+                btn("导入项目", self.import_project, "folder"),
+                btn("新建项目", self.create, "add", True),
+            ),
+            line(),
+            (box((self.list, 1), line(True), (self.project_stack, 3), gap=26), 1),
+            gap=18,
+        )
+
+    def refresh_picker(self):
+        self.list.clear()
+        self.project_picker.clear()
+        names = sorted(list_projects(), key=lambda n: (PROJECTS_DIR / n).stat().st_mtime, reverse=True)
+        self.list.addItems(names)
+        self.project_picker.addItems(names)
+        self.project_picker.setCurrentIndex(-1)
+
+    def choose(self, i):
+        if i >= 0:
+            self.choose_name(self.project_picker.itemText(i))
+
+    def choose_name(self, name):
+        if not name or self.busy:
+            return
+        incoming = ProjectWorkspace(name)
+        if not incoming.project_dir.is_dir():
+            raise FileNotFoundError("项目目录不存在。")
+        previous = self.workspace
+        self.workspace = incoming
+        try:
+            self.reload_project()
+        except Exception:
+            self.workspace = previous
+            if previous is not None and previous.name != name:
+                self.reload_project()
+            else:
+                self.project_picker.setCurrentIndex(-1)
+                self.project_stack.setCurrentIndex(0)
+            raise
+
+    def reload_project(self):
+        w = self.workspace
+        self.refresh_picker()
+        self.project_picker.setCurrentText(w.name)
+        self.list.setCurrentRow(self.project_picker.currentIndex())
+        status = w.status()
+        self.setup.load(
+            settings_from_config(w.name, load_config(w.project_dir / "Config.toml"))
+            if status.has_config
+            else PipelineSettings(w.name)
+        )
+        self.trials.blockSignals(True)
+        self.trials.clear()
+        for t in trial_dirs(w.project_dir):
+            self.trials.addItem(f"单次测试　·　{len(videos(t))} 机位" if t == w.project_dir else t.name, str(t))
+        self.trials.blockSignals(False)
+        self.project_stack.setCurrentIndex(1)
+        self.trials.show()
+        self.project_title.setText(w.name)
+        self.description.setText(status.kind + "　 ·　 " + status.recommended_action)
+        self.setup.summary.setText("已找到校准结果" if status.has_calibration_toml else "尚未生成校准")
+        self.analysis_status.setText("\n".join(status.summary_lines()))
+        self.addresses.clear()
+        self.cam_sync.setChecked(False)
+        self.offsets.clear()
+        self.record.setChecked(False)
+        self.full_run.setChecked(False)
+        self.change_trial()
+        self.prefs.setValue("recent", w.name)
+        self.prefs.sync()
+        self.message("已打开　" + w.name)
+
+    def change_trial(self):
+        if not self.trials.currentData():
+            return
+        self.trial = Path(self.trials.currentData())
+        self.reset_sync()
+        files = videos(self.trial)
+        if self.trial == self.workspace.project_dir:
+            self.trials.setItemText(self.trials.currentIndex(), f"单次测试　·　{len(files)} 机位")
+        self.summary.setText(
+            f"当前试次　{self.trial.name}　　 {len(files)} 个机位　　 {len(list((self.trial / 'kinematics').glob('*.mot')))} 份运动文件"
+        )
+        self.files.setPlainText(
+            "\n".join(f"{i + 1:02d}　 {p.name}" for i, p in enumerate(files)) or "还没有正式录像"
+        )
+        self.force.refresh(self.trial)
+        self.reports.refresh(self.trial)
+        self.studio.trial = self.trial
+        self.studio.reload()
+        for i in range(2):
+            image = None
+            if i < len(files):
+                import cv2
+
+                cap = cv2.VideoCapture(str(files[i]))
+                try:
+                    ok, image = cap.read()
+                    if not ok:
+                        image = None
+                finally:
+                    cap.release()
+            for w in [self.thumbs[i], self.video_thumbs[i]]:
+                w.show_frame(f"{i + 1:02d}   {files[i].stem}" if image is not None else "暂无画面", image)
+                w.setVisible(i == 0 or len(files) > 1)
+
+    def need(self):
+        if not self.workspace:
+            raise ValueError("请先选择项目。")
+        return self.workspace
+
+    def create(self):
+        name, ok = QInputDialog.getText(self, "新建项目", "项目名称")
+        if ok:
+            w = fresh(name)
+            w.create()
+            self.choose_name(w.name)
+            self.go(2)
+
+    def create_trial(self):
+        w = self.need()
+        name, ok = QInputDialog.getText(
+            self,
+            "新试次",
+            "保存为独立项目，保留原始试次",
+            text=w.name + "_" + datetime.now().strftime("%m%d_%H%M"),
+        )
+        if ok:
+            reuse = w.status().has_calibration_toml and confirm(
+                self, "复用相机参数", "机位、镜头、分辨率和方向均未改变时可继续。选择取消将只复制分析参数。"
+            )
+            self.choose_name(new_trial(w, name, reuse).name)
+            self.go(3 if reuse else 2)
+
+    def import_project(self):
+        source = QFileDialog.getExistingDirectory(self, "选择已有项目")
+        if not source:
+            return
+        path = Path(source)
+        if path.parent.resolve() == PROJECTS_DIR.resolve():
+            self.choose_name(path.name)
+        else:
+            name, ok = QInputDialog.getText(self, "复制项目", "本地副本名称", text=path.name)
+            if ok:
+                self.run_task(lambda log: copy_project(name, path), lambda w: self.choose_name(w.name))
+
+    def demo(self):
+        if (PROJECTS_DIR / "MotionLab_Demo").exists():
+            self.choose_name("MotionLab_Demo")
+            return
+        self.run_task(lambda log: demo_project(), lambda w: self.choose_name(w.name))
+
+    def video_page(self):
+        self.video_thumbs = [CameraView(), CameraView()]
+        self.files = QPlainTextEdit()
+        self.files.setReadOnly(True)
+        self.files.setMaximumHeight(108)
+        self.addresses = QPlainTextEdit()
+        self.addresses.setPlaceholderText("0\n1\n或每行一条 rtsp:// 局域网视频地址")
+        self.addresses.setMaximumHeight(125)
+        self.cam_sync = check("已核实同步或下方每机位时间偏移")
+        self.offsets = edit("", "每台相机一个秒数，逗号分隔")
+        self.record = check("保存各机位录像和接收时间戳")
+        self.cameras = QStackedWidget()
+        self.cameras.addWidget(
+            col(
+                (box(*self.video_thumbs, gap=14), 1),
+                self.files,
+                box(
+                    btn("导入正式录像", lambda: self.media("videos"), "folder", True),
+                    btn("按帧重算", lambda: self.preview("video"), "play"),
+                    None,
+                    btn("查看原片", lambda: self.open_path(self.trial / "source/videos"), "open"),
+                ),
+                gap=15,
+            )
+        )
+        self.cameras.addWidget(
+            scroll(
+                col(
+                    label("USB 编号或 RTSP 地址", "heading"),
+                    note(
+                        "按校准的机位顺序，每行输入一个来源。地址仅用于当前连接。未核对曝光时差时，先查看二维结果。"
+                    ),
+                    self.addresses,
+                    self.record,
+                    box(
+                        btn("进入现场采集", lambda: self.preview("camera"), "cam", True),
+                        btn("录制目录", self.open_captures, "folder"),
+                        None,
+                    ),
+                    None,
+                    gap=14,
+                )
+            )
+        )
+        self.video_tabs, self.video_buttons = tabs(["导入录像", "连接设备"], self.cameras.setCurrentIndex)
+        self.cameras.currentChanged.connect(self.reset_sync)
+        self.addresses.textChanged.connect(self.reset_sync)
+        self.offsets.textChanged.connect(lambda: self.cam_sync.setChecked(False))
+        return col(
+            box(self.video_tabs, None),
+            (self.cameras, 1),
+            line(),
+            self.cam_sync,
+            form(("预览时间偏移 · s", self.offsets)),
+            note(
+                "公共时刻加偏移量得到每台设备的时间。默认优先核对已有姿态同步记录。主机收到画面的时间无法保证曝光同步。"
+            ),
+            gap=10,
+        )
+
+    def reset_sync(self):
+        self.cam_sync.setChecked(False)
+        self.offsets.clear()
+
+    def open_captures(self):
+        root = self.need().output_dir / "captures"
+        root.mkdir(exist_ok=True, parents=True)
+        self.open_path(root)
+
+    def preview_options(self, mode, trial, source, save):
+        from .live import LiveOptions
+
+        w = self.need()
+        paths = tuple(str(p) for p in videos(trial))
+        if mode == "camera":
+            paths = tuple(t.strip() for t in self.addresses.toPlainText().splitlines() if t.strip())
+        cal = list((trial / "calibration").glob("*.toml")) or list(
+            (w.project_dir / "calibration").glob("*.toml")
+        )
+        matched = mode in ("camera", "video") and self.cameras.currentIndex() == int(mode == "camera")
+        offsets = tuple(numbers(self.offsets.text())) if matched else ()
+        synced = matched and self.cam_sync.isChecked()
+        if offsets and not synced:
+            raise ValueError("使用手动偏移前请在视频页确认同步依据。")
+        if w.status().calibration_pending and mode != "trc":
+            cal = []
+        options = LiveOptions(
+            mode=mode,
+            sources=paths,
+            trc_path=Path(source) if mode == "trc" and source else None,
+            calib_path=max(cal, key=lambda p: p.stat().st_mtime_ns) if cal else None,
+            offsets_s=offsets,
+            synchronized=synced,
+            record_dir=w.output_dir / "captures" if mode == "camera" and self.record.isChecked() else None,
+            metrics_dir=w.output_dir / "metrics" / trial.name if save else None,
+            device="cpu" if self.cpu_only.isChecked() else "auto",
+        )
+        options.validate()
+        return options
+
+    def media(self, kind):
+        w = self.need()
+        if w.status().is_batch:
+            raise ValueError("批处理试次保留原目录结构。请单独导入需要编辑的试次。")
+        masks = {
+            "videos": "视频 (*.mp4 *.mov *.m4v *.avi *.mkv *.webm *.wmv)",
+            "external": "相机参数 (*.toml *.txt *.xcp *.yml *.yaml *.xml *.pkl *.pickle *.calib)",
+        }
+        files = QFileDialog.getOpenFileNames(
+            self,
+            "选择全部机位文件",
+            "",
+            masks.get(kind, "资料 (*.mp4 *.mov *.avi *.mkv *.png *.jpg *.jpeg *.tiff)"),
+        )[0]
+        if not files:
+            return
+        paths = ordered_inputs(self, files)
+        if not paths:
+            return
+        if kind == "videos" and (videos(w.project_dir) or w.status().has_pose or w.status().has_kinematics):
+            if not confirm(
+                self, "已有录像", "新录像会作为独立试次导入。请选择新名称并核对机位，原试次会保留。"
+            ):
+                return
+            self.create_trial()
+            if self.workspace is w:
+                return
+            w = self.workspace
+        if kind == "external" and any((w.project_dir / "calibration" / p.name).exists() for p in paths):
+            raise ValueError("存在同名校准文件，请先更名或使用新试次。")
+        importer = {
+            "videos": w.import_trial_videos,
+            "intrinsics": w.import_intrinsics,
+            "extrinsics": w.import_extrinsics,
+            "external": w.import_external_calibration,
+        }[kind]
+
+        def finish(result):
+            self.change_trial()
+            self.setup.summary.setText(f"已导入 {len(result)} 份资料")
+            self.message("导入成功，原始文件已保留。")
+
+        self.run_task(lambda log: importer(paths), finish)
+
+    def caliscope_open(self):
+        w = self.need()
+
+        def work(log):
+            w.prepare_caliscope_workspace()
+            launch_caliscope_for_project(w.project_dir)
+
+        self.run_task(work, lambda _: self.message("已启动 Caliscope。完成后回到校准页接收结果。"))
+
+    def caliscope_take(self):
+        w = self.need()
+        if confirm(self, "接收 Caliscope 结果", "将备份原配置并切换为外部校准。"):
+            w.import_caliscope_calibration(self.setup.read())
+            self.reload_project()
+
+    def cal_history(self):
+        w = self.need()
+        root = w.project_dir / "calibration"
+        files = [p for p in root.rglob("*.toml") if p.is_file()]
+        if not files:
+            raise ValueError("尚未生成校准结果。")
+        keys = {
+            p.relative_to(root).as_posix(): p
+            for p in sorted(files, key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        }
+        name, ok = QInputDialog.getItem(self, "校准历史", "选择要重新启用的结果", list(keys), 0, False)
+        if not ok or not confirm(self, "启用历史校准", "请确认设备和机位仍与校准时一致。当前校准将保留。"):
+            return
+        from .caliscope_bridge import validate_caliscope_export
+
+        validate_caliscope_export(keys[name], expected_camera_count=len(videos(self.trial)) or None)
+        import shutil
+
+        target = root / ("Calib_restored_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".toml")
+        s = self.setup.read()
+        s.calibration_mode, s.external_calibration_format = "convert", "anipose"
+        shutil.copyfile(keys[name], target)
+        try:
+            w.apply_settings_to_config(s)
+        except Exception:
+            target.unlink()
+            raise
+        self.reload_project()
+
+    def offline_page(self):
+        self.analysis_status = label("", "status", True)
+        self.analysis_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.full_run = check("重新计算所有步骤，保留上次分析的存档")
+        return scroll(
+            col(
+                label("从机位画面到关节运动", "heading"),
+                self.analysis_status,
+                line(),
+                self.full_run,
+                note(
+                    "使用当前参数时，写入前可以检查差异。已有试次可按原配置运行。历史计算结果在工作区的 .lab/history 中保留。"
+                ),
+                box(
+                    btn("按原配置运行", lambda: self.analyze(existing=True)),
+                    btn("检查配置", self.diff),
+                    btn("历史结果", self.history),
+                    None,
+                    btn("开始分析", self.analyze, "play", True),
+                ),
+                line(),
+                note("处理完成后可切换至「骨架与速度」查看关键点或 OpenSim 模型。正式报告由模型运动文件生成。"),
+                None,
+                gap=17,
+                margins=(0, 4, 12, 5),
+            )
+        )
+
+    def history(self):
+        root = WORKSPACE_ROOT / ".lab/history" / self.need().name
+        if root.is_dir():
+            self.open_path(root)
+        else:
+            self.message("尚无历史存档。")
+
+    def preview_text(self):
+        w = self.need()
+        if w.status().is_batch:
+            raise ValueError("请使用批处理原配置运行，无需覆盖。")
+        s = self.setup.read()
+        if (w.project_dir / "Config.toml").exists() and s == self.setup.initial:
+            return s, None, "已保留原配置，没有参数改动。"
+        preview = w.preview_settings_to_config(s)
+        diff = "\n".join(
+            difflib.unified_diff(
+                preview.existing_text.splitlines(),
+                preview.merged_text.splitlines(),
+                fromfile="当前配置",
+                tofile="待保存配置",
+                lineterm="",
+            )
+        )
+        return s, preview, diff or "没有配置差异。"
+
+    def diff(self):
+        text_dialog(self, "配置差异", self.preview_text()[2])
+
+    def save_settings(self):
+        w = self.need()
+        settings, preview, diff = self.preview_text()
+        if preview and preview.changed:
+            if preview.backup_required:
+                text_dialog(self, "核对待保存的修改", diff)
+                if not confirm(self, "保存设置", "是否备份原配置并写入这些更改？"):
+                    return False
+            w.apply_settings_to_config(settings)
+            self.setup.initial = settings
+            self.analysis_status.setText("\n".join(w.status().summary_lines()))
+            self.message("配置已保存。")
+        else:
+            self.message("没有改动，已保留原配置。")
+        return True
+
+    def calibrate(self):
+        self.analyze(calibration_only=True)
+
+    def analyze(self, existing=False, calibration_only=False):
+        w = self.need()
+        status = w.status()
+        existing = existing or status.is_batch
+        if existing and not status.has_config:
+            raise ValueError("请先保存此项目的设置。")
+        if (
+            not calibration_only
+            and not status.is_batch
+            and not status.has_kinematics
+            and len(videos(w.project_dir)) < 2
+        ):
+            raise ValueError("离线三维分析至少需要两个机位。单机预览请使用骨架与速度。")
+        if not existing:
+            s = self.setup.read()
+            if (
+                not calibration_only
+                and s.sync_times_seconds
+                and len(s.sync_times_seconds) not in (1, len(videos(w.project_dir)))
+            ):
+                raise ValueError("同步事件时间应填一个通用时间，或每个机位各填一个。")
+            if not self.save_settings():
+                return
+        if calibration_only or (not status.has_calibration_toml and self.setup.cal_pages.currentIndex() == 0):
+            if not confirm(
+                self, "校准确认", "官方窗口可能需要确认角点。Y 接受，N 跳过，C 手动点选，H 表示不可见。"
+            ):
+                return
+        skip = self.setup.skip.isChecked()
+        full = self.full_run.isChecked()
+        previous = status.has_kinematics or status.has_pose or status.has_pose_3d
+        if not calibration_only and previous:
+            if not confirm(
+                self,
+                "已有计算结果",
+                "如需重新分析，当前姿态、运动文件和报告将移到历史结果中，录像和校准资料保留。是否继续？",
+            ):
+                return
+        run = PipelineRunner()
+        self.console.show()
+
+        def work(log):
+            if calibration_only:
+                result = run.run_steps(w.project_dir, ["calibration"], False, log)
+            elif not full and status.has_kinematics and not inputs_changed(w, skip):
+                log("核对现有输入后复用运动结果，仅重新生成报告。")
+                result = run.generate_reports(w.project_dir, log)
+            else:
+                for trial in trial_dirs(w.project_dir):
+                    if len(videos(trial)) < 2:
+                        raise ValueError(f"试次 {trial.name} 不足两个机位，已保留上次分析结果。")
+                if run.cancelled:
+                    return
+                if previous or full:
+                    saved = archive_results(w)
+                    log(f"已归档上次结果　{saved}")
+                result = run.run_all(w.project_dir, skip, log)
+                if result.ok:
+                    remember_inputs(w, skip)
+            if not result.ok and not run.cancelled:
+                raise ValueError(result.error_summary or "分析未完成，请查看运行日志。")
+
+        def done(_):
+            if run.cancelled:
+                self.message("已停止计算，可在历史结果中查找此前的分析。")
+                return
+            self.console.hide()
+            self.reload_project()
+            self.message(
+                "校准流程结束，请查看重投影和检测质量。" if calibration_only else "分析完成，已更新报告。"
+            )
+            if not calibration_only:
+                self.section(2)
+
+        self.run_task(work, done, cancel=run.cancel)
+
+    def open_report(self, suffix):
+        w = self.need()
+        root = w.output_dir
+        if suffix == ".html" and (root / "index.html").exists() and w.status().is_batch:
+            return self.open_path(root / "index.html")
+        paths = [
+            p for p in root.rglob("*" + suffix) if p.parent.name == "reports" and "forcepose" not in p.parts
+        ]
+        if not paths:
+            raise ValueError("尚未生成报告。请先在运行页完成离线分析。")
+        if len(paths) > 1:
+            names = {p.relative_to(root).as_posix(): p for p in paths}
+            name, ok = QInputDialog.getItem(self, "选择报告", "试次", list(names), 0, False)
+            if ok:
+                self.open_path(names[name])
+        else:
+            self.open_path(paths[0])
+
+    def guide(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("动衡 · 使用指南")
+        dialog.resize(860, 680)
+        layout = QVBoxLayout(dialog)
+        view = QTextBrowser()
+        view.setOpenLinks(False)
+        view.setStyleSheet("QTextBrowser {padding:14px;border:none;background:white;}")
+
+        def open_topic(n):
+            path = CODE_ROOT / "docs" / (topics[n] + ".md")
+            if path.is_file():
+                view.setMarkdown(path.read_text(encoding="utf-8"))
+            else:
+                view.setPlainText("项目 → 载入示例 → 运行 → 按原配置运行。")
+            view.verticalScrollBar().setValue(0)
+
+        def navigate(url):
+            name = Path(url.path()).stem
+            if name in topics:
+                controls[topics.index(name)].click()
+            elif url.scheme() == "https":
+                QDesktopServices.openUrl(url)
+
+        topics = ["动衡使用说明", "安装与迁移", "实时分析", "Kineo说明", "ForcePose接入说明"]
+        tabs_, controls = tabs(["快速入门", "安装与迁移", "实时分析", "人体自标定", "受力估算"], open_topic)
+        view.anchorClicked.connect(navigate)
+        layout.addWidget(box(tabs_, None, btn("关闭", dialog.accept)))
+        layout.addWidget(view)
+        open_topic(0)
+        dialog.exec()
+
+
+def WEIGHTS_PATH_PRESENT():
+    from .forcepose_runtime import WEIGHTS_PATH
+
+    return WEIGHTS_PATH.is_file()
+
+
+def main():
+    app = QApplication(sys.argv)
+    style(app)
+    window = LabWindow()
+
+    def handle_error(cls, exc, tb):
+        traceback.print_exception(cls, exc, tb)
+        window.alert(str(exc) or cls.__name__)
+
+    sys.excepthook = handle_error
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

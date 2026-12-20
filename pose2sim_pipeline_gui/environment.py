@@ -163,6 +163,7 @@ def check_environment(python_path: Path = SPORTS3D_PYTHON) -> EnvironmentStatus:
     try:
         result = subprocess.run(
             [str(python_path), "-c", CHECK_SCRIPT],
+            creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
             check=True,
             capture_output=True,
             text=True,
@@ -257,6 +258,7 @@ def summarize_pose2sim_update(status: EnvironmentStatus, return_code: int) -> tu
 def update_pose2sim(python_path: Path = SPORTS3D_PYTHON) -> subprocess.Popen:
     return subprocess.Popen(
         [str(python_path), "-m", "pip", "install", "--upgrade", "pose2sim"],
+        creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
