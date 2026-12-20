@@ -6,8 +6,15 @@ import sys
 import traceback
 from pathlib import Path
 
-from .environment import pose2sim_uses_percent_trimmed_extrema
+from .calibration_compat import upgrade_image_labels
+from .config_builder import adapt_official_fields
+from .environment import (
+    pose2sim_intrinsics_video_extraction_bug_present,
+    pose2sim_uses_percent_trimmed_extrema,
+    uses_modern_calibration,
+)
 from .paths import WORKSPACE_ROOT, output_dir
+from .project_state import calibration_import_pending
 from .report import generate_reports_for_project
 
 
@@ -57,9 +64,12 @@ def _intrinsics_image_extension(project_dir: Path | None) -> str | None:
 
 
 def normalize_config_dicts_for_runtime(config_dicts: list[dict], project_dir: Path | None = None) -> None:
-    intrinsics_image_extension = _intrinsics_image_extension(project_dir)
+    intrinsics_image_extension = None
+    if pose2sim_intrinsics_video_extraction_bug_present():
+        intrinsics_image_extension = _intrinsics_image_extension(project_dir)
     uses_percent_trimmed_extrema = pose2sim_uses_percent_trimmed_extrema()
     for config in config_dicts:
+        adapt_official_fields(config)
         if uses_percent_trimmed_extrema:
             kinematics = config.get("kinematics", {})
             value = kinematics.get("trimmed_extrema_percent")
@@ -71,6 +81,19 @@ def normalize_config_dicts_for_runtime(config_dicts: list[dict], project_dir: Pa
             extension = str(intrinsics.get("intrinsics_extension", "")).lower().lstrip(".")
             if extension in CALIBRATION_VIDEO_EXTENSIONS:
                 intrinsics["intrinsics_extension"] = intrinsics_image_extension
+
+
+def prepare_calibration(session_dir: Path, calibration: dict) -> None:
+    if calibration.get("calibration_type") != "calculate":
+        return
+    folder = session_dir / "calibration"
+    if calibration_import_pending(session_dir, "intrinsics"):
+        calibration.setdefault("calculate", {}).setdefault("intrinsics", {})["overwrite_intrinsics"] = True
+        print("已导入新的内参资料，本次重新计算内参。", flush=True)
+    if uses_modern_calibration():
+        changed = upgrade_image_labels(folder)
+        if changed:
+            print(f"已备份并适配 {changed} 条旧校准标注，请在官方窗口核对。", flush=True)
 
 
 def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = False) -> None:
@@ -98,6 +121,8 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
             print("跳过多机位同步：用户选择视频已硬同步。", flush=True)
             continue
         print(f"\n==== 开始：{STEP_LABELS.get(step, step)} ====", flush=True)
+        if step == "calibration":
+            prepare_calibration(Path(pipeline.session_dir), pipeline.config_dicts[0].get("calibration", {}))
         if step == "reports":
             generate_reports_for_project(project_dir, output_dir(project_dir.name))
         elif step == "markerAugmentation":
@@ -112,6 +137,8 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
                     config.setdefault("kinematics", {})["use_augmentation"] = False
                 print(f"标记点增强失败，已切换为不使用增强继续运行: {exc}", flush=True)
         elif step == "kinematics":
+            if any(c.get("kinematics", {}).get("make_bvh") for c in pipeline.config_dicts):
+                print("已按原配置启用 BVH 导出。Pose2Sim 0.10.51 与 OpenSim 4.5.2 组合下动画可能静止，请核对。", flush=True)
             if marker_aug_failed:
                 for config in pipeline.config_dicts:
                     config.setdefault("kinematics", {})["use_augmentation"] = False

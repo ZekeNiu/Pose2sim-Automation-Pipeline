@@ -74,6 +74,8 @@ def settings_from_config(project_name: str, config: dict[str, Any]) -> PipelineS
     calculate = calibration.get("calculate", {})
     intrinsics = calculate.get("intrinsics", {})
     extrinsics = calculate.get("extrinsics", {})
+    board = extrinsics.get("static", extrinsics.get("board", {}))
+    scene_points = extrinsics.get("scene", {}).get("object_coords_3d")
     filtering = config.get("filtering", {})
     butterworth = filtering.get("butterworth", {})
     marker_augmentation = config.get("markerAugmentation", {})
@@ -84,7 +86,8 @@ def settings_from_config(project_name: str, config: dict[str, Any]) -> PipelineS
     if calibration_type == "convert":
         calibration_mode = "convert"
     else:
-        calibration_mode = "board" if extrinsics.get("extrinsics_method") == "board" else "scene"
+        method = extrinsics.get("extrinsics_method", "scene")
+        calibration_mode = "board" if method in {"board", "chess_static", "charuco_static"} else method
 
     participant_height = project.get("participant_height")
     participant_mass = project.get("participant_mass")
@@ -102,13 +105,14 @@ def settings_from_config(project_name: str, config: dict[str, Any]) -> PipelineS
         pose_model=str(pose.get("pose_model", "Body_with_feet")),
         speed_preset=_speed_preset_from_pose(pose.get("mode")),
         calibration_mode=calibration_mode,
-        intrinsics_inner_corners=tuple(intrinsics.get("intrinsics_corners_nb", [4, 7])),
-        intrinsics_square_size_mm=float(intrinsics.get("intrinsics_square_size", 35.0)),
+        intrinsics_inner_corners=tuple(intrinsics.get("corners_nb", intrinsics.get("intrinsics_corners_nb", [4, 7]))),
+        intrinsics_square_size_mm=float(intrinsics.get("square_size", intrinsics.get("intrinsics_square_size", 35.0))),
         intrinsics_extension=str(intrinsics.get("intrinsics_extension", "mp4")),
-        extrinsics_inner_corners=tuple(extrinsics.get("board", {}).get("extrinsics_corners_nb", [4, 7])),
-        extrinsics_square_size_mm=float(extrinsics.get("board", {}).get("extrinsics_square_size", 45.0)),
+        extrinsics_inner_corners=tuple(board.get("corners_nb", board.get("extrinsics_corners_nb", [4, 7]))),
+        extrinsics_square_size_mm=float(board.get("square_size", board.get("extrinsics_square_size", 45.0))),
         extrinsics_extension=str(extrinsics.get("extrinsics_extension", "mp4")),
-        extrinsics_board_position=str(extrinsics.get("board", {}).get("board_position", "horizontal")),
+        extrinsics_board_position=str(board.get("board_position", "horizontal")),
+        scene_points_text=repr(scene_points) if scene_points else "",
         external_calibration_format=str(convert.get("convert_from", "qualisys")),
         skip_synchronization=False,
         sync_times_seconds=_sync_times(synchronization.get("approx_time_maxspeed")),
@@ -182,19 +186,6 @@ DEFAULT_COMPATIBILITY_PATHS = [
     ("kinematics", "ik_filter_type"),
 ]
 
-CALIBRATION_PATHS = [
-    ("calibration", "calibration_type"),
-    ("calibration", "calculate", "intrinsics", "intrinsics_extension"),
-    ("calibration", "calculate", "intrinsics", "intrinsics_corners_nb"),
-    ("calibration", "calculate", "intrinsics", "intrinsics_square_size"),
-    ("calibration", "calculate", "extrinsics", "extrinsics_method"),
-    ("calibration", "calculate", "extrinsics", "extrinsics_extension"),
-    ("calibration", "calculate", "extrinsics", "board", "board_position"),
-    ("calibration", "calculate", "extrinsics", "board", "extrinsics_corners_nb"),
-    ("calibration", "calculate", "extrinsics", "board", "extrinsics_square_size"),
-    ("calibration", "calculate", "extrinsics", "scene", "object_coords_3d"),
-]
-
 CONVERT_CALIBRATION_PATHS = [
     ("calibration", "calibration_type"),
     ("calibration", "convert", "convert_from"),
@@ -218,8 +209,38 @@ def merged_config(project_dir: Path, existing_config: dict[str, Any], settings: 
         for path in CONVERT_CALIBRATION_DEFAULT_PATHS:
             _set_nested_if_missing(merged, generated, path)
     else:
-        for path in CALIBRATION_PATHS:
-            _set_nested(merged, generated, path)
+        if settings.calibration_mode not in {"scene", "board"}:
+            raise ValueError("此项目使用其他外参方法，请保留原配置或选择支持的校准方式。")
+        calibration = merged.setdefault("calibration", {})
+        calibration["calibration_type"] = "calculate"
+        defaults = generated["calibration"]["calculate"]
+        calc = calibration.setdefault("calculate", {})
+        intr = calc.setdefault("intrinsics", defaults["intrinsics"])
+        ext = calc.setdefault("extrinsics", defaults["extrinsics"])
+        # Keep each project's field names. Board dimensions are not editable in the GUI.
+        if any(k in intr for k in ("board_type", "corners_nb", "square_size")):
+            intr["square_size"] = float(settings.intrinsics_square_size_mm)
+        else:
+            intr.setdefault("intrinsics_corners_nb", list(settings.intrinsics_inner_corners))
+            intr["intrinsics_square_size"] = float(settings.intrinsics_square_size_mm)
+            intr["intrinsics_extension"] = settings.intrinsics_extension
+        if "static" in ext or ("board" not in ext and "static" in defaults["extrinsics"]):
+            board = ext.setdefault("static", {})
+            board.setdefault("corners_nb", list(settings.extrinsics_inner_corners))
+            board["square_size"] = float(settings.extrinsics_square_size_mm)
+            board_method = "charuco_static" if ext.get("extrinsics_method") == "charuco_static" else "chess_static"
+        else:
+            board = ext.setdefault("board", {})
+            board.setdefault("extrinsics_corners_nb", list(settings.extrinsics_inner_corners))
+            board["extrinsics_square_size"] = float(settings.extrinsics_square_size_mm)
+            ext["extrinsics_extension"] = settings.extrinsics_extension
+            board_method = "board"
+        board["board_position"] = settings.extrinsics_board_position
+        if settings.calibration_mode == "scene":
+            ext["extrinsics_method"] = "scene"
+            ext.setdefault("scene", {})["object_coords_3d"] = defaults["extrinsics"]["scene"]["object_coords_3d"]
+        else:
+            ext["extrinsics_method"] = board_method
     return merged
 
 

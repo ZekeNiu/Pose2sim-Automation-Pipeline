@@ -21,7 +21,8 @@ def test_runtime_config_normalizes_old_trimmed_extrema_units(monkeypatch) -> Non
     assert config_dicts[1]["kinematics"]["trimmed_extrema_percent"] == 40
 
 
-def test_runtime_config_switches_intrinsics_video_extension_to_png(tmp_path: Path) -> None:
+def test_runtime_config_switches_intrinsics_video_extension_to_png(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("pose2sim_pipeline_gui.pipeline_cli.pose2sim_intrinsics_video_extraction_bug_present", lambda: True)
     cam_dir = tmp_path / "calibration" / "intrinsics" / "cam01"
     cam_dir.mkdir(parents=True)
     (cam_dir / "cam01_intrinsics.mp4").write_bytes(b"video")

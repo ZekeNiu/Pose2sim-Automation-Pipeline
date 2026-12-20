@@ -21,6 +21,7 @@ from .config_builder import (
     EXTERNAL_CALIBRATION_FORMAT_OPTIONS,
 )
 from .environment import (
+    VERIFIED_POSE2SIM_VERSION,
     check_environment,
     pose2sim_supports_lower_body,
     repair_caliscope_gui as repair_caliscope_gui_process,
@@ -527,7 +528,7 @@ class Pose2SimChineseApp(ctk.CTk):
         for col, header in enumerate(headers):
             ctk.CTkLabel(self.scene_points_frame, text=header).grid(row=1, column=col, sticky="w", pady=(4, 2))
         self.scene_point_entries: list[tuple[ctk.CTkEntry, ctk.CTkEntry, ctk.CTkEntry, ctk.CTkEntry, ctk.CTkEntry]] = []
-        default_notes = [
+        self.default_scene_notes = [
             "地面左前角/胶带十字",
             "地面前中点/胶带十字",
             "前方低高度点",
@@ -539,9 +540,10 @@ class Pose2SimChineseApp(ctk.CTk):
             "地面左后角/胶带十字",
             "地面右后角/胶带十字",
         ]
-        for coords, note in zip(DEFAULT_SCENE_POINTS[:10], default_notes):
+        for coords, note in zip(DEFAULT_SCENE_POINTS[:10], self.default_scene_notes):
             self._add_scene_point_row(coords, note)
         scene_point_controls = ctk.CTkFrame(self.scene_points_frame, fg_color="transparent")
+        self.scene_point_controls = scene_point_controls
         scene_point_controls.grid(row=MAX_SCENE_POINTS + 2, column=0, columnspan=5, sticky="w", pady=(8, 0))
         self.add_scene_point_button = ctk.CTkButton(
             scene_point_controls,
@@ -882,9 +884,20 @@ class Pose2SimChineseApp(ctk.CTk):
         if self.workspace is None:
             return
         config_path = self.workspace.project_dir / "Config.toml"
+        config = load_config(config_path)
+        settings = settings_from_config(self.workspace.name, config)
+        scene = config.get("calibration", {}).get("calculate", {}).get("extrinsics", {}).get("scene", {})
+        points = scene.get("object_coords_3d") or DEFAULT_SCENE_POINTS
+        for entries in self.scene_point_entries:
+            for entry in entries:
+                entry.destroy()
+        self.scene_point_entries.clear()
+        for index, coords in enumerate(points):
+            self._add_scene_point_row(coords, self.default_scene_notes[index] if points == DEFAULT_SCENE_POINTS else "")
+        self.scene_point_controls.grid(row=max(len(points), MAX_SCENE_POINTS) + 2)
+        self._update_scene_point_buttons()
         if not config_path.exists():
             return
-        settings = settings_from_config(self.workspace.name, load_config(config_path))
         self.analysis_object_var.set("多人" if settings.multi_person else "单人")
         self._on_analysis_object_change()
         height_values = settings.participant_heights_m if settings.multi_person and settings.participant_heights_m else []
@@ -981,7 +994,7 @@ class Pose2SimChineseApp(ctk.CTk):
     def _pose_model_value(self) -> str:
         pose_model = POSE_MODEL_OPTIONS.get(self.pose_model_box.get(), self.pose_model_box.get())
         if pose_model == "Lower_body" and not pose2sim_supports_lower_body():
-            raise ValueError("下肢模式需要 Pose2Sim 0.10.44 或更高版本。当前环境请先升级到 Python 3.11+ 并安装 Pose2Sim 0.10.47。")
+            raise ValueError("下肢模式需要 Python 3.11 或更高版本，并安装 Pose2Sim 0.10.44 或更高版本。")
         return pose_model
 
     def _speed_preset_value(self) -> str:
@@ -1259,7 +1272,7 @@ class Pose2SimChineseApp(ctk.CTk):
                 f"同步动作时间应填写 1 个值，或与机位数量一致的 {video_count} 个值。",
             )
             return False
-        if status.has_calibration_toml:
+        if status.has_calibration_toml and not status.calibration_pending:
             return True
         if settings.calibration_mode == "convert":
             if not status.has_calibration_source:
@@ -1462,7 +1475,7 @@ class Pose2SimChineseApp(ctk.CTk):
     def update_pose2sim(self) -> None:
         proceed = messagebox.askyesno(
             "确认更新 Pose2Sim",
-            "当前 GUI 主要按 Pose2Sim 0.10.47 验证。Pose2Sim 0.10.44+ 需要 Python 3.11 或更高版本；"
+            f"当前 GUI 主要按 Pose2Sim {VERIFIED_POSE2SIM_VERSION} 验证。Pose2Sim 0.10.44+ 需要 Python 3.11 或更高版本；"
             "如果当前环境仍是 Python 3.10，pip 通常只能安装到 0.10.43。\n\n"
             "继续后会运行 pip install --upgrade pose2sim，并在结束后重新检查实际版本。是否继续？",
         )
@@ -1655,7 +1668,7 @@ class Pose2SimChineseApp(ctk.CTk):
         files = self._confirm_file_order(
             files,
             "确认内参资料相机顺序",
-            "请确认内参棋盘格资料对应的相机编号。这个顺序必须和测试视频、外参资料一致。",
+            "按测试视频顺序选择全部机位。重新导入会归档旧内参资料，下次运行重新计算内参。",
         )
         if not files:
             return
@@ -1695,7 +1708,7 @@ class Pose2SimChineseApp(ctk.CTk):
         files = self._confirm_file_order(
             files,
             "确认外参资料相机顺序",
-            "请确认外参资料对应的相机编号。这个顺序必须和测试视频、内参资料一致。",
+            "按测试视频顺序选择全部机位。重新导入会归档旧外参资料，下次运行重新校准外参。",
         )
         if not files:
             return
@@ -1841,14 +1854,15 @@ class Pose2SimChineseApp(ctk.CTk):
         except FileExistsError as exc:
             overwrite = messagebox.askyesno(
                 "保护已有配置",
-                f"{exc}\n\n是否先备份已有 Config.toml，再用当前 GUI 参数覆盖？\n选择“否”会保留原配置。",
+                f"{exc}\n\n是否先备份已有 Config.toml，再更新界面管理的参数？\n选择“否”会保留原配置。",
             )
             if not overwrite:
                 self._append(self.run_text, "已保留现有 Config.toml，未覆盖。")
                 return None
-            config = workspace.write_config(settings, overwrite=True, backup=True)
-            self._append(self.run_text, "已备份旧 Config.toml，并写入当前 GUI 配置。")
-            return config
+            result = workspace.apply_settings_to_config(settings)
+            if result.changed:
+                self._append(self.run_text, "已备份旧配置并更新界面参数。")
+            return result.path
 
     def run_pipeline(self) -> None:
         if self.analysis_running or self.forcepose_panel.busy:
@@ -1869,7 +1883,7 @@ class Pose2SimChineseApp(ctk.CTk):
                     return
                 will_calibrate = (
                     settings.calibration_mode != "convert"
-                    and not status_before.has_calibration_toml
+                    and (not status_before.has_calibration_toml or status_before.calibration_pending)
                     and self._will_run_step(status_before, config_preview.changed, report_only, "calibration")
                 )
                 will_manual_sync = (

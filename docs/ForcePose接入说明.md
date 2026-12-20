@@ -1,12 +1,14 @@
 # ForcePose 接入与维护
 
-## 交付状态（2026-09-02）
+## 交付状态（2026-12-20）
 
 已实现中文界面、独立安装器、姿态准备、官方模型推理适配、报告和 OpenSim 数据出口。**尚未通过真实预训练模型的端到端验收，不应宣称已经可用于正式受力分析。**
 
 阻碍是官方 `https://prism.eecs.umich.edu/natlouis/forcepose/coco_2d.tar.gz` 下载的证书验证失败。Windows 报证书过期，Python 报证书链无效。正常 HTTPS、其他官方主机、本机已有文件及归档查询均未取得可验证模型。未关闭 TLS 验证，未使用随机权重替代。
 
 界面会显示“推理组件已安装，尚缺官方模型”，禁用开始按钮。其他 Pose2Sim/Caliscope 功能不依赖此模型。
+
+升级后使用真实 180 帧短视频完成单机位姿态识别，得到 150 个 50 Hz、17 点二维输入样本。该检查不涉及受力预测。组件自检通过时，导入本地模型不再强制联网下载源码或重新安装依赖。主环境 Pose2Sim 版本变更会使专用二维识别缓存失效；动作分析重跑保留受力输出。
 
 ## 用户操作
 
@@ -20,7 +22,7 @@
 
 ## 环境与上游
 
-- 主环境：`D:\Application\Anaconda\envs\sports3d\python.exe`，本轮读取为 Python 3.11.15、Pose2Sim 0.10.49、OpenSim 4.5.2，未修改该环境。
+- 主环境：`D:\Application\Anaconda\envs\sports3d\python.exe`，Python 3.11.15、Pose2Sim 0.10.51、OpenSim 4.5.2。主环境升级与受力模块的安装分开进行。
 - 独立环境：`D:\Application\Anaconda\envs\sports3d_forcepose\python.exe`，Python 3.11.16、torch 2.8.0+cu128、torchvision 0.23.0+cu128、NumPy 1.26.4、timm 0.4.12、einops 0.4.1。冻结清单为 `requirements-forcepose-lock.txt`。
 - 独立环境不安装 Pose2Sim、Sports2D、OpenSim。二维识别由原 `sports3d` 子进程执行。`POSE2SIM_FORCEPOSE_PYTHON` 可指定独立解释器；主环境继续使用 `POSE2SIM_GUI_PYTHON`。
 - 官方仓库：<https://github.com/MichiganCOG/ForcePose>，提交固定为 `1bfa0c477b00e7e940ab6419fcea121840a342a7`，保存在忽略目录 `tools/forcepose/`，保留上游 MIT 许可证。

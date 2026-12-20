@@ -14,6 +14,7 @@ import tempfile
 import numpy as np
 import toml
 
+from .environment import installed_pose2sim_version
 from .forcepose_data import (
     ForcePoseSettings, PreparedPose, file_hash, frame_number, prepare_sequence, probe_timeline, read_keypoints,
 )
@@ -112,7 +113,8 @@ def context_files(trial: Path, video: Path) -> list[Path]:
 
 
 def private_pose_destination(trial: Path, video: Path, config: dict) -> Path:
-    identity = {"video_sha256": file_hash(video), "pose": config.get("pose", {}), "adapter": ADAPTER_VERSION}
+    identity = {"video_sha256": file_hash(video), "pose": config.get("pose", {}), "adapter": ADAPTER_VERSION,
+                "pose2sim": installed_pose2sim_version()}
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
     return trial / "forcepose" / "pose_input" / key
 
@@ -256,7 +258,7 @@ def prepare_private_pose(trial: Path, video: Path, destination: Path) -> None:
     defaults["project"]["frame_range"] = "all"
     defaults["project"]["multi_person"] = False
     defaults["pose"].update(pose_model="Body_with_feet", overwrite_pose=True, output_format="openpose",
-                           save_video="none", save_images="none", display_detection=False)
+                           save_video="none", save_images="none", display_detection=False, run_pose_editor=False)
     destination.mkdir(parents=True, exist_ok=True)
     video_dir = destination / "videos"
     video_dir.mkdir(exist_ok=True)

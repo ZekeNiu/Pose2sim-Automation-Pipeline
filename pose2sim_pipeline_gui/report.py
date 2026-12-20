@@ -122,7 +122,27 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
     log_path = project_dir / "logs.txt"
     if log_path.exists():
         text = log_path.read_text(encoding="utf-8", errors="replace")
-        intrinsics_matches = [float(value) for value in re.findall(r"Intrinsics error:\s*([0-9.]+)\s*px", text)]
+        calibration_log = text.rsplit("Camera calibration", 1)[-1]
+        if ("Intrinsic parameters will be estimated with extrinsics" in calibration_log
+                or "Missing intrinsics for some cameras" in calibration_log):
+            _add_quality_check(
+                sections=sections, rows=rows, risk_scores=risk_scores, category="校准", metric="内参来源",
+                current="全部或部分机位改由外参点估算内参", good_range="各机位均有实测内参",
+                caution_range="存在估算内参", score=2,
+                explanation="外参点估算依赖镜头和画面中心等假设，不能视为棋盘格校准成功。",
+                suggestion="检查内参视频、板型和方格尺寸，重新导入清晰的棋盘格视频后再校准。",
+            )
+        sparse = re.findall(r"Corners were detected only on (\d+) images for camera ([^\r\n]+?)\. Calibration",
+                            calibration_log)
+        if sparse:
+            _add_quality_check(
+                sections=sections, rows=rows, risk_scores=risk_scores, category="校准", metric="内参有效图片数",
+                current="、".join(f"{cam}：{count} 张" for count, cam in sparse),
+                good_range="每机位至少 10 张", caution_range="少于 10 张", score=2,
+                explanation="检测到棋盘格的图片较少，内参可能不稳定。",
+                suggestion="补拍不同位置、角度和距离的棋盘格，并重新导入全部机位的内参视频。",
+            )
+        intrinsics_matches = [float(value) for value in re.findall(r"Intrinsics error:\s*([0-9.]+)\s*px", calibration_log)]
         if intrinsics_matches:
             max_value = max(intrinsics_matches)
             score = 1 if max_value <= 0.5 else 2 if max_value <= 1.0 else 3
@@ -142,7 +162,7 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
 
         residual_matches = re.findall(
             r"Residual \(RMS\) calibration errors.*?\[([^\]]+)\]\s*px.*?corresponds to\s*\[([^\]]+)\]\s*mm",
-            text,
+            calibration_log,
             flags=re.IGNORECASE | re.DOTALL,
         )
         if residual_matches:
@@ -169,7 +189,7 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                     suggestion="点集中在小棋盘格或画面边缘时，优先改用分布更大的场景点，或使用更大棋盘格并让其覆盖更多运动空间。",
                 )
         else:
-            residual_line_matches = re.findall(r"Residual \(RMS\) calibration errors.*", text, flags=re.IGNORECASE)
+            residual_line_matches = re.findall(r"Residual \(RMS\) calibration errors.*", calibration_log, flags=re.IGNORECASE)
             if residual_line_matches:
                 values = _numbers_from_brackets(residual_line_matches[-1])
                 if values:

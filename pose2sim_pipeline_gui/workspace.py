@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import shutil
+import tempfile
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -176,41 +178,68 @@ class ProjectWorkspace:
         return infos
 
     def import_intrinsics(self, files: list[Path]) -> list[Path]:
-        self.create()
-        outputs: list[Path] = []
-        for index, file_path in enumerate(files, start=1):
-            cam = f"cam{index:02d}"
-            source = self.project_dir / "source" / "calibration_intrinsics" / f"{cam}{file_path.suffix.lower()}"
-            shutil.copy2(file_path, source)
-            cam_dir = self.project_dir / "calibration" / "intrinsics" / cam
-            cam_dir.mkdir(parents=True, exist_ok=True)
-            suffix = file_path.suffix.lower()
-            if suffix in IMAGE_EXTENSIONS:
-                output = cam_dir / f"{cam}_intrinsics{suffix}"
-                shutil.copy2(source, output)
-            else:
-                output = cam_dir / f"{cam}_intrinsics.mp4"
-                normalize_video(source, output)
-                if pose2sim_intrinsics_video_extraction_bug_present():
-                    extract_calibration_video_frames(output, cam_dir, extract_every_N_sec=1, overwrite=True)
-            outputs.append(output)
-        return outputs
+        return self._import_calibration_media("intrinsics", files)
 
     def import_extrinsics(self, files: list[Path]) -> list[Path]:
+        return self._import_calibration_media("extrinsics", files)
+
+    def _import_calibration_media(self, kind: str, files: list[Path]) -> list[Path]:
+        if not files:
+            return []
         self.create()
+        raw = self.project_dir / "source" / f"calibration_{kind}"
+        active = self.project_dir / "calibration" / kind
+        labels = active.parent / "Image_points.json"
+        intrinsic = kind == "intrinsics"
+        pre_extract = intrinsic and pose2sim_intrinsics_video_extraction_bug_present()
         outputs: list[Path] = []
-        for index, file_path in enumerate(files, start=1):
-            cam = f"cam{index:02d}"
-            source = self.project_dir / "source" / "calibration_extrinsics" / f"{cam}{file_path.suffix.lower()}"
-            shutil.copy2(file_path, source)
-            suffix = file_path.suffix.lower()
-            if suffix in IMAGE_EXTENSIONS:
-                output = self.project_dir / "calibration" / "extrinsics" / f"{cam}{suffix}"
-                shutil.copy2(source, output)
-            else:
-                output = self.project_dir / "calibration" / "extrinsics" / f"{cam}.mp4"
-                normalize_video(source, output)
-            outputs.append(output)
+        # Pose2Sim reuses any matching PNG. Publish a complete set only after all cameras succeed.
+        with tempfile.TemporaryDirectory(dir=raw.parent) as temp:
+            stage = Path(temp)
+            (stage / raw.name).mkdir()
+            (stage / kind).mkdir()
+            for index, file_path in enumerate(files, start=1):
+                cam = f"cam{index:02d}"
+                suffix = file_path.suffix.lower()
+                source = stage / raw.name / f"{cam}{suffix}"
+                shutil.copy2(file_path, source)
+                stem = Path(cam) / f"{cam}_intrinsics" if intrinsic else Path(cam)
+                relative = stem.with_suffix(suffix if suffix in IMAGE_EXTENSIONS else ".mp4")
+                output = stage / kind / relative
+                output.parent.mkdir(exist_ok=True)
+                if suffix in IMAGE_EXTENSIONS:
+                    shutil.copy2(source, output)
+                else:
+                    normalize_video(source, output)
+                    if pre_extract:
+                        extract_calibration_video_frames(output, output.parent, extract_every_N_sec=1, overwrite=True)
+                outputs.append(active / relative)
+            (stage / raw.name / ".imported").touch()
+            targets = [raw, active]
+            if labels.is_file():
+                data = json.loads(labels.read_text(encoding="utf-8-sig"))
+                if data.get(kind):
+                    data[kind] = []
+                    (stage / labels.name).write_text(json.dumps(data, indent=2), encoding="utf-8")
+                    targets.append(labels)
+            archive = raw.parent / "_archive" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            moves = []
+            try:
+                for target in targets:
+                    if target.is_dir() and not any(target.iterdir()):
+                        backup = stage / f"empty_{target.name}"
+                    else:
+                        archive.mkdir(parents=True, exist_ok=True)
+                        backup = archive / target.name
+                    target.rename(backup)
+                    moves.append((backup, target))
+                    replacement = stage / target.name
+                    replacement.rename(target)
+                    moves.append((target, replacement))
+            except OSError:
+                for src, dest in reversed(moves):
+                    src.rename(dest)
+                raise
         return outputs
 
     def import_external_calibration(self, files: list[Path]) -> list[Path]:
@@ -266,6 +295,8 @@ class ProjectWorkspace:
             return False
         newest_result_time = max(path.stat().st_mtime for path in status.mot_files if path.exists())
         input_paths = [self.project_dir / "Config.toml"]
+        if status.calibration_type != "convert":
+            input_paths.extend((self.project_dir / "source").glob("calibration_*/.imported"))
         calibration_dir = self.project_dir / "calibration"
         if calibration_dir.exists():
             input_paths.extend(path for path in calibration_dir.glob("*.toml") if path.is_file())
@@ -285,8 +316,17 @@ class ProjectWorkspace:
                 removed.append(target)
         if self.output_dir.exists():
             target = assert_under_workspace(self.output_dir)
-            shutil.rmtree(target)
-            removed.append(target)
+            for item in target.iterdir():
+                if item.name.lower() == "forcepose":
+                    continue
+                assert_under_workspace(item)
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+                removed.append(item)
+            if not any(target.iterdir()):
+                target.rmdir()
         return removed
 
 

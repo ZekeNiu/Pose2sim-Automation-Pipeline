@@ -172,6 +172,28 @@ def install_forcepose(process: ForcePoseProcess, on_log, local_package: Path | N
             raise RuntimeError("官方模型暂时无法下载。请稍后重试，或使用已下载的官方模型包。" + f"\n详细原因：{exc}") from exc
     else:
         record = {"source": "existing", "sha256": file_hash(WEIGHTS_PATH)}
+    try:
+        if pending_model and "weights" in check_forcepose_environment().details:
+            on_log("使用已安装的组件，在本机校验模型。")
+        else:
+            _install_components(process, on_log)
+        process.run([str(FORCEPOSE_PYTHON), str(WORKER), "--check", "--repo", str(REPO_DIR),
+                     "--weights", str(candidate if pending_model else WEIGHTS_PATH)], on_log)
+        process.check_cancelled()
+        if pending_model:
+            candidate.replace(WEIGHTS_PATH)
+    finally:
+        if pending_model:
+            candidate.unlink(missing_ok=True)
+    record["upstream_commit"] = UPSTREAM_COMMIT
+    (WEIGHTS_PATH.parent / "source.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    status = check_forcepose_environment()
+    if not status.ready:
+        raise RuntimeError(status.message)
+    on_log(status.message)
+
+
+def _install_components(process: ForcePoseProcess, on_log) -> None:
     if not FORCEPOSE_PYTHON.exists():
         conda = SPORTS3D_PYTHON.parent.parent.parent / "Scripts" / "conda.exe"
         if not conda.is_file():
@@ -189,14 +211,3 @@ def install_forcepose(process: ForcePoseProcess, on_log, local_package: Path | N
     process.run([str(FORCEPOSE_PYTHON), "-m", "pip", "install", "-r", str(WORKSPACE_ROOT / "requirements-forcepose-lock.txt"),
                  "--upgrade-strategy", "only-if-needed", "--progress-bar", "off"], on_log)
     process.run([str(FORCEPOSE_PYTHON), "-m", "pip", "check"], on_log)
-    process.run([str(FORCEPOSE_PYTHON), str(WORKER), "--check", "--repo", str(REPO_DIR),
-                 "--weights", str(candidate if pending_model else WEIGHTS_PATH)], on_log)
-    process.check_cancelled()
-    if pending_model:
-        candidate.replace(WEIGHTS_PATH)
-    record["upstream_commit"] = UPSTREAM_COMMIT
-    (WEIGHTS_PATH.parent / "source.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-    status = check_forcepose_environment()
-    if not status.ready:
-        raise RuntimeError(status.message)
-    on_log(status.message)

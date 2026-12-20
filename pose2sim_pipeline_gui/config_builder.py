@@ -7,7 +7,7 @@ from typing import Any
 
 import toml
 
-from .environment import pose2sim_uses_percent_trimmed_extrema
+from .environment import pose2sim_uses_percent_trimmed_extrema, uses_modern_calibration
 from .models import PipelineSettings
 
 
@@ -110,6 +110,33 @@ def trimmed_extrema_config_value(value: float) -> float:
     if pose2sim_uses_percent_trimmed_extrema():
         return numeric * 100 if 0 < numeric <= 1 else numeric
     return numeric / 100 if numeric > 1 else numeric
+
+
+def adapt_official_fields(config: dict) -> None:
+    """Translate legacy fields for Pose2Sim 0.10.50+ without overriding explicit native settings."""
+    pose = config.setdefault("pose", {})
+    pose.setdefault("run_pose_editor", False)
+    if not uses_modern_calibration():
+        return
+    # 0.10.51's BVH writer passes an unsupported keyword to OpenSim 4.5.2.
+    config.setdefault("kinematics", {}).setdefault("make_bvh", False)
+    if "average_likelihood_threshold_pose" in pose:
+        pose.setdefault("average_likelihood_threshold", pose["average_likelihood_threshold_pose"])
+    calculate = config.get("calibration", {}).get("calculate", {})
+    intr = calculate.get("intrinsics", {})
+    if "intrinsics_corners_nb" in intr or "intrinsics_square_size" in intr:
+        intr.setdefault("board_type", "chess")
+        intr.setdefault("corners_nb", intr.get("intrinsics_corners_nb", [4, 7]))
+        intr.setdefault("square_size", intr.get("intrinsics_square_size", 60))
+    ext = calculate.get("extrinsics", {})
+    if ext.get("extrinsics_method") == "board":
+        ext["extrinsics_method"] = "chess_static"
+    if "board" in ext:
+        board = ext["board"]
+        static = ext.setdefault("static", {})
+        static.setdefault("board_position", board.get("board_position", "vertical"))
+        static.setdefault("corners_nb", board.get("extrinsics_corners_nb", [4, 7]))
+        static.setdefault("square_size", board.get("extrinsics_square_size", 60))
 
 
 def build_config_dict(project_dir: Path, settings: PipelineSettings) -> dict[str, Any]:
@@ -260,6 +287,13 @@ def build_config_dict(project_dir: Path, settings: PipelineSettings) -> dict[str
             "use_custom_logging": False,
         },
     }
+    adapt_official_fields(config)
+    if uses_modern_calibration():
+        calculate = config["calibration"]["calculate"]
+        for key in ("intrinsics_corners_nb", "intrinsics_square_size", "intrinsics_extension"):
+            del calculate["intrinsics"][key]
+        del calculate["extrinsics"]["board"], calculate["extrinsics"]["extrinsics_extension"]
+        del config["pose"]["average_likelihood_threshold_pose"]
     return config
 
 

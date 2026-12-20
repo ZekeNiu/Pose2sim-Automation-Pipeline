@@ -18,6 +18,7 @@ class _Completed:
 
 
 def test_pose2sim_intrinsics_bug_detection_uses_extract_frames_source(monkeypatch) -> None:
+    monkeypatch.setattr("pose2sim_pipeline_gui.environment.installed_pose2sim_version", lambda: "0.10.49")
     fake_pose2sim = ModuleType("Pose2Sim")
     fake_calibration = SimpleNamespace(extract_frames=object())
     fake_pose2sim.calibration = fake_calibration
@@ -101,6 +102,6 @@ def test_environment_warns_when_python_310_cannot_install_new_pose2sim(monkeypat
 
     assert not status.errors
     assert any("Python >= 3.11" in warning for warning in status.warnings)
-    assert any("0.10.47" in warning for warning in status.warnings)
+    assert any("0.10.51" in warning for warning in status.warnings)
     assert is_error is True
     assert "不支持 Pose2Sim 0.10.44+" in message

@@ -21,6 +21,7 @@ class ProjectStatus:
     has_videos: bool = False
     has_calibration_source: bool = False
     has_calibration_toml: bool = False
+    calibration_pending: bool = False
     has_pose: bool = False
     has_sync: bool = False
     has_pose_3d: bool = False
@@ -50,6 +51,8 @@ class ProjectStatus:
 
     @property
     def recommended_action(self) -> str:
+        if self.calibration_pending:
+            return "校准资料已更新，请重新运行完整流程"
         if self.has_kinematics:
             return "仅生成报告"
         if self.is_batch:
@@ -61,15 +64,15 @@ class ProjectStatus:
     @property
     def missing_steps(self) -> list[str]:
         steps: list[str] = []
-        if not self.has_calibration_toml:
+        if not self.has_calibration_toml or self.calibration_pending:
             steps.append("calibration")
         if not self.has_pose:
             steps.append("poseEstimation")
         if not self.has_sync:
             steps.append("synchronization")
-        if not self.has_pose_3d:
+        if not self.has_pose_3d or self.calibration_pending:
             steps.extend(["personAssociation", "triangulation", "filtering"])
-        if not self.has_kinematics:
+        if not self.has_kinematics or self.calibration_pending:
             if self.marker_augmentation_enabled:
                 steps.append("markerAugmentation")
             steps.append("kinematics")
@@ -143,9 +146,19 @@ def _has_calibration_source(project_dir: Path) -> bool:
     return False
 
 
+def calibration_import_pending(project_dir: Path, kind: str | None = None) -> bool:
+    sources = project_dir / "source"
+    markers = sources.glob(f"calibration_{kind or '*'}/.imported")
+    last_import = max((p.stat().st_mtime_ns for p in markers), default=0)
+    if not last_import:
+        return False
+    results = (project_dir / "calibration").glob("*.toml")
+    return last_import > max((p.stat().st_mtime_ns for p in results if p.is_file()), default=0)
+
+
 def _has_calibration_toml(project_dir: Path) -> bool:
     calibration_dir = project_dir / "calibration"
-    return calibration_dir.exists() and any(path.suffix.lower() == ".toml" for path in calibration_dir.rglob("*"))
+    return any(path.is_file() for path in calibration_dir.glob("*.toml"))
 
 
 def _mot_files(project_dir: Path) -> list[Path]:
@@ -178,6 +191,7 @@ def inspect_project(project_dir: Path) -> ProjectStatus:
         has_videos=any(_has_video(directory) for directory in all_dirs),
         has_calibration_source=any(_has_calibration_source(directory) for directory in all_dirs),
         has_calibration_toml=any(_has_calibration_toml(directory) for directory in all_dirs),
+        calibration_pending=calibration_type != "convert" and calibration_import_pending(project_dir),
         has_pose=any((directory / "pose").exists() and any((directory / "pose").iterdir()) for directory in all_dirs),
         has_sync=any((directory / "pose-sync").exists() and any((directory / "pose-sync").iterdir()) for directory in all_dirs),
         has_pose_3d=any((directory / "pose-3d").exists() and any((directory / "pose-3d").iterdir()) for directory in all_dirs),

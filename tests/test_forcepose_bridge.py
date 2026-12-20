@@ -57,12 +57,16 @@ def test_new_or_changed_sources_invalidate_completed_result(tmp_path, change):
     assert result.report_path.is_file()
 
 
-def test_private_pose_cache_tracks_detection_settings_and_video(tmp_path):
+def test_private_pose_cache_tracks_detection_settings_and_video(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "installed_pose2sim_version", lambda: "0.10.49")
     video = tmp_path / "cam01.mp4"
     video.write_bytes(b"first")
     first = bridge.private_pose_destination(tmp_path, video, {"pose": {"mode": "balanced"}})
     assert first == bridge.private_pose_destination(tmp_path, video, {"pose": {"mode": "balanced"}})
     assert first != bridge.private_pose_destination(tmp_path, video, {"pose": {"mode": "performance"}})
+    monkeypatch.setattr(bridge, "installed_pose2sim_version", lambda: "0.10.51")
+    assert first != bridge.private_pose_destination(tmp_path, video, {"pose": {"mode": "balanced"}})
+    monkeypatch.setattr(bridge, "installed_pose2sim_version", lambda: "0.10.49")
     video.write_bytes(b"second")
     assert first != bridge.private_pose_destination(tmp_path, video, {"pose": {"mode": "balanced"}})
 
@@ -76,10 +80,12 @@ def test_private_preparation_does_not_create_a_pose2sim_batch_config(tmp_path, m
     video.parent.mkdir()
     video.write_bytes(b"test video")
     destination = tmp_path / "forcepose" / "pose_input" / "test"
+    (tmp_path / "Config.toml").write_text("[pose]\nrun_pose_editor=true\n", encoding="utf-8")
     bridge.prepare_private_pose(tmp_path, video, destination)
     assert (destination / "pose_input_config.toml").is_file()
     assert not list((tmp_path / "forcepose").rglob("Config.toml"))
     assert calls[0]["pose"]["pose_model"] == "Body_with_feet"
+    assert not calls[0]["pose"]["run_pose_editor"]
     assert calls[0]["project"]["frame_range"] == "all"
 
 
@@ -139,8 +145,11 @@ def test_invalid_replacement_model_does_not_overwrite_previous_weights(tmp_path,
     monkeypatch.setattr(runtime, "REPO_DIR", tmp_path / "repo")
     monkeypatch.setattr(runtime, "FORCEPOSE_PYTHON", Path(__file__))
     (tmp_path / "repo" / ".git").mkdir()
+    monkeypatch.setattr(runtime, "check_forcepose_environment",
+                        lambda: runtime.ForcePoseEnvironment(False, "尚缺模型", {"weights": False}))
     class RejectCheckpoint:
         def run(self, command, on_log):
+            assert "--check" in command, "Installed components should not need network access"
             if "--check" in command:
                 raise RuntimeError("invalid checkpoint")
         def check_cancelled(self):
@@ -148,6 +157,7 @@ def test_invalid_replacement_model_does_not_overwrite_previous_weights(tmp_path,
     with pytest.raises(RuntimeError, match="invalid checkpoint"):
         runtime.install_forcepose(RejectCheckpoint(), lambda line: None, package)
     assert destination.read_bytes() == b"previous weights"
+    assert not destination.with_suffix(".candidate.bin").exists()
 
 
 def test_missing_weights_are_not_reported_as_ready(tmp_path, monkeypatch):

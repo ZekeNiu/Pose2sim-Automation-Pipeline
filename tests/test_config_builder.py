@@ -49,6 +49,7 @@ def test_build_config_keeps_old_trimmed_extrema_units_for_pose2sim_01043(monkeyp
 
 
 def test_build_config_writes_exposed_gui_parameters(monkeypatch) -> None:
+    monkeypatch.setattr("pose2sim_pipeline_gui.config_builder.uses_modern_calibration", lambda: False)
     monkeypatch.setattr("pose2sim_pipeline_gui.config_builder.pose2sim_uses_percent_trimmed_extrema", lambda: True)
     settings = PipelineSettings(
         project_name="demo",
@@ -89,7 +90,8 @@ def test_build_config_writes_exposed_gui_parameters(monkeypatch) -> None:
     assert config["filtering"]["butterworth"]["cut_off_frequency"] == 8.0
 
 
-def test_board_calibration_switches_extrinsics_method() -> None:
+def test_board_calibration_switches_extrinsics_method(monkeypatch) -> None:
+    monkeypatch.setattr("pose2sim_pipeline_gui.config_builder.uses_modern_calibration", lambda: False)
     settings = PipelineSettings(project_name="demo", calibration_mode="board", scene_points_text="not a scene point list")
     config = build_config_dict(Path("D:/Application/Biomechanics/Pose2sim_Pipeline/projects/demo"), settings)
     assert config["calibration"]["calculate"]["extrinsics"]["extrinsics_method"] == "board"
