@@ -1,0 +1,306 @@
+"""Exercise checklist and device UI without opening cameras or downloading any models."""
+
+from pathlib import Path
+from types import SimpleNamespace
+import json
+import time
+
+import pytest
+
+pytest.importorskip("PySide6")
+from PySide6.QtCore import Qt, QCoreApplication, QEvent
+from PySide6.QtWidgets import QApplication, QPlainTextEdit, QPushButton, QWidget
+from pose2sim_pipeline_gui import lab_readiness as readiness, lab_devices as devices
+from pose2sim_pipeline_gui.models import EnvironmentStatus
+from pose2sim_pipeline_gui.kineo_ui import KineoPanel, runtime
+
+
+@pytest.fixture
+def status():
+    return EnvironmentStatus(
+        python_path=Path("python.exe"),
+        python_version="3.11.15",
+        pose2sim_version="0.10.51",
+        opensim_version="4.5.2",
+        customtkinter_version=None,
+        plotly_version="6",
+        openpyxl_version="3",
+        pandas_version="2",
+        pillow_version="12",
+        toml_version="0.10",
+        ffmpeg_path="ffmpeg",
+        ffprobe_path="ffprobe",
+        gpu_hint="CPU",
+        errors=["缺少 customtkinter。"],
+        caliscope_gui_available=False,
+    )
+
+
+@pytest.fixture
+def ui():
+    app = QApplication.instance() or QApplication([])
+    widgets = []
+
+    def register(widget):
+        widget.setAttribute(Qt.WA_DontShowOnScreen)
+        widgets.append(widget)
+        return widget
+
+    def wait(condition):
+        timeout = time.monotonic() + 4
+        while not condition():
+            app.processEvents()
+            time.sleep(0.01)
+            assert time.monotonic() < timeout
+
+    yield register, wait
+    for widget in reversed(widgets):
+        widget.close()
+        widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    app.processEvents()
+
+
+def test_legacy_and_optional_absent_do_not_block_qt(status):
+    assert not status.ok
+    report = readiness.assess(status)
+    assert all(item.ready for item in report.steps)
+    assert not report.caliscope and not report.download
+    assert "customtkinter" not in report.detail
+
+
+def test_checklist_local_model_absent_and_no_silent_download(status, monkeypatch):
+    monkeypatch.setattr(readiness, "check_environment", lambda: status)
+    monkeypatch.setattr(readiness.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+
+    def missing(download):
+        assert download is False
+        raise FileNotFoundError("a.onnx")
+
+    monkeypatch.setattr(readiness, "ensure_live_models", missing)
+    report = readiness.inspect_local()
+    assert report.download and "a.onnx" in report.detail
+    assert [s.key for s in report.steps if not s.ready] == ["models"]
+
+
+def test_model_verification_failures_never_offer_overwrite(status, monkeypatch):
+    monkeypatch.setattr(readiness, "check_environment", lambda: status)
+    monkeypatch.setattr(readiness.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+
+    def invalid(download):
+        assert download is False
+        raise ValueError("模型校验失败")
+
+    monkeypatch.setattr(readiness, "ensure_live_models", invalid)
+    report = readiness.inspect_local()
+    assert not report.download and not report.steps[2].ready
+
+
+def test_engine_import_required_for_ready_status(status, monkeypatch):
+    monkeypatch.setattr(readiness, "check_environment", lambda: status)
+    monkeypatch.setattr(
+        readiness.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stderr="No RTMLib")
+    )
+    monkeypatch.setattr(readiness, "ensure_live_models", lambda download: None)
+    report = readiness.inspect_local()
+    assert not report.steps[0].ready and "No RTMLib" in report.detail
+
+
+def test_required_components_grouped_by_task(status):
+    status.ffprobe_path = None
+    status.opensim_version = None
+    status.plotly_version = None
+    report = readiness.assess(status)
+    problems = {s.key: s.text for s in report.steps if not s.ready}
+    assert sorted(problems) == ["engine", "report", "video"]
+    assert "FFprobe" in problems["video"] and "OpenSim" in problems["engine"]
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    monkeypatch.setattr(readiness, "HOME", tmp_path)
+    monkeypatch.delenv("MOTIONLAB_CPU", raising=False)
+    return SimpleNamespace(
+        gpu_status="ONNX 1.23.2 · CUDA 已加载",
+        busy=False,
+        workspace=None,
+        message=lambda s: None,
+        install=lambda b: None,
+        get_models=lambda: None,
+        configure_cuda=lambda: None,
+        cpu_changed=lambda e: None,
+    )
+
+
+def test_environment_actions_track_status_without_global_task(status, ui, monkeypatch, host):
+    register, wait = ui
+    actions = []
+    host.get_models = lambda: actions.append("download")
+    result = readiness.assess(status, "missing", download=True)
+    monkeypatch.setattr(readiness, "inspect_local", lambda: result)
+    pane = register(readiness.ReadinessPage(host))
+    pane.show()
+    wait(lambda: pane._job is None)
+    assert "3 / 4" in pane.total.text() and pane.prepare.isVisible()
+    assert not pane.kineo.isEnabled() and not pane.cuda.isEnabled()
+    pane.prepare.click()
+    assert actions == ["download"] and host.busy is False
+    pane.more.click()
+    assert host.environment_log.isVisible()
+    result = readiness.assess(status)
+    host.workspace = object()
+    host.batch = False
+    host.trial = None
+    pane.refresh()
+    wait(lambda: pane._job is None)
+    assert pane.prepare.isHidden() and pane.cuda.isEnabled() and pane.kineo.isEnabled()
+    assert not pane.force.isEnabled()
+    assert "4 / 4" in pane.total.text()
+
+
+def test_gpu_preference_distinguishes_pending_switch_from_loaded_backend(ui, host):
+    register, _ = ui
+    pane = register(readiness.ReadinessPage(host))
+    pane.update_gpu()
+    assert "CUDA 已加载" in host.cuda_label.text()
+    host.cpu_only.click()
+    assert "CPU" in host.cuda_label.text() and "重启" in host.cuda_label.text()
+    host.cpu_only.click()
+    assert "CUDA 已加载" in host.cuda_label.text()
+    pane.update_gpu(verified=True)
+    pane._optional()
+    assert "试算通过" in host.cuda_label.text() and "重启" in host.cuda_label.text()
+
+    (readiness.HOME / "cpu-only").touch()
+    host.gpu_status = "已选 CPU"
+    pane = register(readiness.ReadinessPage(host))
+    pane.update_gpu()
+    assert host.cpu_only.isChecked() and "仅使用 CPU" == host.cuda_label.text()
+    host.cpu_only.click()
+    assert "重启后检测 CUDA" in host.cuda_label.text()
+
+
+def test_explicit_cpu_launch_setting_prevents_cuda_setup(status, ui, host, monkeypatch):
+    monkeypatch.setenv("MOTIONLAB_CPU", "1")
+    register, _ = ui
+    pane = register(readiness.ReadinessPage(host))
+    pane._display(readiness.assess(status), "")
+    assert not pane.cuda.isEnabled()
+    assert host.cpu_only.isChecked() and not host.cpu_only.isEnabled()
+    assert "仅用 CPU" in host.cuda_label.text()
+
+
+def test_enumerator_does_not_probe_video_streams(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *a: pytest.fail("must not activate capture"))
+
+    def fake(args, **opts):
+        assert "pose2sim_pipeline_gui.lab_devices" in args
+        assert opts["timeout"] > 0
+        return SimpleNamespace(returncode=0, stdout=json.dumps([dict(index=0, name="相机", identity="id")]))
+
+    monkeypatch.setattr(devices.subprocess, "run", fake)
+    assert devices.list_video_devices() == [devices.VideoDevice(0, "相机", "id")]
+
+
+def test_list_and_select_no_open_duplicate_or_url_changes(ui, monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *a: pytest.fail("must not activate capture"))
+    register, wait = ui
+    d = [devices.VideoDevice(0, "USB", "a"), devices.VideoDevice(1, "USB", "b")]
+    monkeypatch.setattr(devices, "list_video_devices", lambda: d)
+    addr = register(QPlainTextEdit("rtsp://example.invalid/sample"))
+    picker = register(devices.DevicePicker(None, addr))
+    picker.show()
+    wait(lambda: picker._scan is None)
+    assert addr.toPlainText() == "rtsp://example.invalid/sample"
+    picker.add_btn.click()
+    picker.add_btn.click()
+    assert picker.add_btn.isEnabled() is False
+    assert addr.toPlainText() == "rtsp://example.invalid/sample\n0\n1"
+    assert picker.capture_sources() == (
+        "rtsp://example.invalid/sample",
+        str(cv2.CAP_MSMF),
+        str(cv2.CAP_MSMF + 1),
+    )
+    picker.add()
+    assert len(picker.capture_sources()) == 3
+    # Same display name, different hardware id. Do not silently change the calibration mapping.
+    d[0] = devices.VideoDevice(0, "USB", "c")
+    picker.refresh_btn.click()
+    wait(lambda: picker._scan is None)
+    with pytest.raises(ValueError, match="核对编号"):
+        picker.capture_sources()
+    addr.setPlainText("1")
+    assert picker.capture_sources() == (str(cv2.CAP_MSMF + 1),)
+    addr.clear()
+    addr.setPlainText("2")
+    assert picker.capture_sources() == ("2",)
+
+
+def test_no_cameras_keeps_manual_sources_available(ui, monkeypatch):
+    register, wait = ui
+    monkeypatch.setattr(devices, "list_video_devices", lambda: [])
+    addr = register(QPlainTextEdit("0\nrtsp://example.invalid/stream"))
+    picker = register(devices.DevicePicker(None, addr))
+    picker.show()
+    wait(lambda: picker._scan is None)
+    assert not picker.add_btn.isEnabled()
+    assert picker.capture_sources() == ("0", "rtsp://example.invalid/stream")
+
+    def failed():
+        raise OSError("not available")
+
+    monkeypatch.setattr(devices, "list_video_devices", failed)
+    picker.refresh()
+    wait(lambda: picker._scan is None)
+    assert picker.warning.isVisible()
+    assert picker.capture_sources() == ("0", "rtsp://example.invalid/stream")
+
+
+def test_kineo_prerequisites_and_context_help(ui, tmp_path, monkeypatch):
+    register, _ = ui
+    project = tmp_path / "trial"
+    (project / "videos").mkdir(parents=True)
+    for name in ("KINEO", "MOGE"):
+        folder = tmp_path / name
+        (folder / name.lower()).mkdir(parents=True)
+        monkeypatch.setattr(runtime, name, folder)
+    for name in ("PYTHON", "MODEL"):
+        path = tmp_path / name
+        path.touch()
+        monkeypatch.setattr(runtime, name, path)
+    host = register(QWidget())
+    visited = []
+    host.go = lambda index: visited.append(index)
+    host.video_buttons = [QPushButton()]
+    panel = KineoPanel(project, host)
+    assert not panel.start_btn.isEnabled() and "导入录像" in panel.status.text()
+    assert len([b for b in panel.findChildren(QPushButton) if b.objectName() == "help"]) >= 5
+    panel.video_btn.click()
+    assert visited == [3]
+    for camera in ("cam01", "cam02"):
+        (project / "videos" / (camera + ".mp4")).touch()
+    panel.set_project(project)
+    assert not panel.intrinsics.model().item(1).isEnabled() and not panel.poses.model().item(1).isEnabled()
+    for text in ("nan", "inf", "-1", "0", ""):
+        panel.distance.setText(text)
+        assert not panel.start_btn.isEnabled()
+    panel.distance.setText("2.25")
+    assert panel.start_btn.isEnabled()
+    cal = project / "calibration/calib.toml"
+    cal.parent.mkdir()
+    cal.touch()
+    for camera in ("cam01", "cam02"):
+        folder = project / "pose-sync" / (camera + "_json")
+        folder.mkdir(parents=True)
+        (folder / "1.json").touch()
+    panel.set_project(project)
+    assert panel.intrinsics.model().item(1).isEnabled() and panel.poses.model().item(1).isEnabled()
+    runtime.MODEL.unlink()
+    panel.set_project(project)
+    assert not panel.start_btn.isEnabled()
+    panel.intrinsics.setCurrentIndex(1)
+    assert panel.start_btn.isEnabled()
+    panel.set_project(tmp_path / "different")
+    assert not panel.distance.text() and not panel.start_btn.isEnabled()

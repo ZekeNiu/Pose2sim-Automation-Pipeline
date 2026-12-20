@@ -10,21 +10,19 @@ import subprocess
 import tomllib
 import zipfile
 
-from PIL import Image, ImageDraw
+import sys
 
 from runtime import HERE, ROOT, OUT, sha256
 
 
 def write_icon() -> None:
-    # A square rendition of lab_ui.PATHS["mark"] for Explorer and the Start menu.
-    image = Image.new("RGBA", (256, 256))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((0, 0, 255, 255), radius=56, fill="#242622")
-    for points in ([(3, 19), (9, 8), (14, 17), (20, 5)], [(4, 9), (9, 8), (14, 4)], [(14, 17), (20, 19)]):
-        scaled = [(x * 10 + 12, y * 10 + 12) for x, y in points]
-        draw.line(scaled, width=18, fill="#fcfbf5", joint="curve")
-        for x, y in scaled:
-            draw.ellipse((x - 9, y - 9, x + 9, y + 9), fill="#fcfbf5")
+    sys.path.insert(0, str(ROOT))
+    try:
+        from pose2sim_pipeline_gui.lab_brand import mark
+
+        image = mark()
+    finally:
+        sys.path.pop(0)
     image.save(OUT / "MotionLab.ico", sizes=[(n, n) for n in (16, 24, 32, 48, 64, 128, 256)])
 
 
@@ -37,12 +35,24 @@ def compile_launcher(payload: Path, version: str) -> None:
         encoding="ascii",
     )
     csc = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    subprocess.run([
-        csc, "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/codepage:65001",
-        "/reference:System.IO.Compression.dll", "/reference:System.Windows.Forms.dll",
-        "/reference:System.Drawing.dll", "/win32icon:" + str(OUT / "MotionLab.ico"),
-        "/out:" + str(OUT / "Pose2Sim.exe"), HERE / "Launcher.cs", OUT / "Payload.cs",
-    ], check=True)
+    subprocess.run(
+        [
+            csc,
+            "/nologo",
+            "/target:winexe",
+            "/platform:x64",
+            "/optimize+",
+            "/codepage:65001",
+            "/reference:System.IO.Compression.dll",
+            "/reference:System.Windows.Forms.dll",
+            "/reference:System.Drawing.dll",
+            "/win32icon:" + str(OUT / "MotionLab.ico"),
+            "/out:" + str(OUT / "Pose2Sim.exe"),
+            HERE / "Launcher.cs",
+            OUT / "Payload.cs",
+        ],
+        check=True,
+    )
 
 
 def app_files(preview: bool) -> dict[str, Path]:
@@ -55,8 +65,14 @@ def app_files(preview: bool) -> dict[str, Path]:
     result["verify_install.py"] = HERE / "verify_install.py"
     result["licenses/组件说明.txt"] = HERE / "third-party.txt"
     for name in (
-        "docs/安装与迁移.md", "docs/动衡使用说明.md", "docs/实时分析.md",
-        "docs/Kineo说明.md", "docs/ForcePose接入说明.md", "requirements-forcepose-lock.txt",
+        "docs/安装与迁移.md",
+        "docs/动衡使用说明.md",
+        "docs/实时分析.md",
+        "docs/Kineo说明.md",
+        "docs/标点校对.md",
+        "docs/关节指标.md",
+        "docs/ForcePose接入说明.md",
+        "requirements-forcepose-lock.txt",
     ):
         if not (ROOT / name).is_file() and preview:
             print("Preview skipping", name)
@@ -118,10 +134,19 @@ def main() -> None:
     write_icon()
     compile_launcher(payload, version)
     size = manifest(payload, app_files(args.preview))
-    subprocess.run([
-        compiler(), "/V2", "/INPUTCHARSET", "UTF8", "/DOUTPUT=" + str(OUT),
-        "/DVERSION=" + version, f"/DUNPACKED_KB={size}", HERE / "setup.nsi",
-    ], check=True)
+    subprocess.run(
+        [
+            compiler(),
+            "/V2",
+            "/INPUTCHARSET",
+            "UTF8",
+            "/DOUTPUT=" + str(OUT),
+            "/DVERSION=" + version,
+            f"/DUNPACKED_KB={size}",
+            HERE / "setup.nsi",
+        ],
+        check=True,
+    )
     setup = OUT / "MotionLab-Setup-x64.exe"
     digest = sha256(setup)
     setup.with_suffix(".exe.sha256").write_text(f"{digest}  {setup.name}\n", encoding="ascii")

@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QTextEdit, QStackedWidget
 
 from .config_builder import EXTERNAL_CALIBRATION_FORMAT_OPTIONS, parse_scene_points
 from .models import PipelineSettings
-from .lab_ui import btn, box, check, col, combo, edit, form, label, line, note, scroll, tabs
+from .lab_ui import help_btn, btn, box, check, col, combo, edit, form, label, line, note, scroll, tabs
 from .checkerboard import generate_checkerboard
 
 
@@ -60,8 +60,15 @@ class Setup:
         self.ext = combo(list(EXTERNAL_CALIBRATION_FORMAT_OPTIONS.items()))
         self.summary = note("")
         form_i = col(
-            label("镜头内参", "heading"),
-            note("每个机位单独拍摄，保持正式采集时的焦距和分辨率。"),
+            box(
+                label("镜头内参", "heading"),
+                help_btn(
+                    host,
+                    "拍摄镜头内参",
+                    "每个镜头单独拍摄标定板，让它覆盖画面中心与四角，并改变角度。保持正式采集时使用的焦距、方向和分辨率。\n\n打印使用 100% 原始尺寸，量取方格边长后再填写。角点数按内角点的行、列计，不含边界。",
+                ),
+                None,
+            ),
             form(
                 ("标定板", self.charuco),
                 ("内角点 · 行，列", self.i_count),
@@ -110,23 +117,28 @@ class Setup:
         )
         self.method.currentIndexChanged.connect(self.method_pages.setCurrentIndex)
         form_e = col(
-            label("机位外参", "heading"),
-            note("移动相机后需要重新校准。不同资料的机位顺序必须相同。"),
+            box(
+                label("机位外参", "heading"),
+                help_btn(
+                    host,
+                    "确定机位相对位置",
+                    "所有机位同时拍到同一块静止标定板或同一组已知场景点。机位顺序须与正式录像一致。移动相机后重新校准。\n\n官方识别窗口中 Y 接受、N 跳过、C 手动点选、H 标记不可见点。",
+                ),
+                None,
+            ),
             self.method,
             self.method_pages,
             None,
             gap=14,
         )
         self.cal_pages = QStackedWidget()
+        self.calibrate_btn = btn("保存并校准", host.calibrate, "cal", True)
         self.cal_pages.addWidget(
             scroll(
                 col(
                     box((form_i, 1), line(True), (form_e, 1), gap=29),
                     line(),
-                    note(
-                        "按实际尺寸打印并测量标尺。官方识别窗口中 Y 接受、N 跳过、C 手动点选、H 标出不可见点。"
-                    ),
-                    box(self.summary, None, btn("保存并校准", host.calibrate, "cal", True)),
+                    box(self.summary, None, self.calibrate_btn),
                     None,
                     gap=16,
                     margins=(1, 9, 13, 8),
@@ -134,9 +146,14 @@ class Setup:
             )
         )
         self.caliscope_actions = col(
-            label("Caliscope 工作区", "heading"),
-            note(
-                "依次导入内参视频、外参视频和正式测试视频，确保机位顺序和数量一致。完成 Cameras 与 Capture Volume 校准后回到这里接收结果。"
+            box(
+                label("Caliscope 工作区", "heading"),
+                help_btn(
+                    host,
+                    "使用 Caliscope",
+                    "按相同机位顺序导入内参、外参和正式视频。完成 Cameras 与 Capture Volume 校准后回到这里接收结果。",
+                ),
+                None,
             ),
             box(
                 btn("准备并打开 Caliscope", host.caliscope_open), btn("接收校准结果", host.caliscope_take), None
@@ -163,9 +180,8 @@ class Setup:
         self.cal_tabs, self.cal_choices = tabs(
             ["场景点与标定板", "外部校准", "Kineo  ·  人体自标定"], self.cal_index
         )
-        self.calibration = col(
-            box(self.cal_tabs, None, btn("校准历史", host.cal_history)), (self.cal_pages, 1), gap=18
-        )
+        self.history_btn = btn("校准历史", host.cal_history)
+        self.calibration = col(box(self.cal_tabs, None, self.history_btn), (self.cal_pages, 1), gap=18)
         self.kineo = None
         self.build_parameters()
         self.external_changed()
@@ -235,9 +251,16 @@ class Setup:
         self.tracker = combo([(s, s) for s in ("sports2d", "deepsort")])
         self.key = combo([("颈部", "Neck"), ("髋部", "Hip"), ("右肩", "RShoulder"), ("左肩", "LShoulder")])
         first = col(
-            label("受试者与动作", "heading"),
+            box(
+                label("受试者与动作", "heading"),
+                help_btn(
+                    host,
+                    "身高、体重与帧范围",
+                    "多人时身高和体重按同一顺序填写，用逗号分隔。两端帧号一起留空可分析整段录像。请按实际情况核对体重。",
+                ),
+                None,
+            ),
             self.multi,
-            note("多人项目按同一顺序填写身高和体重，使用逗号分隔。"),
             form(
                 ("身高 · m", self.height),
                 ("体重 · kg", self.mass),
@@ -250,7 +273,15 @@ class Setup:
             gap=15,
         )
         second = col(
-            label("同步与重建", "heading"),
+            box(
+                label("同步与重建", "heading"),
+                help_btn(
+                    host,
+                    "多机位同步",
+                    "只有设备确实硬同步时才跳过动作同步。可在同步事件处填写各机位共同拍到的明显动作的时刻，用逗号分隔。若自动匹配困难，可在官方窗口手动选人和核对事件。",
+                ),
+                None,
+            ),
             self.skip,
             self.manual,
             form(

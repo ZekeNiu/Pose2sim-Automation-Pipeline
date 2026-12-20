@@ -1,4 +1,5 @@
 """Single-subject, in-memory motion preview. No GUI or offline pipeline dependencies."""
+
 from __future__ import annotations
 
 from contextlib import ExitStack, closing
@@ -14,7 +15,15 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from .live_geometry import HALPE_26, MotionMetrics, Points2D, Points3D, load_cameras, triangulate
+from .live_geometry import (
+    ANGLE_SEGMENTS,
+    HALPE_26,
+    MotionMetrics,
+    Points2D,
+    Points3D,
+    load_cameras,
+    triangulate,
+)
 from .live_models import ensure_live_models
 from .live_sources import replay_batches
 
@@ -30,13 +39,13 @@ class LiveOptions:
     synchronized: bool = False
     record_dir: Path | None = None
     device: str = "auto"
-    fps: float = 30.
-    max_skew_ms: float = 20.
+    fps: float = 30.0
+    max_skew_ms: float = 20.0
     use_pose_sync: bool = True
-    min_confidence: float = .4
-    max_reprojection_px: float = 15.
+    min_confidence: float = 0.4
+    max_reprojection_px: float = 15.0
     detect_every: int = 4
-    smoothing_hz: float = 6.
+    smoothing_hz: float = 6.0
     metrics_dir: Path | None = None
 
     def validate(self) -> tuple[str, ...]:
@@ -48,17 +57,28 @@ class LiveOptions:
             raise ValueError("请先选择输入视频或相机。")
         if self.device.lower() not in ("cpu", "cuda", "auto"):
             raise ValueError("设备应为 auto、cpu 或 cuda。")
-        if self.offsets_s and (len(self.offsets_s) != len(self.sources) or not all(map(math.isfinite, self.offsets_s))):
+        if self.offsets_s and (
+            len(self.offsets_s) != len(self.sources) or not all(map(math.isfinite, self.offsets_s))
+        ):
             raise ValueError("时间偏移须为每个机位各一个有限秒数。")
-        if not (all(math.isfinite(v) for v in (self.fps, self.max_skew_ms, self.max_reprojection_px, self.smoothing_hz))
-                and self.fps > 0 and self.max_skew_ms >= 0 and self.max_reprojection_px > 0
-                and 0 <= self.min_confidence <= 1 and self.detect_every >= 1 and self.smoothing_hz >= 0):
+        if not (
+            all(
+                math.isfinite(v)
+                for v in (self.fps, self.max_skew_ms, self.max_reprojection_px, self.smoothing_hz)
+            )
+            and self.fps > 0
+            and self.max_skew_ms >= 0
+            and self.max_reprojection_px > 0
+            and 0 <= self.min_confidence <= 1
+            and self.detect_every >= 1
+            and self.smoothing_hz >= 0
+        ):
             raise ValueError("请检查帧率、检测间隔与质量阈值。")
         if self.mode == "camera":
             for source in self.sources:
                 if not re.fullmatch(r"\d+|rtsps?://\S+", str(source), re.I):
                     raise ValueError("实时输入请填写 USB 摄像头编号或 RTSP 视频地址。")
-            default = tuple(f"cam{i+1:02d}" for i in range(len(self.sources)))
+            default = tuple(f"cam{i + 1:02d}" for i in range(len(self.sources)))
             source_ids = [str(int(s)) if str(s).isdigit() else str(s) for s in self.sources]
         else:
             default = tuple(Path(s).stem for s in self.sources)
@@ -66,8 +86,11 @@ class LiveOptions:
         if len(set(source_ids)) != len(self.sources):
             raise ValueError("同一视频或设备不能作为两个独立机位。")
         ids = tuple(self.camera_ids) or default
-        if (len(ids) != len(self.sources) or len(set(k.lower() for k in ids)) != len(ids)
-                or any(not re.fullmatch(r"[\w .()-]+", k) or k.strip(". ") == "" for k in ids)):
+        if (
+            len(ids) != len(self.sources)
+            or len(set(k.lower() for k in ids)) != len(ids)
+            or any(not re.fullmatch(r"[\w .()-]+", k) or k.strip(". ") == "" for k in ids)
+        ):
             raise ValueError("每个视频源须对应一个唯一、有效的机位名。")
         return ids
 
@@ -88,7 +111,7 @@ class LiveFrame:
     source_indices: dict[str, int] = field(default_factory=dict)
     source_times_s: dict[str, float] = field(default_factory=dict)
     backend: str = ""
-    analysis_fps: float = 0.
+    analysis_fps: float = 0.0
 
 
 class PoseEstimator:
@@ -111,9 +134,9 @@ class PoseEstimator:
                 candidate = BodyWithFeet(**paths, backend="onnxruntime", device="cuda")
                 for component in (candidate.det_model, candidate.pose_model):
                     # Avoid the default exhaustive cuDNN search on the first preview frame.
-                    component.session.set_providers([
-                        ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"})
-                    ])
+                    component.session.set_providers(
+                        [("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"})]
+                    )
                     if component.session.get_providers()[0] != "CUDAExecutionProvider":
                         raise RuntimeError("ONNX Runtime 未能加载 CUDA。")
                 self.model = candidate
@@ -144,7 +167,8 @@ class PoseEstimator:
             raise RuntimeError("当前模型输出与 HALPE26 不兼容。")
         h, w = image.shape[:2]
         points = {
-            name: (float(x), float(y)) for name, (x, y), score in zip(HALPE_26, xy[0], scores[0])
+            name: (float(x), float(y))
+            for name, (x, y), score in zip(HALPE_26, xy[0], scores[0])
             if score >= self.options.min_confidence and 0 <= x < w and 0 <= y < h
         }
         if len(points) < 5:
@@ -161,7 +185,7 @@ class _SpatialFilter:
         self.last = None
 
     def apply(self, t, points):
-        if self.cutoff and self.last is not None and 0 < t - self.last <= .25:
+        if self.cutoff and self.last is not None and 0 < t - self.last <= 0.25:
             weight = 1 - math.exp(-2 * math.pi * self.cutoff * (t - self.last))
             for key in points.keys() & self.previous.keys():
                 points[key] = tuple(a + weight * (b - a) for a, b in zip(self.previous[key], points[key]))
@@ -172,15 +196,26 @@ class _SpatialFilter:
 
 def _metrics_writer(stack, options, ids, log):
     from uuid import uuid4
+
     folder = Path(options.metrics_dir)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / (datetime.now().strftime("motion_%Y%m%d_%H%M%S_") + uuid4().hex[:12] + ".csv")
     stream = stack.enter_context(path.open("x", encoding="utf-8-sig", newline=""))
-    fields = ["frame_index", "time_s", "mode", "space", "status", "backend", "fps",
-              "skew_ms", "reprojection_px", "valid_3d_points", "pelvis_displacement_m"]
-    for side in ("left", "right"):
-        for joint in ("knee", "elbow"):
-            fields.extend((f"{side}_{joint}_deg", f"{side}_{joint}_deg_s"))
+    fields = [
+        "frame_index",
+        "time_s",
+        "mode",
+        "space",
+        "status",
+        "backend",
+        "fps",
+        "skew_ms",
+        "reprojection_px",
+        "valid_3d_points",
+        "pelvis_displacement_m",
+    ]
+    for joint in ANGLE_SEGMENTS:
+        fields.extend((f"{joint}_deg", f"{joint}_deg_s"))
     for key in MotionMetrics.POSITIONS:
         fields.extend(f"{key}_{suffix}_m_s" for suffix in ("speed", "vx", "vy", "vz"))
     for name in ids:
@@ -190,21 +225,31 @@ def _metrics_writer(stack, options, ids, log):
     log(f"逐帧指标保存到 {path}")
 
     def write(frame):
-        row = dict(frame_index=frame.frame_index, time_s=frame.time_s, mode=options.mode,
-                   space="3D" if frame.trusted else ("2D" if frame.points2d else ""),
-                   status=frame.status, backend=frame.backend, fps=frame.fps, skew_ms=frame.skew_ms,
-                   reprojection_px=frame.reprojection_px, valid_3d_points=len(frame.points3d))
+        row = dict(
+            frame_index=frame.frame_index,
+            time_s=frame.time_s,
+            mode=options.mode,
+            space="3D" if frame.trusted else ("2D" if frame.points2d else ""),
+            status=frame.status,
+            backend=frame.backend,
+            fps=frame.fps,
+            skew_ms=frame.skew_ms,
+            reprojection_px=frame.reprojection_px,
+            valid_3d_points=len(frame.points3d),
+        )
         for name in ids:
             row[f"{name}_index"] = frame.source_indices.get(name)
             row[f"{name}_time_s"] = frame.source_times_s.get(name)
         writer.writerow({**row, **frame.metrics})
         if frame.frame_index % 30 == 0:
             stream.flush()
+
     return write
 
 
-def iter_live_frames(options: LiveOptions, stop_event: threading.Event | None = None,
-                     on_log: Callable[[str], None] | None = None) -> Iterator[LiveFrame]:
+def iter_live_frames(
+    options: LiveOptions, stop_event: threading.Event | None = None, on_log: Callable[[str], None] | None = None
+) -> Iterator[LiveFrame]:
     """Yield BGR images and geometry. Replay speed belongs to the consumer, not this generator."""
     ids = options.validate()
     stop = stop_event or threading.Event()
@@ -301,10 +346,18 @@ def iter_live_frames(options: LiveOptions, stop_event: threading.Event | None = 
                 # Fix the reference view to avoid differentiating angles across camera changes.
                 values = metrics.update(batch.time_s, points2d.get(ids[0], {}), "2d:" + ids[0])
             frame = LiveFrame(
-                frame_index=batch.index, time_s=batch.time_s, images=images,
-                points2d=points2d, points3d=points3d, metrics=values,
-                status=status, trusted=trusted, skew_ms=batch.skew_ms, reprojection_px=residual,
-                fps=batch.fps, source_indices={k: v.index for k, v in batch.frames.items()},
+                frame_index=batch.index,
+                time_s=batch.time_s,
+                images=images,
+                points2d=points2d,
+                points3d=points3d,
+                metrics=values,
+                status=status,
+                trusted=trusted,
+                skew_ms=batch.skew_ms,
+                reprojection_px=residual,
+                fps=batch.fps,
+                source_indices={k: v.index for k, v in batch.frames.items()},
                 source_times_s={k: v.time_s for k, v in batch.frames.items()},
                 backend=estimator.backend if estimator else "TRC",
                 analysis_fps=1.0 / max(time.perf_counter() - started, 1e-6),

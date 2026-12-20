@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 if sys.platform == "win32":
     import locale
@@ -16,4 +16,3 @@ if sys.platform == "win32":
         locale.setlocale(locale.LC_CTYPE, ".UTF8")
     except locale.Error:
         warnings.warn("当前 Windows 运行库不支持 UTF-8 路径。请为应用和项目使用英文目录。", RuntimeWarning)
-

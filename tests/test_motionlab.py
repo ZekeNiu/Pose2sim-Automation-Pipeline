@@ -146,13 +146,25 @@ def test_ui_reloads_report_and_separates_device_sources(isolated, monkeypatch):
     monkeypatch.setattr(desktop.LabWindow, "accelerator", lambda self: None)
     app = QApplication.instance() or QApplication([])
     w = desktop.LabWindow()
+    assert [button.isEnabled() for button in w.nav] == [True, True, False, False, False, False]
+    w.go(2)
+    assert w.pages.currentIndex() == 1
     w.choose_name(isolated.name)
+    assert w.nav[2].isEnabled() and w.nav[3].isEnabled()
+    assert not w.setup.calibrate_btn.isEnabled() and not w.edit_video.isEnabled()
+    assert not w.nav[5].isEnabled() and not w.sections[3].isEnabled()
     assert w.reports.data is None
     (root / "kinematics").mkdir()
     (root / "kinematics/test.mot").write_text("inDegrees=yes\nendheader\ntime knee_angle_r\n0 5\n0.1 15\n")
     w.reload_project()
+    assert w.nav[5].isEnabled() and w.sections[2].isEnabled() and not w.sections[3].isEnabled()
+    assert not w.reports.preview_btn.isEnabled()
+    assert not w.sections[1].isEnabled()
+    (root / "kinematics/test.osim").write_text("<OpenSimDocument/>")
+    w.reload_project()
+    assert w.reports.preview_btn.isEnabled() and w.sections[1].isEnabled()
     assert w.reports.motion.currentIndex() == 0 and w.reports.stat.text() == "5.0"
-    w.reports.metric.setCurrentIndex(1)
+    w.reports.measure.setCurrentIndex(1)
     assert w.reports.stat.text() == "100.0"
     w.preview("osim")
     assert w.studio.source.currentIndex() == 0

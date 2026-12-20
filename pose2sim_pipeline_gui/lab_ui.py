@@ -45,6 +45,10 @@ QPushButton[primary="true"]:pressed {background:#121210;}
 QPushButton#nav {padding:11px 14px;text-align:left;background:transparent;border:1px solid transparent;border-radius:10px;color:#555650;font-size:15px;}
 QPushButton#nav:hover,QPushButton#flat:hover {background:#deded9;}
 QPushButton#nav:checked {background:#fff;border-color:#deded8;color:#161614;font-weight:600;}
+QPushButton#nav:disabled,QPushButton#flat:disabled,QPushButton#tab:disabled {background:transparent;color:#aaa9a3;border-color:transparent;}
+QPushButton#help {background:transparent;padding:0;border:0;border-radius:13px;}
+QPushButton#help:hover {background:#eeeee9;}
+QPushButton#help:focus {border:1px solid #817e70;}
 QPushButton#flat {border:none;background:transparent;padding:6px 9px;font-size:13px;}
 QPushButton#entry {text-align:left;padding:13px 16px;border:0;background:white;color:#4d4d49;}
 QPushButton#entry:hover,QPushButton#entry:checked {background:#f2f2ef;color:#1b1b19;}
@@ -77,11 +81,20 @@ QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
 QSlider::groove:horizontal {height:4px;border-radius:2px;background:#e5e5e0;}
 QSlider::sub-page:horizontal {background:#30302d;border-radius:2px;}
 QSlider::handle:horizontal {background:white;border:2px solid #242421;width:11px;margin:-5px 0;border-radius:7px;}
+QMenu {background:white;padding:6px;border-radius:8px;border:1px solid #d6d7d1;}
+QMenu::item {padding:7px 26px 7px 24px;border-radius:5px;color:#242420;}
+QMenu::item:selected {background:#edeee9;}
+QMenu::separator {height:1px;margin:5px;background:#e3e3df;}
 QToolTip {color:white;background:#292926;border:0;padding:6px;}
 QSplitter::handle {background:#e8e8e4;}
 """
 
 PATHS = {
+    "help": "M12 21.3a9.3 9.3 0 1 1 0-18.6 9.3 9.3 0 1 1 0 18.6 M9.3 9a2.8 2.8 0 1 1 4.2 2.4Q12 12.3 12 13.9 M12 17v.1",
+    "edit": "M4 20l1-5L16 4a2.8 2.8 0 0 1 4 4L9 19z M14 6l4 4 M13 20h7",
+    "layout": "M3 4h18v16H3z M11 4v16 M3 12h8",
+    "grip": "M9 6h.1M9 12h.1M9 18h.1M15 6h.1M15 12h.1M15 18h.1",
+    "close": "M6 6l12 12M18 6L6 18",
     "machine": "M3 4h18v13H3z M8 21h8m-4-4v4M6 8h4",
     "folder": "M2.5 5h7l2 2h10v12h-19z M3 10h18",
     "cal": "M3 8V3h5m8 0h5v5M3 16v5h5m8 0h5v-5 M8 12a4 4 0 1 1 8 0a4 4 0 1 1-8 0 M12 5v3m0 8v3m-7-7h3m8 0h3",
@@ -98,12 +111,15 @@ PATHS = {
     "save": "M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4",
     "open": "M9 5H4v15h15v-5M13 4h7v7m0-7-11 11",
     "back": "M5 10a8 8 0 1 1 1 7M5 5v5h5",
-    "mark": "M3 19l6-11 5 9 6-12M4 9l5-1 5-4m0 13 6 2",
     "bars": "M4 18V9m5 9V3m5 15v-5m5 5V6",
 }
 
 
 def icon(name, color="#3b3b36", size=19):
+    if name == "mark":
+        from .lab_brand import application_icon
+
+        return application_icon()
     src = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{PATHS[name]}" '
         f'fill="none" stroke="{color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>'
@@ -305,3 +321,29 @@ class Task(QThread):
             self.result.emit(self.work(self.log.emit))
         except Exception as exc:
             self.error.emit(str(exc) or type(exc).__name__)
+
+
+def help_btn(parent, title, body):
+    """Show instructions only when the user asks for them."""
+    from PySide6.QtWidgets import QDialog, QTextBrowser
+
+    def show_help():
+        dialog = QDialog(parent)
+        dialog.setWindowTitle(title)
+        dialog.resize(540, 410)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(23, 19, 23, 18)
+        layout.addWidget(label(title, "heading"))
+        browser = QTextBrowser()
+        browser.setOpenLinks(False)
+        browser.setStyleSheet("QTextBrowser{background:white;border:0;}")
+        browser.setMarkdown(body() if callable(body) else body)
+        layout.addWidget(browser, 1)
+        layout.addWidget(box(None, btn("知道了", dialog.accept, primary=True)))
+        dialog.exec()
+
+    w = btn("", show_help, "help", kind="help")
+    w.setToolTip(title)
+    w.setAccessibleName("帮助 · " + title)
+    w.setFixedSize(27, 27)
+    return w

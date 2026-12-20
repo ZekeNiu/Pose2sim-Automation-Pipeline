@@ -23,7 +23,9 @@ def isolated_env(root: Path, install: Path) -> dict[str, str]:
     windows = Path(os.environ["SystemRoot"])
     env.update(
         PATH=os.pathsep.join([str(windows / "System32"), str(windows)]),
-        PYTHONUTF8="1", PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
+        PYTHONUTF8="1",
+        PYTHONNOUSERSITE="1",
+        PYTHONDONTWRITEBYTECODE="1",
         POSE2SIM_GUI_PYTHON=str(install / "runtime/python.exe"),
         POSE2SIM_WORKSPACE=str(root / "家庭 项目"),
         POSE2SIM_INSTALL_ROOT=str(install),
@@ -34,11 +36,18 @@ def isolated_env(root: Path, install: Path) -> dict[str, str]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--keep", action="store_true", help="Keep the extracted installation")
-    parser.add_argument("--portable", action="store_true", help="Deliver the tested copy at outputs/_installer/MotionLab")
+    parser.add_argument(
+        "--portable", action="store_true", help="Deliver the tested copy at outputs/_installer/MotionLab"
+    )
     parser.add_argument("--model-home", type=Path, help="Run the sample using an existing, verified TORCH_HOME")
+    parser.add_argument(
+        "--portable-name", default="MotionLab", help="New directory name inside the build directory"
+    )
     args = parser.parse_args()
+    if Path(args.portable_name).name != args.portable_name or args.portable_name in {"", ".", ".."}:
+        parser.error("Expected a single empty directory name")
     root = Path(tempfile.mkdtemp(prefix="qa-", dir=OUT))
-    install = OUT / "MotionLab" if args.portable else root / "动衡 桌面"
+    install = OUT / args.portable_name if args.portable else root / "动衡 桌面"
     if install.exists():
         raise FileExistsError(f"Please preserve the existing portable copy: {install}")
     env = isolated_env(root, install)
@@ -48,7 +57,15 @@ def main() -> None:
     subprocess.run(command, env=env, check=True, timeout=480)
     if not (install / ".portable").is_file():
         raise RuntimeError("The non-registering install mode was not applied")
-    for topic in ("动衡使用说明", "安装与迁移", "实时分析", "Kineo说明", "ForcePose接入说明"):
+    for topic in (
+        "动衡使用说明",
+        "安装与迁移",
+        "实时分析",
+        "Kineo说明",
+        "ForcePose接入说明",
+        "标点校对",
+        "关节指标",
+    ):
         if not (install / "docs" / f"{topic}.md").read_text(encoding="utf-8").strip():
             raise RuntimeError(f"Missing help topic: {topic}")
     if subprocess.run(command, env=env, timeout=60).returncode == 0:
@@ -58,11 +75,20 @@ def main() -> None:
     result.check_returncode()
     python = install / "runtime/python.exe"
     subprocess.run([python, "-IB", "-m", "pip", "check"], env=env, cwd=root, timeout=120, check=True)
-    env["QT_QPA_PLATFORM"] = "offscreen"
-    env["PATH"] = os.pathsep.join([
-        str(install / path) for path in ("bin", "runtime", "runtime/DLLs", "runtime/Lib/opensim",
-                                         "runtime/Lib/site-packages/PySide6")
-    ] + [env["PATH"]])
+    env.pop("QT_QPA_PLATFORM", None)
+    env["PATH"] = os.pathsep.join(
+        [
+            str(install / path)
+            for path in (
+                "bin",
+                "runtime",
+                "runtime/DLLs",
+                "runtime/Lib/opensim",
+                "runtime/Lib/site-packages/PySide6",
+            )
+        ]
+        + [env["PATH"]]
+    )
     subprocess.run([python, "-Bs", "-c", WINDOW_CHECK], env=env, cwd=install, check=True, timeout=180)
     if args.model_home:
         env.update(TORCH_HOME=str(args.model_home.resolve()), MPLBACKEND="Agg")
@@ -73,7 +99,11 @@ def main() -> None:
     extra = install / "保留文件.txt"
     extra.write_text("untouched", encoding="utf-8")
     subprocess.run(f'"{install / "Uninstall.exe"}" /S _?={install}', env=env, cwd=root, timeout=360, check=True)
-    if (install / "Pose2Sim.exe").exists() or (install / "runtime").exists() or extra.read_text() != "untouched":
+    if (
+        (install / "Pose2Sim.exe").exists()
+        or (install / "runtime").exists()
+        or extra.read_text() != "untouched"
+    ):
         raise RuntimeError("Uninstall did not preserve the expected files")
     project = Path(env["POSE2SIM_WORKSPACE"]) / "projects/MotionLab_Demo"
     if not (project / "Config.toml").exists() or not (project / "videos/cam01.mp4").exists():
@@ -89,6 +119,8 @@ from pose2sim_pipeline_gui.lab_projects import demo_project
 app = QApplication([])
 desktop.style(app)
 window = desktop.LabWindow()
+from PySide6.QtCore import Qt
+window.setAttribute(Qt.WA_DontShowOnScreen)
 window.show()
 app.processEvents()
 project = demo_project()

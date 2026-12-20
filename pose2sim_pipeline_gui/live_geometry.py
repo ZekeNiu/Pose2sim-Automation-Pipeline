@@ -1,4 +1,5 @@
 """Geometry in the Pose2Sim world and Y-up TRC coordinate systems."""
+
 from __future__ import annotations
 
 from collections import deque
@@ -14,10 +15,32 @@ import toml
 Points2D = dict[str, tuple[float, float]]
 Points3D = dict[str, tuple[float, float, float]]
 HALPE_26 = (
-    "Nose", "LEye", "REye", "LEar", "REar",
-    "LShoulder", "RShoulder", "LElbow", "RElbow", "LWrist", "RWrist",
-    "LHip", "RHip", "LKnee", "RKnee", "LAnkle", "RAnkle",
-    "Head", "Neck", "Hip", "LBigToe", "RBigToe", "LSmallToe", "RSmallToe", "LHeel", "RHeel",
+    "Nose",
+    "LEye",
+    "REye",
+    "LEar",
+    "REar",
+    "LShoulder",
+    "RShoulder",
+    "LElbow",
+    "RElbow",
+    "LWrist",
+    "RWrist",
+    "LHip",
+    "RHip",
+    "LKnee",
+    "RKnee",
+    "LAnkle",
+    "RAnkle",
+    "Head",
+    "Neck",
+    "Hip",
+    "LBigToe",
+    "RBigToe",
+    "LSmallToe",
+    "RSmallToe",
+    "LHeel",
+    "RHeel",
 )
 
 
@@ -40,12 +63,18 @@ class Camera:
         translation = np.asarray(table["translation"], dtype=float).reshape(3)
         if table.get("fisheye") or len(distortion) not in (4, 5, 8, 12, 14):
             raise ValueError("仅支持普通透视相机及 OpenCV 畸变参数")
-        if (not all(np.isfinite(a).all() for a in (size, matrix, distortion, rotation, translation))
-                or min(size) <= 0 or np.any(size != size.round())
-                or min(matrix[0, 0], matrix[1, 1]) <= 0 or not np.allclose(matrix[2], [0, 0, 1])):
+        if (
+            not all(np.isfinite(a).all() for a in (size, matrix, distortion, rotation, translation))
+            or min(size) <= 0
+            or np.any(size != size.round())
+            or min(matrix[0, 0], matrix[1, 1]) <= 0
+            or not np.allclose(matrix[2], [0, 0, 1])
+        ):
             raise ValueError("相机尺寸或标定参数无效")
         r = cv2.Rodrigues(rotation)[0]
-        return cls(tuple(map(int, size)), matrix, distortion, np.column_stack((r, translation)), -r.T @ translation)
+        return cls(
+            tuple(map(int, size)), matrix, distortion, np.column_stack((r, translation)), -r.T @ translation
+        )
 
 
 def load_cameras(path: Path) -> dict[str, Camera]:
@@ -82,8 +111,9 @@ def _solve_position(rows, centers, views, depths):
     return point, np.divide(residual, z, out=np.full(len(z), math.inf), where=z > 1e-8)
 
 
-def triangulate(cameras: dict[str, Camera], points: dict[str, Points2D],
-                reprojection_limit: float) -> tuple[Points3D, float | None]:
+def triangulate(
+    cameras: dict[str, Camera], points: dict[str, Points2D], reprojection_limit: float
+) -> tuple[Points3D, float | None]:
     """Undistort and solve each keypoint by DLT, rejecting negative depth and outliers."""
     import cv2
 
@@ -122,7 +152,7 @@ def triangulate(cameras: dict[str, Camera], points: dict[str, Points2D],
                 if candidate is None:
                     continue
                 residuals = candidate[1][list(keep)]
-                rank = (-len(keep), np.mean(residuals ** 2))
+                rank = (-len(keep), np.mean(residuals**2))
                 if max(residuals) <= reprojection_limit and (best_rank is None or rank < best_rank):
                     fit, best_rank = (candidate[0], residuals), rank
         if fit is not None and max(fit[1]) <= reprojection_limit:
@@ -132,15 +162,60 @@ def triangulate(cameras: dict[str, Camera], points: dict[str, Points2D],
     return result, float(np.sqrt(np.mean(np.square(errors)))) if errors else None
 
 
+# Each row compares the two *directed* segments AB and CD. Segments may have
+# different origins. Their separation is observable even without joint axes.
+ANGLE_SEGMENTS = {
+    f"{prefix}_{key}": tuple(side + marker for marker in markers)
+    for side, prefix in (("L", "left"), ("R", "right"))
+    for key, markers in (
+        ("knee", ("Hip", "Knee", "Knee", "Ankle")),
+        ("elbow", ("Shoulder", "Elbow", "Elbow", "Wrist")),
+        ("hip", ("Shoulder", "Hip", "Hip", "Knee")),
+        ("shoulder", ("Shoulder", "Hip", "Shoulder", "Elbow")),
+        ("ankle", ("Ankle", "Knee", "Heel", "BigToe")),
+        ("wrist", ("Elbow", "Wrist", "Wrist", "PalmMid")),
+    )
+}
+ANGLE_SEGMENTS["neck"] = ("Hip", "Neck", "Neck", "Head")
+
+
+def required_markers(joint: str) -> set[str]:
+    markers = set(ANGLE_SEGMENTS[joint])
+    if joint.endswith("_wrist"):
+        side = ANGLE_SEGMENTS[joint][0][0]
+        markers.remove(side + "PalmMid")
+        markers.update((side + "Index", side + "Pinky"))
+    return markers
+
+
+def _angles(points):
+    vectors = {name: np.asarray(p, float) for name, p in points.items()}
+    for side in "RL":
+        if side + "Index" in vectors and side + "Pinky" in vectors:
+            vectors[side + "PalmMid"] = (vectors[side + "Index"] + vectors[side + "Pinky"]) * 0.5
+    for joint, (a, b, c, d) in ANGLE_SEGMENTS.items():
+        if a not in vectors or b not in vectors or c not in vectors or d not in vectors:
+            continue
+        u, v = vectors[b] - vectors[a], vectors[d] - vectors[c]
+        divisor = np.linalg.norm(u) * np.linalg.norm(v)
+        if not math.isfinite(divisor) or divisor < 1e-10:
+            continue
+        yield joint + "_deg", math.degrees(math.acos(np.clip((u @ v) / divisor, -1.0, 1.0)))
+
+
 class MotionMetrics:
-    """Causal flexion angles and time-based derivatives. Never bridge missing data."""
+    """Causal segment angles and time-based derivatives. Never bridge missing data."""
 
     POSITIONS = {
         "pelvis": None,
         "hip_marker": "Hip",
-        **{f"{prefix}_{part.lower()}": side + part
-           for side, prefix in (("L", "left"), ("R", "right"))
-           for part in ("Wrist", "Elbow", "Knee", "Ankle", "Hip", "Shoulder", "Heel", "BigToe")},
+        "head": "Head",
+        "neck": "Neck",
+        **{
+            f"{prefix}_{part.lower()}": side + part
+            for side, prefix in (("L", "left"), ("R", "right"))
+            for part in ("Wrist", "Elbow", "Knee", "Ankle", "Hip", "Shoulder", "Heel", "BigToe")
+        },
     }
 
     def __init__(self):
@@ -162,28 +237,17 @@ class MotionMetrics:
 
     def update(self, time_s: float, points: Points3D | Points2D, space: str) -> dict[str, float]:
         """space='3d' for metres, or a camera id for projected image-plane angles."""
-        if (self.space != space or self.previous_time is None
-                or not 1e-6 < time_s - self.previous_time <= 0.25):
+        if self.space != space or self.previous_time is None or not 1e-6 < time_s - self.previous_time <= 0.25:
             self.history.clear()
             self.reference = None
         self.space, self.previous_time = space, time_s
         out, active = {}, set()
-        for side, prefix in (("L", "left"), ("R", "right")):
-            for joint, parts in (("knee", ("Hip", "Knee", "Ankle")), ("elbow", ("Shoulder", "Elbow", "Wrist"))):
-                if not all(side + part in points for part in parts):
-                    continue
-                a, b, c = (np.asarray(points[side + part]) for part in parts)
-                ab, bc = b - a, c - b
-                divisor = np.linalg.norm(ab) * np.linalg.norm(bc)
-                if divisor < 1e-10:
-                    continue
-                key = f"{prefix}_{joint}_deg"
-                active.add(key)
-                angle = math.degrees(math.acos(np.clip((ab @ bc) / divisor, -1.0, 1.0)))
-                out[key] = angle
-                slope = self._slope(key, time_s, angle)
-                if slope is not None:
-                    out[key + "_s"] = float(slope)
+        for key, angle in _angles(points):
+            active.add(key)
+            out[key] = angle
+            slope = self._slope(key, time_s, angle)
+            if slope is not None:
+                out[key + "_s"] = float(slope)
 
         if space == "3d":
             positions = {}

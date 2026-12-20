@@ -21,7 +21,12 @@ for side in "RL":
     ]:
         pts = [side + k if k != "Neck" else k for k in chain]
         LINKS += list(zip(pts, pts[1:]))
-SELECTABLE = {"RKnee": "right_knee", "LKnee": "left_knee", "RElbow": "right_elbow", "LElbow": "left_elbow"}
+SELECTABLE = {
+    side + key: prefix + "_" + key.lower()
+    for side, prefix in (("R", "right"), ("L", "left"))
+    for key in ("Shoulder", "Hip", "Knee", "Elbow", "Wrist", "Ankle", "BigToe", "Heel", "Forearm")
+}
+SELECTABLE.update(Hip="pelvis", Neck="neck", Lumbar="lumbar", Head="head")
 
 
 def pen(color, width):
@@ -95,7 +100,10 @@ class Orbit:
         self.update()
 
     def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
         self.press = event.position()
+        self.setCursor(Qt.ClosedHandCursor)
         self.last = self.press
 
     def mouseMoveEvent(self, event):
@@ -103,16 +111,18 @@ class Orbit:
             dx = event.position() - self.last
             self.last = event.position()
             self.yaw += dx.x() * 0.012
-            self.pitch = max(-1.4, min(1.4, self.pitch + dx.y() * 0.009))
+            self.pitch = max(-1.4, min(1.4, self.pitch - dx.y() * 0.009))
             self.update()
 
     def mouseReleaseEvent(self, event):
         if self.press is not None and (self.press - event.position()).manhattanLength() < 5:
-            for name, pt in getattr(self, "hits", {}).items():
-                if (pt - event.position()).manhattanLength() < 21:
-                    self.picked.emit(SELECTABLE[name])
-                    break
+            hits = getattr(self, "hits", {})
+            if hits:
+                nearest = min(hits, key=lambda name: (hits[name] - event.position()).manhattanLength())
+                if (hits[nearest] - event.position()).manhattanLength() < 20:
+                    self.picked.emit(SELECTABLE[nearest])
         self.press = None
+        self.setCursor(Qt.OpenHandCursor)
 
     def mouseDoubleClickEvent(self, event):
         self.reset_view()
@@ -133,7 +143,7 @@ class StickView(Orbit, QWidget):
         super().__init__()
         self.start_view()
         self.points, self.hits = {}, {}
-        self.joint = "right_knee"
+        self.joints = {"right_knee"}
         self.message = "开始预览后显示三维骨架"
         self.center = None
 
@@ -185,7 +195,7 @@ class StickView(Orbit, QWidget):
             for k, pt in pts.items():
                 if k not in {x for e in LINKS for x in e}:
                     continue
-                active = SELECTABLE.get(k) == self.joint
+                active = SELECTABLE.get(k) in self.joints
                 if k in SELECTABLE:
                     self.hits[k] = pt
                 if active:
@@ -212,13 +222,14 @@ class ModelView(Orbit, QOpenGLWidget):
         self.setFormat(fmt)
         self.start_view()
         self.model = None
-        self.joint = "right_knee"
+        self.joints = {"right_knee"}
         self.hits = {}
         self.index = 0
 
     def load(self, data):
         self.model, self.index = data, 0
-        verts = world_vertices(data, 0)
+        self._cached_index = 0
+        self._vertices = verts = world_vertices(data, 0)
         self.center = (verts.min((0, 1)) + verts.max((0, 1))) * 0.5
         self.span = max(1.45, float(np.ptp(verts[:, :, 1])) * 1.16)
         self.reset_view()
@@ -230,13 +241,22 @@ class ModelView(Orbit, QOpenGLWidget):
     def paintGL(self):
         gl = self.gl
         gl.glClearColor(*[ct.c_float(1) for _ in range(4)])
+        gl.glEnable(0x0B71)
+        gl.glDepthMask(1)
+        gl.glDisable(0x0C11)
         gl.glClear(0x4100)
         if self.model is None:
             return
-        verts = world_vertices(self.model, self.index)
+        # Rotate every triangle and overlay from one immutable frame. Never
+        # accumulate vertex transforms across drag events.
+        if self._cached_index != self.index:
+            self._vertices = world_vertices(self.model, self.index)
+            self._cached_index = self.index
+        verts = self._vertices
+        rotation = self.rotation()
         root = self.model["poses"][:, 0, :, 3]
         center = self.center + (root[self.index] - root[0]) * [1, 0, 1]
-        v = (verts - center.astype(np.float32)) @ self.rotation().T
+        v = (verts - center.astype(np.float32)) @ rotation.T
         normals = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
         normals /= np.maximum(np.linalg.norm(normals, axis=1)[:, None], 1.0e-10)
         light = np.abs(normals @ np.array([-0.34, 0.64, 0.69], np.float32))
@@ -246,8 +266,7 @@ class ModelView(Orbit, QOpenGLWidget):
         scale = 2 * self.zoom / self.span * min(1, self.width() / height * 1.34)
         aspect = height / max(1, self.width())
         factor = np.array([scale * aspect, scale, -0.14])
-        v *= factor
-        rotation = self.rotation()
+        v = v * factor.astype(np.float32)
         gl.glColor3f(*map(ct.c_float, (0.90, 0.90, 0.88)))
         gl.glBegin(1)
         for i in np.arange(-1, 1.01, 0.25):
@@ -256,6 +275,7 @@ class ModelView(Orbit, QOpenGLWidget):
                 gl.glVertex3f(*map(ct.c_float, coord))
         gl.glEnd()
         v = np.ascontiguousarray(v, dtype=np.float32)
+        color = np.ascontiguousarray(color, dtype=np.float32)
         gl.glEnableClientState(0x8074)
         gl.glEnableClientState(0x8076)
         gl.glVertexPointer(3, 0x1406, 0, ct.c_void_p(v.ctypes.data))
@@ -270,7 +290,7 @@ class ModelView(Orbit, QOpenGLWidget):
                 continue
             x, y, _ = (rotation @ (self.model[name][self.index] - center)) * factor
             self.hits[name] = QPointF((1 + x) * self.width() / 2, (1 - y) * height / 2)
-            if self.joint != joint:
+            if joint not in self.joints:
                 continue
             for radius, mode, rgb in (
                 (12, 2, (0.62, 0.46, 0.21)),
@@ -286,6 +306,13 @@ class ModelView(Orbit, QOpenGLWidget):
                     )
                 gl.glEnd()
         gl.glEnable(0x0B71)
+
+
+def scale_ticks(lo, hi, height):
+    """Keep the zero line without crowding nearby labels on an asymmetric trace."""
+    zero_inside = lo < 0 < hi
+    middle = 0.0 if zero_inside and min(-lo, hi) * height / (hi - lo) >= 20 else (lo + hi) * 0.5
+    return lo, middle, hi
 
 
 class Trace(QWidget):
@@ -309,18 +336,25 @@ class Trace(QWidget):
             left, right = (pts[0][0], pts[-1][0]) if pts else (0, 10)
             x = lambda t: 56 + (self.width() - 80) * (t - left) / max(1.0e-6, right - left)
             y = lambda v: 10 + (self.height() - 38) * (hi - v) / (hi - lo)
-            for v in sorted({lo, hi, 0.0 if lo < 0 < hi else (lo + hi) / 2}):
+            ticks = scale_ticks(lo, hi, self.height() - 38)
+            if lo < 0 < hi and 0.0 not in ticks:
+                p.setPen(pen("#deded8", 1))
+                p.drawLine(QPointF(x(left), y(0)), QPointF(x(right), y(0)))
+            for v in ticks:
                 p.setPen(pen("#deded8" if v == 0 else "#edede8", 1))
                 p.drawLine(QPointF(x(left), y(v)), QPointF(x(right), y(v)))
                 p.setPen(QColor("#787870"))
-                p.drawText(QRectF(0, y(v) - 11, 45, 22), Qt.AlignRight | Qt.AlignVCenter, f"{v:.1f}")
+                places = 1 if hi - lo >= 0.2 else 2 if hi - lo >= 0.02 else 3
+                p.drawText(QRectF(0, y(v) - 10, 51, 20), Qt.AlignRight | Qt.AlignVCenter, f"{v:.{places}f}")
             precision = 1 if right - left >= 0.5 else 2 if right - left >= 0.05 else 3
             for t in np.linspace(left, right, 6 if right > left else 1):
                 p.setPen(pen("#f1f1ee", 1))
                 p.drawLine(QPointF(x(t), 10), QPointF(x(t), self.height() - 28))
                 p.setPen(QColor("#787870"))
                 p.drawText(
-                    QRectF(x(t) - 34, self.height() - 22, 68, 20), Qt.AlignCenter, f"{t:.{precision}f} s"
+                    QRectF(min(self.width() - 68, x(t) - 34), self.height() - 22, 68, 20),
+                    Qt.AlignCenter,
+                    f"{t:.{precision}f} s",
                 )
             path = QPainterPath()
             gap = True

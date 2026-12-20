@@ -105,11 +105,23 @@ def export_model(model_path: Path, mot_path: Path, target: Path):
     joints = model.getJointSet()
     frames = {}
     for side in ("r", "l"):
-        for kind, names in (("Knee", ("walker_knee_", "knee_")), ("Elbow", ("elbow_",))):
+        for kind, names in (
+            ("Knee", ("walker_knee_", "knee_")),
+            ("Elbow", ("elbow_",)),
+            ("Hip", ("hip_",)),
+            ("Shoulder", ("acromial_", "shoulder_")),
+            ("Wrist", ("radius_hand_", "wrist_")),
+            ("Ankle", ("ankle_",)),
+            ("BigToe", ("mtp_",)),
+            ("Heel", ("subtalar_",)),
+        ):
             for prefix in names:
                 if joints.contains(prefix + side):
                     frames[side.upper() + kind] = joints.get(prefix + side).getChildFrame()
                     break
+    for key, joint_name in (("Neck", "head_torso"), ("Lumbar", "L5_S1_IVDjnt"), ("Hip", "ground_pelvis")):
+        if joints.contains(joint_name):
+            frames[key] = joints.get(joint_name).getChildFrame()
     markers = {name: np.empty((len(times), 3), dtype=np.float32) for name in frames}
     for k, row in enumerate(values):
         state.setTime(float(times[k]))
@@ -126,12 +138,25 @@ def export_model(model_path: Path, mot_path: Path, target: Path):
                 poses[k, j, i] = rot.get(i, 0), rot.get(i, 1), rot.get(i, 2), pos.get(i)
     if not np.isfinite(poses).all():
         raise ValueError("模型计算得到无效位置。")
+    # The radioulnar joint origin may overlap the elbow. Use the middle
+    # of the forearm as a click target, never as an anatomical measurement.
+    for side in ("R", "L"):
+        if (
+            joints.contains("radioulnar_" + side.lower())
+            and side + "Elbow" in markers
+            and side + "Wrist" in markers
+        ):
+            markers[side + "Forearm"] = (markers[side + "Elbow"] + markers[side + "Wrist"]) * 0.5
     np.savez(
         target,
         vertices=np.concatenate(geometry),
         group=np.array(group, np.int32),
         poses=poses,
         times=times,
+        rotational=np.asarray(
+            [c.getName() for c, _ in selected if c.getMotionType() == osim.Coordinate.Rotational], dtype=str
+        ),
+        constrained=np.asarray([c.getName() for c, _ in selected if c.isConstrained(state)], dtype=str),
         **markers,
     )
 

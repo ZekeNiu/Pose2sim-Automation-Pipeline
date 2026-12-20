@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 from .lab_ui import (
     Task,
+    help_btn,
     box,
     btn,
     check,
@@ -43,6 +44,7 @@ from .lab_ui import (
     tabs,
 )
 from .lab_forms import Setup, numbers
+from .lab_metrics import paired_model
 from .lab_projects import (
     fresh,
     new_trial,
@@ -63,7 +65,7 @@ from .config_adapter import load_config, settings_from_config
 from .acceleration import HOME, enable_cuda
 from .runner import PipelineRunner
 from .models import PipelineSettings
-from .environment import check_environment, update_pose2sim, repair_caliscope_gui
+from .environment import update_pose2sim, repair_caliscope_gui
 from .caliscope_bridge import launch_caliscope_for_project
 
 
@@ -107,6 +109,7 @@ class LabWindow(QMainWindow):
         self.setMinimumSize(1060, 705)
         self.workspace = None
         self.trial = None
+        self.batch = False
         self.busy = False
         self.task = None
         self.callback = None
@@ -123,18 +126,11 @@ class LabWindow(QMainWindow):
             n.setIconSize(QSize(20, 20))
             self.nav.append(n)
             QShortcut(QKeySequence("Ctrl+" + str(i + 1)), self, activated=lambda i=i: self.go(i))
-        self.project_picker = combo([])
-        self.project_picker.setPlaceholderText("选择项目")
-        self.project_picker.activated.connect(self.choose)
-        self.project_picker.setFixedWidth(163)
         logo = label("")
         logo.setPixmap(icon("mark", "#21211f", 30).pixmap(30, 30))
         rail = col(
             box(logo, label("MotionLab", "brand"), None, gap=5),
-            label("家庭生物力学实验室", "muted"),
-            20,
-            self.project_picker,
-            17,
+            26,
             *self.nav,
             None,
             btn("   使用指南", self.guide, "book", kind="nav"),
@@ -194,8 +190,9 @@ class LabWindow(QMainWindow):
             self.analysis,
         ):
             self.pages.addWidget(page)
+        self.edit_top = btn("关键点校对", self.edit_points, "edit", kind="flat")
         sheet = col(
-            box(self.title, None, self.actions),
+            box(self.title, None, self.edit_top, self.actions),
             (self.pages, 1),
             self.console,
             margins=(28, 21, 28, 21),
@@ -225,55 +222,138 @@ class LabWindow(QMainWindow):
 
     def accelerator(self):
         self.gpu_status = enable_cuda()
-        self.cuda_label.setText(self.gpu_status)
+        self.readiness.update_gpu()
 
     def go(self, i):
         if not 0 <= i < 6:
             return
-        if self.busy or self.studio.playing:
+        if self.busy or (i >= 2 and not self.nav[i].isEnabled()):
             self.nav[self.pages.currentIndex()].setChecked(True)
             return
-        if i > 1 and not self.workspace:
-            i = 1
-            self.message("先创建或打开一个项目。")
         self.pages.setCurrentIndex(i)
         self.nav[i].setChecked(True)
         self.title.setText(self.headings[i])
         self.actions.setVisible(i == 5)
-        self.prev.setEnabled(i > 0)
-        self.next.setEnabled(i < 5)
-        self.breadcrumb.setText("本机工作区    /    " + self.titles[i])
-        self.trials.setVisible(bool(self.workspace))
-        if i == 0 and not self.environment_log.toPlainText():
-            self.check()
+        self.edit_top.setVisible(i == 5)
+        self.update_controls()
+        if i == 0:
+            self.readiness.refresh()
+
+    def required(self, w, enabled, hint):
+        w.setEnabled(bool(enabled) and not self.busy)
+        w.setToolTip("" if enabled else hint)
+        w.setCursor(Qt.PointingHandCursor if w.isEnabled() else Qt.ArrowCursor)
+
+    def update_controls(self):
+        if not hasattr(self, "pages") or self.pages.count() != 6:
+            return
+        i = self.pages.currentIndex()
+        selected = bool(self.workspace and self.trial)
+        trial = self.trial
+        paths = videos(trial) if selected else []
+        has_trc = bool(selected and next((trial / "pose-3d").glob("*.trc"), None))
+        mot = bool(selected and next((trial / "kinematics").glob("*.mot"), None))
+        replayable = has_trc or (mot and any(paired_model(p) for p in (trial / "kinematics").glob("*.mot")))
+        has_capture = bool(self.addresses.toPlainText().strip())
+        device_option = self.studio.mode.model().item(self.studio.mode.findData("camera"))
+        device_option.setEnabled(has_capture)
+        device_option.setToolTip("" if has_capture else "请先在视频页添加设备")
+        has_project_video = bool(paths or has_capture)
+        has_data = bool(has_trc or mot or has_project_video)
+        project = self.workspace.name if selected else ""
+        self.breadcrumb.setText(
+            (project[:22] + ("…" if len(project) > 22 else "") if selected and i >= 2 else "本机工作区")
+            + "    /    "
+            + self.titles[i]
+        )
+        self.breadcrumb.setToolTip(project)
+        self.trials.setVisible(selected and self.trials.count() > 1)
+        self.trials.setEnabled(selected and not self.busy)
+        for j, b in enumerate(self.nav):
+            self.required(
+                b,
+                j < 2 or (selected and (j < 5 or has_data)),
+                "请先选择项目" if not selected else "请先导入录像、选择设备或打开已有分析",
+            )
+        self.prev.setEnabled(not self.busy and i > 0)
+        self.next.setEnabled(not self.busy and i < 5 and self.nav[i + 1].isEnabled())
+        self.required(self.save_button, selected and not self.batch, "请先选单个项目")
+        self.required(self.setup.cal_choices[2], selected and not self.batch, "请先选择单次项目")
+        self.required(self.open_folder, selected, "请先选择项目")
+        self.required(self.project_play, replayable, "请先生成轨迹或配套的运动文件和模型")
+        reports = bool(selected and next(self.workspace.output_dir.rglob("*关节活动度.html"), None))
+        self.required(self.project_report, reports, "请先生成分析报告")
+        for item in [self.edit_top, self.edit_video, self.review_video, self.open_video]:
+            self.required(item, paths, "请先导入录像")
+        self.required(self.preview_camera, has_capture, "请先添加设备或填写地址")
+        for j, valid in enumerate([True, replayable or has_project_video, mot, paths]):
+            self.required(
+                self.sections[j],
+                valid,
+                ["", "请先添加视频或设备", "请先完成逆运动学分析", "请先导入单人录像"][j],
+            )
+        if not self.busy and not self.sections[self.analysis.currentIndex()].isEnabled():
+            self.section(0)
+        has_config = selected and (self.workspace.project_dir / "Config.toml").is_file()
+        ready = selected and (len(paths) >= 2 or mot)
+        reason = "请至少导入两路录像，或使用已有运动文件"
+        self.required(self.original_btn, ready and has_config, reason if not ready else "请先保存设置")
+        self.required(self.compute_btn, ready, reason)
+        self.required(self.reload_all, len(paths) >= 2, "重新计算至少需要两路原片")
+        self.required(self.config_btn, selected and not self.batch, "批处理使用原配置")
+        self.required(
+            self.history_btn, selected and (WORKSPACE_ROOT / ".lab/history" / project).exists(), "暂无历史结果"
+        )
+        self.required(
+            self.setup.history_btn,
+            selected and next((self.workspace.project_dir / "calibration").rglob("*.toml"), None),
+            "尚无可用校准",
+        )
+        has_extrinsics = selected and any(
+            p.is_file() for p in (self.workspace.project_dir / "calibration" / "extrinsics").glob("*")
+        )
+        self.required(
+            self.setup.calibrate_btn,
+            has_extrinsics and not self.batch,
+            "批处理使用原配置" if self.batch else "请先导入外参照片或录像",
+        )
+        for button in self.reports.findChildren(type(self.project_play)):
+            if button.text() in ("Excel", "完整报告"):
+                ext = ".xlsx" if button.text() == "Excel" else ".html"
+                self.required(
+                    button,
+                    selected
+                    and any(p.parent.name == "reports" for p in self.workspace.output_dir.rglob("*" + ext)),
+                    "请先生成报告",
+                )
+
+    def edit_points(self):
+        from .pose_editor_ui import open_editor
+
+        if not self.busy and self.trial and videos(self.trial):
+            self.studio.pause_playback()
+            self.studio.stop_stream()
+            open_editor(self)
 
     def section(self, n):
-        if (self.studio.playing or self.busy) and self.analysis.currentIndex() != n:
+        if self.busy or not self.sections[n].isEnabled():
             self.sections[self.analysis.currentIndex()].setChecked(True)
             return
         self.sections[n].setChecked(True)
         self.analysis.setCurrentIndex(n)
-        if n == 3 and WEIGHTS_PATH_PRESENT() and not self.force.runbtn.isEnabled() and not self.busy:
+        if n == 3 and WEIGHTS_PATH_PRESENT() and not self.force.ready:
             self.force.probe()
 
     def preview(self, mode="trc"):
+        path = stamp = coordinate = None
+        if mode == "osim":
+            path = self.reports.motion.currentData()
+            if self.reports.data is not None and len(self.reports.data.frame):
+                stamp = float(self.reports.data.frame.time.iloc[self.reports.slider.value()])
+                coordinate = (self.reports.joint.currentData(), self.reports.measure.currentData() == "speed")
+        self.studio.open_mode(mode, path, stamp, coordinate)
         self.go(5)
         self.section(1)
-        self.studio.mode.setCurrentIndex(self.studio.mode.findData(mode))
-        if mode == "osim":
-            key = self.studio.source.findData(self.reports.motion.currentData())
-            if key >= 0:
-                self.studio.source.setCurrentIndex(key)
-                joint = {
-                    "knee_angle_r": "right_knee",
-                    "knee_angle_l": "left_knee",
-                    "elbow_flex_r": "right_elbow",
-                    "elbow_flex_l": "left_elbow",
-                }.get(self.reports.joint.currentData())
-                if joint:
-                    self.studio.joint.setCurrentIndex(self.studio.joint.findData(joint))
-                    self.studio.metric.setCurrentIndex(0 if self.reports.metric.currentData() == "speed" else 1)
-                self.studio.start_frame = self.reports.slider.value()
 
     def message(self, text):
         text = str(text)
@@ -304,7 +384,6 @@ class LabWindow(QMainWindow):
     def set_busy(self, state):
         self.busy = state
         for w in [
-            self.project_picker,
             self.trials,
             self.save_button,
             *self.nav,
@@ -325,9 +404,7 @@ class LabWindow(QMainWindow):
         for i in (0, 1):
             self.setup.cal_pages.widget(i).setEnabled(not state)
         self.stop_btn.setVisible(state and self.cancel_fn is not None)
-        if not state:
-            self.prev.setEnabled(self.pages.currentIndex() > 0)
-            self.next.setEnabled(self.pages.currentIndex() < 5)
+        self.update_controls()
 
     def run_task(self, fn, then=None, finally_=None, cancel=None):
         if self.busy:
@@ -374,51 +451,20 @@ class LabWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.busy:
-            if self.studio.playing:
-                self.studio.stop()
-                self.message("正在释放视频源。停止后可以关闭窗口。")
-            else:
-                self.message("请先等待处理完成或取消任务。")
+            self.message("请先等待处理完成或取消任务。")
             event.ignore()
             return
+        self.studio.shutdown()
         super().closeEvent(event)
 
     def environment_page(self):
-        self.environment_log = QPlainTextEdit()
-        self.environment_log.setReadOnly(True)
-        self.environment_log.setMinimumHeight(180)
-        self.cuda_label = label("待检查", "status")
-        self.cpu_only = check("仅用 CPU（重启生效）", (HOME / "cpu-only").exists())
-        self.cpu_only.clicked.connect(self.cpu_changed)
-        return scroll(
-            col(
-                box(label("本机运行环境", "heading"), None, btn("重新检查", self.check, "back")),
-                note("应用、运算引擎和个人工作区分别管理。安装包可独立运行，姿态权重首次使用时另行下载。"),
-                self.environment_log,
-                line(),
-                label("姿态识别", "heading"),
-                box(self.cuda_label, None, self.cpu_only),
-                box(
-                    btn("准备姿态模型", self.get_models, "save", True),
-                    btn("配置 CUDA", self.configure_cuda, "machine"),
-                    btn("更新 Pose2Sim", lambda: self.install(False)),
-                    btn("修复 Caliscope", lambda: self.install(True)),
-                    None,
-                ),
-                note(f"工作区　{WORKSPACE_ROOT}"),
-                None,
-                gap=16,
-                margins=(0, 0, 14, 0),
-            )
-        )
+        from .lab_readiness import ReadinessPage
+
+        self.readiness = ReadinessPage(self)
+        return self.readiness
 
     def check(self):
-        def done(status):
-            lines = [s for s in status.to_chinese_lines() if not s.startswith("加速提示")]
-            self.environment_log.setPlainText("\n".join(lines))
-            self.message("环境检查完成" if status.ok else "发现缺失组件，请查看环境页。")
-
-        self.run_task(lambda log: check_environment(), done)
+        self.readiness.refresh()
 
     def get_models(self):
         import threading
@@ -427,7 +473,7 @@ class LabWindow(QMainWindow):
         stop = threading.Event()
         self.run_task(
             lambda log: ensure_live_models(download=True, on_log=log, stop_event=stop),
-            lambda result: self.message("已核验两份平衡模式姿态模型。"),
+            lambda result: self.check(),
             cancel=stop.set,
         )
 
@@ -456,6 +502,7 @@ class LabWindow(QMainWindow):
         def verified(_):
             self.cpu_only.setChecked(False)
             self.cpu_changed(False)
+            self.readiness.update_gpu(verified=True)
             self.message("CUDA 试算通过，请重启应用使用新配置。")
 
         self.run_task(lambda log: setup_cuda(Path(folder), log), verified)
@@ -486,6 +533,8 @@ class LabWindow(QMainWindow):
         self.description = note("从包含视频的工作区继续，也可先复制官方示例体验。")
         self.thumbs = [CameraView(), CameraView()]
         self.summary = note("")
+        self.project_play = btn("回放", self.preview, "play")
+        self.project_report = btn("查看报告", lambda: self.open_report(".html"), "open")
         self.project_detail = col(
             self.project_title,
             self.description,
@@ -495,16 +544,14 @@ class LabWindow(QMainWindow):
             box(
                 btn("新试次", self.create_trial, "add"),
                 None,
-                btn("回放", self.preview, "play"),
-                btn("查看报告", lambda: self.open_report(".html"), "open"),
+                self.project_play,
+                self.project_report,
             ),
             gap=15,
         )
         self.placeholder = col(
             None,
-            label("从一段动作开始", "title"),
-            note("可用四个机位的官方录像体验采集后的工作流程。"),
-            box(btn("载入示例项目", self.demo, "play", True), None),
+            label("选择或新建项目", "title"),
             None,
             gap=14,
         )
@@ -526,15 +573,8 @@ class LabWindow(QMainWindow):
 
     def refresh_picker(self):
         self.list.clear()
-        self.project_picker.clear()
         names = sorted(list_projects(), key=lambda n: (PROJECTS_DIR / n).stat().st_mtime, reverse=True)
         self.list.addItems(names)
-        self.project_picker.addItems(names)
-        self.project_picker.setCurrentIndex(-1)
-
-    def choose(self, i):
-        if i >= 0:
-            self.choose_name(self.project_picker.itemText(i))
 
     def choose_name(self, name):
         if not name or self.busy:
@@ -551,16 +591,18 @@ class LabWindow(QMainWindow):
             if previous is not None and previous.name != name:
                 self.reload_project()
             else:
-                self.project_picker.setCurrentIndex(-1)
+                self.list.setCurrentRow(-1)
                 self.project_stack.setCurrentIndex(0)
             raise
 
     def reload_project(self):
         w = self.workspace
         self.refresh_picker()
-        self.project_picker.setCurrentText(w.name)
-        self.list.setCurrentRow(self.project_picker.currentIndex())
+        matches = self.list.findItems(w.name, Qt.MatchExactly)
+        if matches:
+            self.list.setCurrentItem(matches[0])
         status = w.status()
+        self.batch = status.is_batch
         self.setup.load(
             settings_from_config(w.name, load_config(w.project_dir / "Config.toml"))
             if status.has_config
@@ -572,7 +614,6 @@ class LabWindow(QMainWindow):
             self.trials.addItem(f"单次测试　·　{len(videos(t))} 机位" if t == w.project_dir else t.name, str(t))
         self.trials.blockSignals(False)
         self.project_stack.setCurrentIndex(1)
-        self.trials.show()
         self.project_title.setText(w.name)
         self.description.setText(status.kind + "　 ·　 " + status.recommended_action)
         self.setup.summary.setText("已找到校准结果" if status.has_calibration_toml else "尚未生成校准")
@@ -604,7 +645,9 @@ class LabWindow(QMainWindow):
         self.force.refresh(self.trial)
         self.reports.refresh(self.trial)
         self.studio.trial = self.trial
+        self.studio.cache.clear()
         self.studio.reload()
+        self.update_controls()
         for i in range(2):
             image = None
             if i < len(files):
@@ -678,6 +721,13 @@ class LabWindow(QMainWindow):
         self.cam_sync = check("已核实同步或下方每机位时间偏移")
         self.offsets = edit("", "每台相机一个秒数，逗号分隔")
         self.record = check("保存各机位录像和接收时间戳")
+        from .lab_devices import DevicePicker
+
+        self.device_picker = DevicePicker(self, self.addresses)
+        self.preview_camera = btn("进入现场采集", lambda: self.preview("camera"), "cam", True)
+        self.edit_video = btn("关键点校对", self.edit_points, "edit")
+        self.review_video = btn("按帧重算", lambda: self.preview("video"), "play")
+        self.open_video = btn("查看原片", self.open_originals, "open")
         self.cameras = QStackedWidget()
         self.cameras.addWidget(
             col(
@@ -685,9 +735,10 @@ class LabWindow(QMainWindow):
                 self.files,
                 box(
                     btn("导入正式录像", lambda: self.media("videos"), "folder", True),
-                    btn("按帧重算", lambda: self.preview("video"), "play"),
+                    self.review_video,
+                    self.edit_video,
                     None,
-                    btn("查看原片", lambda: self.open_path(self.trial / "source/videos"), "open"),
+                    self.open_video,
                 ),
                 gap=15,
             )
@@ -695,14 +746,11 @@ class LabWindow(QMainWindow):
         self.cameras.addWidget(
             scroll(
                 col(
-                    label("USB 编号或 RTSP 地址", "heading"),
-                    note(
-                        "按校准的机位顺序，每行输入一个来源。地址仅用于当前连接。未核对曝光时差时，先查看二维结果。"
-                    ),
+                    self.device_picker,
                     self.addresses,
                     self.record,
                     box(
-                        btn("进入现场采集", lambda: self.preview("camera"), "cam", True),
+                        self.preview_camera,
                         btn("录制目录", self.open_captures, "folder"),
                         None,
                     ),
@@ -714,18 +762,28 @@ class LabWindow(QMainWindow):
         self.video_tabs, self.video_buttons = tabs(["导入录像", "连接设备"], self.cameras.setCurrentIndex)
         self.cameras.currentChanged.connect(self.reset_sync)
         self.addresses.textChanged.connect(self.reset_sync)
+        self.addresses.textChanged.connect(self.update_controls)
         self.offsets.textChanged.connect(lambda: self.cam_sync.setChecked(False))
         return col(
             box(self.video_tabs, None),
             (self.cameras, 1),
             line(),
-            self.cam_sync,
-            form(("预览时间偏移 · s", self.offsets)),
-            note(
-                "公共时刻加偏移量得到每台设备的时间。默认优先核对已有姿态同步记录。主机收到画面的时间无法保证曝光同步。"
+            box(
+                self.cam_sync,
+                None,
+                help_btn(
+                    self,
+                    "同步与偏移",
+                    "已有同步记录的录像优先自动核对。现场接收时间不能证明同时曝光。核对同一动作在各镜头出现的时间，输入各自偏移秒数，再勾选确认。公共时刻加偏移得到对应机位时刻。",
+                ),
             ),
+            form(("预览时间偏移 · s", self.offsets)),
             gap=10,
         )
+
+    def open_originals(self):
+        source = self.trial / "source/videos"
+        self.open_path(source if source.is_dir() and any(source.glob("cam*")) else self.trial / "videos")
 
     def reset_sync(self):
         self.cam_sync.setChecked(False)
@@ -742,7 +800,7 @@ class LabWindow(QMainWindow):
         w = self.need()
         paths = tuple(str(p) for p in videos(trial))
         if mode == "camera":
-            paths = tuple(t.strip() for t in self.addresses.toPlainText().splitlines() if t.strip())
+            paths = self.device_picker.capture_sources()
         cal = list((trial / "calibration").glob("*.toml")) or list(
             (w.project_dir / "calibration").glob("*.toml")
         )
@@ -858,25 +916,26 @@ class LabWindow(QMainWindow):
     def offline_page(self):
         self.analysis_status = label("", "status", True)
         self.analysis_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.full_run = check("重新计算所有步骤，保留上次分析的存档")
+        self.full_run = self.reload_all = check("重新计算全部步骤")
+        self.original_btn = btn("按原配置运行", lambda: self.analyze(existing=True))
+        self.compute_btn = btn("开始分析", self.analyze, "play", True)
+        self.config_btn = btn("检查配置", self.diff)
+        self.history_btn = btn("历史结果", self.history)
         return scroll(
             col(
-                label("从机位画面到关节运动", "heading"),
+                box(
+                    label("分析准备", "heading"),
+                    help_btn(
+                        self,
+                        "选择分析方式",
+                        "「开始分析」使用当前表单。保存前可核对差异。\n\n「按原配置运行」沿用项目配置。两种方式都会检查已有结果。\n\n重新计算会把旧结果移到历史目录。手工标点的修订版请从「关键点校对」继续分析，避免重做识别。",
+                    ),
+                    None,
+                ),
                 self.analysis_status,
                 line(),
                 self.full_run,
-                note(
-                    "使用当前参数时，写入前可以检查差异。已有试次可按原配置运行。历史计算结果在工作区的 .lab/history 中保留。"
-                ),
-                box(
-                    btn("按原配置运行", lambda: self.analyze(existing=True)),
-                    btn("检查配置", self.diff),
-                    btn("历史结果", self.history),
-                    None,
-                    btn("开始分析", self.analyze, "play", True),
-                ),
-                line(),
-                note("处理完成后可切换至「骨架与速度」查看关键点或 OpenSim 模型。正式报告由模型运动文件生成。"),
+                box(self.original_btn, self.config_btn, self.history_btn, None, self.compute_btn),
                 None,
                 gap=17,
                 margins=(0, 4, 12, 5),
@@ -926,6 +985,7 @@ class LabWindow(QMainWindow):
             self.message("配置已保存。")
         else:
             self.message("没有改动，已保留原配置。")
+        self.update_controls()
         return True
 
     def calibrate(self):
@@ -963,6 +1023,14 @@ class LabWindow(QMainWindow):
         full = self.full_run.isChecked()
         previous = status.has_kinematics or status.has_pose or status.has_pose_3d
         if not calibration_only and previous:
+            from .pose_editor import is_revision
+
+            if is_revision(w.project_dir) and not confirm(
+                self,
+                "手工校对过的试次",
+                "重新识别会忽略手工校对。保留校对并继续分析，请取消后使用「关键点校对」中的另存并分析。仍按常规流程运行？",
+            ):
+                return
             if not confirm(
                 self,
                 "已有计算结果",
@@ -1049,8 +1117,18 @@ class LabWindow(QMainWindow):
             elif url.scheme() == "https":
                 QDesktopServices.openUrl(url)
 
-        topics = ["动衡使用说明", "安装与迁移", "实时分析", "Kineo说明", "ForcePose接入说明"]
-        tabs_, controls = tabs(["快速入门", "安装与迁移", "实时分析", "人体自标定", "受力估算"], open_topic)
+        topics = [
+            "动衡使用说明",
+            "安装与迁移",
+            "实时分析",
+            "Kineo说明",
+            "ForcePose接入说明",
+            "标点校对",
+            "关节指标",
+        ]
+        tabs_, controls = tabs(
+            ["入门", "安装", "实时分析", "人体自标定", "受力", "标点", "关节指标"], open_topic
+        )
         view.anchorClicked.connect(navigate)
         layout.addWidget(box(tabs_, None, btn("关闭", dialog.accept)))
         layout.addWidget(view)
