@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QSize, Signal, QThread, QPointF
-from PySide6.QtGui import QIcon, QPainter, QPixmap, QPalette, QColor, QPen
+from PySide6.QtGui import QFont, QFontMetrics, QIcon, QPainter, QPixmap, QPalette, QColor, QPen
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QWidget,
@@ -72,7 +72,7 @@ QCheckBox::indicator:checked:disabled {background:#abab9f;border-color:#abab9f;}
 QCheckBox:focus {color:#605333;}
 QFrame#rule {background:#e7e7e2;border:none;}
 QFrame#tabs {background:#eeeee9;border:1px solid #e4e4df;border-radius:9px;}
-QPushButton#tab {background:transparent;border:none;color:#64645e;font-size:13px;padding:5px 12px;}
+QPushButton#tab {background:transparent;border:1px solid transparent;color:#64645e;font-size:13px;padding:5px 12px;}
 QPushButton#tab:checked {background:white;border:1px solid #dadad4;color:#141412;font-weight:600;border-radius:6px;}
 QPushButton#tab:hover:!checked {color:#151513;}
 QScrollBar:vertical {background:transparent;width:9px;margin:2px;}
@@ -292,6 +292,12 @@ def tabs(names, callback):
         item = btn(name, lambda n=i: callback(n), kind="tab")
         item.setCheckable(True)
         item.setAutoExclusive(True)
+        # Qt caches the normal label width before applying the checked font.
+        # Reserve both states to avoid clipping mixed Chinese and Latin labels.
+        item.ensurePolished()
+        active_font = QFont(item.font())
+        active_font.setWeight(QFont.Weight.DemiBold)
+        item.setMinimumWidth(QFontMetrics(active_font).horizontalAdvance(name) + 30)
         buttons.append(item)
     buttons[0].setChecked(True)
     return box(*buttons, gap=1, margins=(3, 3, 3, 3), name="tabs"), buttons

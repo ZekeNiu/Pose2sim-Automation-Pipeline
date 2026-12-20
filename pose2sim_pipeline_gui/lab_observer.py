@@ -14,8 +14,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .lab_canvas import CURVE_COLORS
 from .lab_metrics import GROUPS, anatomical_order, mot_series, point_catalog
 from .lab_ui import box, btn, check, col, combo, edit, help_btn, label, line, scroll
+
+UNIT_NAMES = {"°": "角度", "°/s": "角速度", "m/s": "线速度", "m": "位移"}
+
+
+def _field_for_unit(item, unit):
+    if unit == item.unit:
+        return item.field
+    return item.speed if unit == "°/s" else None
+
+
+def _comparison_units(catalogue):
+    return [unit for unit in UNIT_NAMES if sum(bool(_field_for_unit(m, unit)) for m in catalogue) >= 2]
 
 
 def _formatted(value, unit):
@@ -36,7 +49,6 @@ def _description(item):
 def _field_button(title, action):
     button = btn("—", action)
     button.setAccessibleName(title)
-    button.setToolTip(f"查看{title}曲线")
     button.setCheckable(True)
     button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
     button.setStyleSheet("""
@@ -51,16 +63,26 @@ def _field_button(title, action):
 class SelectionDialog(QDialog):
     """Edit a draft selection. Cancel never mutates the observer."""
 
-    def __init__(self, parent, catalogue, selected, active):
+    def __init__(self, parent, catalogue, selected, active, *, compare_unit=None):
         super().__init__(parent)
-        self.setWindowTitle("选择观察指标")
-        self.resize(600, 520)
+        self.comparing = compare_unit is not None
+        self.setWindowTitle("比较曲线" if self.comparing else "选择观察指标")
+        self.resize(660 if self.comparing else 600, 520)
         self.search = edit("", "搜索关节、动作或坐标名称")
         self.search.setClearButtonEnabled(True)
-        self.groups = combo(
-            [("所有部位", "")] + [(g, g) for g in GROUPS if any(m.group == g for m in catalogue)]
-        )
-        self.groups.setFixedWidth(128)
+        self._catalog = {m.field: m for m in catalogue}
+        if self.comparing:
+            units = _comparison_units(catalogue)
+            self.groups = combo([(f"{UNIT_NAMES[u]}   {u}", u) for u in units])
+            self.groups.setAccessibleName("比较曲线的单位")
+            self.groups.setFixedWidth(153)
+            self.groups.setCurrentIndex(max(0, self.groups.findData(compare_unit)))
+            self._order = list(selected)
+        else:
+            self.groups = combo(
+                [("所有部位", "")] + [(g, g) for g in GROUPS if any(m.group == g for m in catalogue)]
+            )
+            self.groups.setFixedWidth(128)
         self.buttons = {}
         self.sections = {}
         container = col(gap=9, margins=(2, 4, 14, 4))
@@ -70,7 +92,8 @@ class SelectionDialog(QDialog):
                 continue
             # Place equivalent left and right measurements next to one another.
             members.sort(key=anatomical_order)
-            grid = QGridLayout()
+            grid_widget = QWidget()
+            grid = QGridLayout(grid_widget)
             grid.setHorizontalSpacing(14)
             grid.setVerticalSpacing(6)
             grid.setContentsMargins(0, 0, 0, 0)
@@ -78,12 +101,16 @@ class SelectionDialog(QDialog):
             grid.setColumnStretch(1, 1)
             for item in members:
                 selector = check(item.title, item.field in selected)
+                # filter_items toggles visibility before the first layout pass.
+                # Qt shows a parentless control as its own top-level window.
+                selector.setParent(grid_widget)
                 selector.setToolTip(_description(item))
                 selector.setAccessibleDescription(item.detail)
-                selector.toggled.connect(self.refresh_count)
+                if self.comparing:
+                    selector.toggled.connect(lambda on, f=item.field: self.change_curve(f, on))
+                else:
+                    selector.toggled.connect(self.refresh_count)
                 self.buttons[item.field] = selector
-            grid_widget = QWidget()
-            grid_widget.setLayout(grid)
             block = col(box(label(group, "heading"), (line(), 1)), grid_widget, gap=6)
             container.layout().addWidget(block)
             self.sections[group] = (block, grid, members)
@@ -98,21 +125,67 @@ class SelectionDialog(QDialog):
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(14)
         layout.addWidget(box(self.groups, (self.search, 1)))
+        if self.comparing:
+            self.tags = []
+            for i, color in enumerate(CURVE_COLORS):
+                tag = btn("", lambda j=i: self.buttons[self.selected_fields()[j]].click())
+                tag.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+                tag.setStyleSheet(f"""
+                    QPushButton {{color:{color};background:#f7f7f4;border:0;border-radius:6px;
+                                  font-size:13px;text-align:left;padding:4px 7px;}}
+                    QPushButton:hover,QPushButton:focus {{background:#eaeae5;}}
+                """)
+                self.tags.append(tag)
+            tags = box(*[(tag, 1) for tag in self.tags], gap=6)
+            tags.setMinimumHeight(28)
+            layout.addWidget(tags)
         layout.addWidget(area, 1)
         layout.addWidget(line())
         layout.addWidget(box(self.count, None, btn("取消", self.reject), self.confirm))
         self.search.textChanged.connect(self.filter_items)
         self.groups.currentIndexChanged.connect(self.filter_items)
         self.filter_items()
-        self.refresh_count()
-        if active in self.buttons:
+        if not self.comparing:
+            self.refresh_count()
+        if active in self.buttons and not self.buttons[active].isHidden():
             self.buttons[active].setFocus()
 
     def selected_fields(self):
+        if self.comparing:
+            unit = self.groups.currentData()
+            return [k for k in self._order if _field_for_unit(self._catalog[k], unit)]
         return [key for key, selector in self.buttons.items() if selector.isChecked()]
 
+    def curve_fields(self):
+        unit = self.groups.currentData()
+        return [_field_for_unit(self._catalog[f], unit) for f in self.selected_fields()]
+
+    def change_curve(self, key, enabled):
+        if enabled:
+            self._order.append(key)
+        else:
+            self._order.remove(key)
+        self.refresh_count()
+
     def refresh_count(self):
-        count = len(self.selected_fields())
+        fields = self.selected_fields()
+        count = len(fields)
+        if self.comparing:
+            limit = len(CURVE_COLORS)
+            self.count.setText(
+                f"已选 {count} / {limit} 条" if count >= 2 else f"请选择同一单位的 2 至 {limit} 条曲线"
+            )
+            self.confirm.setEnabled(2 <= count <= limit)
+            for button in self.buttons.values():
+                button.setEnabled(count < limit or button.isChecked())
+            for i, tag in enumerate(self.tags):
+                tag.setVisible(i < count)
+                if i < count:
+                    name = self._catalog[fields[i]].label
+                    tag.setToolTip("移除" + name)
+                    tag.setAccessibleName(tag.toolTip())
+                    tag.setText(tag.fontMetrics().elidedText(name, Qt.ElideMiddle, 117) + "   ×")
+            return
         self.count.setText(f"已选 {count} 项" if count else "至少选择一项")
         self.confirm.setEnabled(bool(count))
 
@@ -126,18 +199,23 @@ class SelectionDialog(QDialog):
                 selector = self.buttons[item.field]
                 grid.removeWidget(selector)
                 text = (item.title + item.coordinate).casefold()
-                visible = (not category or category == group) and search in text
-                selector.setVisible(visible)
+                match = (
+                    _field_for_unit(item, category) if self.comparing else (not category or category == group)
+                )
+                visible = bool(match) and search in text
                 if visible:
                     grid.addWidget(selector, n // 2, n % 2)
                     n += 1
+                selector.setVisible(visible)
             total += n
             block.setVisible(bool(n))
         self.empty.setVisible(total == 0)
+        if self.comparing:
+            self.refresh_count()
 
 
 class Observer(QWidget):
-    """Publish one trend field while retaining the other selected live readouts."""
+    """Single-value focus and optional comparison curves are independent selections."""
 
     changed = Signal()
 
@@ -145,6 +223,9 @@ class Observer(QWidget):
         super().__init__(parent)
         self.setMinimumWidth(220)
         self._saved = {}
+        self._plots = {}
+        self._comparison = ()
+        self._units = []
         self._source = ""
         self._pending = None
         self._selected = []
@@ -191,8 +272,7 @@ class Observer(QWidget):
 
     @property
     def unit(self):
-        item = self._lookup.get(self.field)
-        return ("°/s" if self.field == item.speed else item.unit) if item else ""
+        return self._unit(self.field) if self.field else ""
 
     @property
     def joint(self):
@@ -207,6 +287,60 @@ class Observer(QWidget):
     def selected(self):
         return tuple(self._selected)
 
+    @property
+    def can_compare(self):
+        return bool(self._units)
+
+    @property
+    def comparison(self):
+        return self._comparison
+
+    @property
+    def plot_fields(self):
+        return self.comparison or ((self.field,) if self.field else ())
+
+    def _unit(self, key):
+        item = self._lookup[key]
+        return "°/s" if key == item.speed else item.unit
+
+    def comparison_labels(self, metrics):
+        unit = self._unit(self.comparison[0])
+        names = [(self._lookup[k].label, _formatted(metrics.get(k), unit)) for k in self.comparison]
+        return f"{UNIT_NAMES[unit]}   {unit}", names
+
+    def set_comparison(self, fields):
+        keys = tuple(dict.fromkeys(fields))
+        if keys and (
+            len(keys) < 2
+            or len(keys) > len(CURVE_COLORS)
+            or any(k not in self._lookup for k in keys)
+            or len({self._unit(k) for k in keys}) != 1
+        ):
+            raise ValueError(f"请选择同一单位的 2 至 {len(CURVE_COLORS)} 条可用曲线。")
+        self._comparison = keys
+        self._plots[self._source] = keys
+        self._button_hints()
+        self.changed.emit()
+
+    def _button_hints(self):
+        for button, _ in self._buttons.values():
+            name = button.accessibleName()
+            button.setToolTip(f"查看{name}读数，保留比较曲线" if self.comparison else f"查看{name}曲线")
+
+    def choose_comparison(self):
+        if not self.can_compare:
+            return
+        unit = self._unit(self.plot_fields[0])
+        if unit not in self._units:
+            unit = self._units[0]
+        chosen = [self._lookup[key].field for key in self.plot_fields if self._unit(key) == unit]
+        dialog = SelectionDialog(
+            self, list(self._catalog.values()), chosen, chosen[0] if chosen else "", compare_unit=unit
+        )
+        if dialog.exec():
+            self.set_comparison(dialog.curve_fields())
+        dialog.deleteLater()
+
     def _help(self):
         item = self._lookup.get(self.field)
         detail = f"**{self.title}**\n\n{_description(item)}\n\n" if item else ""
@@ -218,7 +352,8 @@ class Observer(QWidget):
         )
         return (
             detail
-            + "点「多选」添加多个观察部位。点任一数值，把它切换为下方曲线。点击骨架上的关节也可加入观察。\n\n"
+            + "点「多选」添加观察部位。默认点击读数即可切换曲线。点击骨架上的关节也可加入观察。\n\n"
+            + "点图表右上角「比较曲线」，可独立选择 2 至 4 条同单位的曲线。比较期间，点击读数只会改变上方大字显示。点「跟随读数」恢复单条曲线。\n\n"
             + mode
             + "\n\n空间速率为速度大小。分轴速度有正负号。缺少可用数据时显示短横线。"
         )
@@ -238,6 +373,10 @@ class Observer(QWidget):
         self._values = {}
         self._catalog = {m.field: m for m in catalogue}
         self._lookup = {field: m for m in catalogue for field in (m.field, m.speed) if field}
+        self._units = _comparison_units(catalogue)
+        previous_plot = self._plots.get(source, ())
+        # Never substitute channels if the new file cannot supply a full comparison.
+        self._comparison = previous_plot if all(k in self._lookup for k in previous_plot) else ()
         previous, focus = self._saved.get(source, ([], ""))
         chosen = [field for field in previous if field in self._catalog]
         if not chosen:
@@ -250,6 +389,8 @@ class Observer(QWidget):
             self._pending = None
             match = next((m for m in catalogue if m.coordinate == coordinate), None)
             if match:
+                self._comparison = ()
+                self._plots[source] = ()
                 if match.field not in chosen:
                     chosen.append(match.field)
                 focus = match.speed if speed else match.field
@@ -294,8 +435,8 @@ class Observer(QWidget):
         remove.setFixedSize(24, 23)
         remove.setToolTip(f"移除{item.title}")
         remove.setAccessibleName(remove.toolTip())
-        remove.setVisible(len(self._selected) > 1)
         head = box((name, 1), remove, gap=2)
+        remove.setVisible(len(self._selected) > 1)
         cells = []
         for field in (item.field, item.speed):
             if not field:
@@ -312,6 +453,7 @@ class Observer(QWidget):
         self.name.setText(self.title)
         self.name.setToolTip(self.title)
         self.unit_label.setText(self.unit)
+        self._button_hints()
         for key, (button, _) in self._buttons.items():
             button.setChecked(key == field)
         self.update_values(self._values)
@@ -360,6 +502,8 @@ class Observer(QWidget):
             self._pending = (coordinate, speed)
             return False
         self._pending = None
+        self._comparison = ()
+        self._plots[self._source] = ()
         self._select(item, speed)
         return True
 

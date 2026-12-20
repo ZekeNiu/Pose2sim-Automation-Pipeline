@@ -65,7 +65,7 @@ class Setup:
                 help_btn(
                     host,
                     "拍摄镜头内参",
-                    "每个镜头单独拍摄标定板，让它覆盖画面中心与四角，并改变角度。保持正式采集时使用的焦距、方向和分辨率。\n\n打印使用 100% 原始尺寸，量取方格边长后再填写。角点数按内角点的行、列计，不含边界。",
+                    "每个镜头单独拍摄标定板，让它覆盖画面中心与四角，并改变角度。保持正式采集时使用的焦距、方向和分辨率。\n\n打印使用 100% 原始尺寸，量取方格边长后再填写。角点数按内角点的行、列计，不含边界。\n\n若改用人体运动求外参，每个机位请导入一段包含至少 10 幅不同清晰板面的视频，再到「人体运动 · Kineo」选择「标定板录像」。无需导入右侧外参资料。",
                 ),
                 None,
             ),
@@ -177,11 +177,22 @@ class Setup:
         self.ext.currentIndexChanged.connect(self.external_changed)
         self.kineo_holder = col()
         self.cal_pages.addWidget(scroll(self.kineo_holder))
-        self.cal_tabs, self.cal_choices = tabs(
-            ["场景点与标定板", "外部校准", "Kineo  ·  人体自标定"], self.cal_index
-        )
+        self.cal_tabs, self.cal_choices = tabs(["标定板与场景", "外部参数", "人体运动 · Kineo"], self.cal_index)
+        # The selected tab uses a heavier font and a border. Reserve space
+        # across checked states to avoid clipping the Latin suffix on Windows.
+        for tab in self.cal_choices:
+            tab.setMinimumWidth(tab.fontMetrics().horizontalAdvance(tab.text()) + 38)
         self.history_btn = btn("校准历史", host.cal_history)
-        self.calibration = col(box(self.cal_tabs, None, self.history_btn), (self.cal_pages, 1), gap=18)
+        methods = help_btn(
+            host,
+            "如何选择校准来源",
+            "每台相机都需要内参和外参。内参描述镜头成像和畸变，外参描述相机在空间中的位置和方向。\n\n"
+            "- **标定板与场景**　用标定板估计内参，再用实测场景点或静止标定板求外参，适合需要保留实测地面和原点的测试。\n"
+            "- **外部参数**　导入已有相机参数或接收 Caliscope 结果。\n"
+            "- **人体运动 · Kineo**　利用多机位下的同一人运动估计外参。可以沿用已有内参，也可以只导入标定板内参录像，再用人体运动完成外参标定。\n\n"
+            "多种来源可以分工。项目同时使用一套完整相机参数，候选结果经确认后才应用。",
+        )
+        self.calibration = col(box(self.cal_tabs, methods, None, self.history_btn), (self.cal_pages, 1), gap=18)
         self.kineo = None
         self.build_parameters()
         self.external_changed()
@@ -199,12 +210,22 @@ class Setup:
             if self.kineo is None:
                 from .kineo_ui import KineoPanel
 
-                self.kineo = KineoPanel(self.host.workspace.project_dir)
+                self.kineo = KineoPanel(self.host.workspace.project_dir, board_reader=self.board_settings)
                 self.kineo_holder.layout().addWidget(self.kineo)
-                self.kineo.applied.connect(self.host.reload_project)
+                self.kineo.applied.connect(self.host.reload_kineo)
                 self.kineo.busyChanged.connect(self.host.set_busy)
             self.kineo.set_project(self.host.workspace.project_dir)
         self.cal_pages.setCurrentIndex(i)
+
+    def board_settings(self):
+        from .kineo_board import BoardSettings
+
+        return BoardSettings(
+            self.charuco.currentData(),
+            self.dimensions(self.i_count),
+            scalar(self.i_size),
+            self.ir.currentData(),
+        )
 
     def print_board(self, intrinsic):
         res = self.ir if intrinsic else self.er

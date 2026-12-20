@@ -98,7 +98,7 @@ def text_dialog(parent, title, text):
 
 class LabWindow(QMainWindow):
     titles = ["环境", "项目", "校准", "视频", "参数", "运行"]
-    headings = ["环境与运算", "项目", "相机校准", "视频与设备", "分析参数", "动作分析"]
+    headings = ["环境管理", "项目", "相机校准", "视频与设备", "分析参数", "动作分析"]
 
     def __init__(self):
         super().__init__()
@@ -109,6 +109,7 @@ class LabWindow(QMainWindow):
         self.setMinimumSize(1060, 705)
         self.workspace = None
         self.trial = None
+        self.calibration_hint = ""
         self.batch = False
         self.busy = False
         self.task = None
@@ -238,6 +239,8 @@ class LabWindow(QMainWindow):
         self.update_controls()
         if i == 0:
             self.readiness.refresh()
+        elif i == 2 and self.setup.cal_pages.currentIndex() == 2 and self.setup.kineo is not None:
+            self.setup.kineo.set_project(self.workspace.project_dir)
 
     def required(self, w, enabled, hint):
         w.setEnabled(bool(enabled) and not self.busy)
@@ -267,7 +270,9 @@ class LabWindow(QMainWindow):
             + self.titles[i]
         )
         self.breadcrumb.setToolTip(project)
-        self.trials.setVisible(selected and self.trials.count() > 1)
+        self.trials.setVisible(i != 0 and selected and self.trials.count() > 1)
+        self.save_button.setVisible(i != 0)
+        self.open_folder.setVisible(i != 0)
         self.trials.setEnabled(selected and not self.busy)
         for j, b in enumerate(self.nav):
             self.required(
@@ -309,6 +314,8 @@ class LabWindow(QMainWindow):
             selected and next((self.workspace.project_dir / "calibration").rglob("*.toml"), None),
             "尚无可用校准",
         )
+        if selected and self.setup.history_btn.isEnabled():
+            self.setup.history_btn.setToolTip(self.calibration_hint)
         has_extrinsics = selected and any(
             p.is_file() for p in (self.workspace.project_dir / "calibration" / "extrinsics").glob("*")
         )
@@ -461,7 +468,15 @@ class LabWindow(QMainWindow):
         from .lab_readiness import ReadinessPage
 
         self.readiness = ReadinessPage(self)
+        self.readiness.component_changed.connect(self.component_changed)
         return self.readiness
+
+    def component_changed(self, key, result):
+        """Do not keep authorizing analyses with a removed or replaced runtime."""
+        if key == "force":
+            self.force.checked(result)
+        elif key == "kineo" and self.setup.kineo is not None and self.workspace and not self.batch:
+            self.setup.kineo.refresh()
 
     def check(self):
         self.readiness.refresh()
@@ -508,8 +523,17 @@ class LabWindow(QMainWindow):
         self.run_task(lambda log: setup_cuda(Path(folder), log), verified)
 
     def install(self, caliscope):
+        from .environment import VERIFIED_POSE2SIM_VERSION
+
+        purpose = "修复 Caliscope" if caliscope else "更新 Pose2Sim"
+        compatibility = (
+            "将重新安装相机校准界面依赖。"
+            if caliscope
+            else f"本版已验证 Pose2Sim {VERIFIED_POSE2SIM_VERSION}。更新可能改变标定和分析结果，"
+            "需要复现已有实验时请保留原版。更新后建议先用示例复核。"
+        )
         if not confirm(
-            self, "更新组件", "此操作会改变当前运算环境的依赖版本。如需维持复现条件，请保留原版本。"
+            self, purpose, f"{compatibility}\n\n将修改这个解释器的依赖版本\n{SPORTS3D_PYTHON}\n\n是否继续？"
         ):
             return
 
@@ -520,7 +544,7 @@ class LabWindow(QMainWindow):
             if p.wait() != 0:
                 raise ValueError("更新失败，请查看运行日志。")
 
-        self.run_task(work, lambda _: self.check())
+        self.run_task(work, lambda _: self.message(f"{purpose}完成，请重启应用。"), finally_=self.check)
 
     def project_page(self):
         self.list = QListWidget()
@@ -595,6 +619,35 @@ class LabWindow(QMainWindow):
                 self.project_stack.setCurrentIndex(0)
             raise
 
+    def reload_kineo(self):
+        """The file uses Pose2Sim's 'convert' protocol, but the user is still reviewing Kineo."""
+        self.reload_project()
+        self.setup.cal_choices[2].click()
+        self.message("相机参数已更改，请重新分析后再使用三维结果。")
+
+    def show_calibration_source(self, status):
+        root = self.workspace.project_dir / "calibration"
+        current = max(
+            (p for p in root.glob("*.toml") if p.is_file()), default=None, key=lambda p: p.stat().st_mtime_ns
+        )
+        caption = "校准历史"
+        self.calibration_hint = "查看或启用历史相机参数"
+        if status.calibration_pending:
+            self.calibration_hint = "新导入的标定资料尚未计算，旧参数可能已不适用。"
+            summary = "标定资料已更新，等待计算"
+        elif current is not None:
+            from .kineo_bridge import NAME
+
+            if current.name == NAME:
+                caption = "当前 Kineo　·　校准历史"
+            summary = f"当前参数　{current.name}"
+            self.calibration_hint = f"{summary}\n按修改时间选择。点击可查看或启用其他相机参数。"
+        else:
+            summary = "试次已有校准" if status.has_calibration_toml else "尚未生成校准"
+        self.setup.history_btn.setText(caption)
+        self.setup.summary.setText(summary)
+        self.setup.summary.setToolTip(self.calibration_hint)
+
     def reload_project(self):
         w = self.workspace
         self.refresh_picker()
@@ -616,7 +669,7 @@ class LabWindow(QMainWindow):
         self.project_stack.setCurrentIndex(1)
         self.project_title.setText(w.name)
         self.description.setText(status.kind + "　 ·　 " + status.recommended_action)
-        self.setup.summary.setText("已找到校准结果" if status.has_calibration_toml else "尚未生成校准")
+        self.show_calibration_source(status)
         self.analysis_status.setText("\n".join(status.summary_lines()))
         self.addresses.clear()
         self.cam_sync.setChecked(False)
@@ -1125,9 +1178,10 @@ class LabWindow(QMainWindow):
             "ForcePose接入说明",
             "标点校对",
             "关节指标",
+            "校准集成与维护",
         ]
         tabs_, controls = tabs(
-            ["入门", "安装", "实时分析", "人体自标定", "受力", "标点", "关节指标"], open_topic
+            ["入门", "安装", "实时分析", "人体标定", "受力", "标点", "关节指标", "校准维护"], open_topic
         )
         view.anchorClicked.connect(navigate)
         layout.addWidget(box(tabs_, None, btn("关闭", dialog.accept)))

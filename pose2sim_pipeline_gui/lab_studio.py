@@ -11,12 +11,12 @@ import time
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QEvent
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QWidget, QSlider, QVBoxLayout, QStyle
+from PySide6.QtWidgets import QWidget, QSlider, QVBoxLayout, QStyle, QSizePolicy
 
 from .lab_ui import btn, box, col, combo, label, check, help_btn, icon
 from .lab_projects import videos
 from .lab_metrics import paired_model
-from .lab_canvas import Trace
+from .lab_canvas import Trace, CurveLegend
 from .lab_deck import ViewDeck, split
 from .lab_observer import Observer
 from .lab_replay import Decoder, nearest_index, recording, version
@@ -25,6 +25,18 @@ from .lab_metrics import angular_velocity as angular_velocity
 
 def number(value, fmt=".1f"):
     return "—" if value is None or not np.isfinite(value) else format(value, fmt)
+
+
+def trend_samples(points, fields):
+    """Preserve a common timeline, with gaps on each channel and shared source changes."""
+    series = [[] for _ in fields]
+    for i, (t, metrics, valid) in enumerate(points):
+        if i and (points[i - 1][2] != valid or t - points[i - 1][0] > 0.25):
+            for samples in series:
+                samples.append((t, None))
+        for field, samples in zip(fields, series):
+            samples.append((t, metrics.get(field)))
+    return series
 
 
 class Scrubber(QSlider):
@@ -130,15 +142,26 @@ class Studio(QWidget):
         self.slider.sliderPressed.connect(self.pause_playback)
         self.slider.valueChanged.connect(self.seek)
         self.status = label("", "muted")
-        self.status.setMinimumWidth(0)
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.stats = label("", "muted")
+        self.status_row = box((self.status, 1), self.stats)
         self.deck = ViewDeck()
         self.bones, self.sticks = self.deck.bones, self.deck.sticks
         self.observer = Observer()
         self.observer.setMinimumWidth(240)
         self.graph = Trace()
         self.chart_title = label("", "status")
-        self.chart = col(box(self.chart_title, None, self.stats), self.graph, gap=2)
+        self.chart_title.setMaximumWidth(350)
+        self.legend = CurveLegend()
+        self.compare_btn = btn("比较曲线", self.observer.choose_comparison, "tune", kind="flat")
+        self.compare_btn.setToolTip("独立选择 2 至 4 条同一单位的曲线")
+        self.compare_btn.setEnabled(False)
+        self.follow_btn = btn("跟随读数", lambda: self.observer.set_comparison(()), kind="flat")
+        self.follow_btn.setToolTip("结束比较，恢复点击读数切换单条曲线")
+        self.follow_btn.hide()
+        self.chart = col(
+            box(self.chart_title, (self.legend, 1), self.follow_btn, self.compare_btn, gap=6), self.graph, gap=2
+        )
         self.graph.installEventFilter(self)
         self.graph.setCursor(Qt.PointingHandCursor)
         self.viewer = split(self.deck, self.observer, sizes=[760, 282])
@@ -155,6 +178,7 @@ class Studio(QWidget):
             "回放和画面布局",
             "选择已有的轨迹或模型会自动显示第一帧。拖动时间轴、点击下方曲线或按左右方向键逐帧检查，空格播放或暂停。\n\n"
             "按住骨架拖动可旋转，滚轮缩放，双击复位。旋转时暂停动作，便于观察同一姿势。\n\n"
+            "默认点击读数切换下方曲线。点「比较曲线」独立选择 2 至 4 条同一单位的曲线。点「跟随读数」恢复单条显示。\n\n"
             "拖动画面标题可以交换位置，拖动分隔线调整大小。用「画面」菜单添加或关闭机位、三维视图和曲线。\n\n"
             "原片优先按轨迹、同步和人物匹配记录核对。无法确认帧号时默认留空。可在「画面」里选择按时间估看，未核对的画面不能用于逐帧比较。\n\n"
             "视频重算会重新识别每帧人体。现场采集需要先在视频页添加设备。切换模式或离开页面会结束采集并关闭录像。",
@@ -165,7 +189,7 @@ class Studio(QWidget):
         layout.addWidget(
             box(self.mode, (self.source, 1), self.export_btn, self.save_csv, self.layout_btn, self.help, gap=7)
         )
-        layout.addWidget(self.status)
+        layout.addWidget(self.status_row)
         layout.addWidget(self.splitter, 1)
         self.mode.currentIndexChanged.connect(self.reload)
         self.source.currentIndexChanged.connect(self.source_changed)
@@ -185,13 +209,13 @@ class Studio(QWidget):
         self.timer.setInterval(16)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
-        self.status.hide()
+        self.status_row.hide()
         self.end_btn.hide()
 
     def status_text(self, text=""):
         self.status.setText(text[:82])
         self.status.setToolTip(text)
-        self.status.setVisible(bool(text))
+        self.status_row.setVisible(bool(text or self.stats.text()))
 
     def eventFilter(self, obj, e):
         if hasattr(self, "bones") and obj in (self.bones, self.sticks) and e.type() == QEvent.MouseButtonPress:
@@ -306,9 +330,13 @@ class Studio(QWidget):
         self.last = None
         self.history = []
         self.graph.samples = []
+        self.graph.overlays = []
         self.graph.cursor = None
         self.graph.update()
         self.chart_title.clear()
+        self.legend.set_entries([])
+        self.follow_btn.hide()
+        self.compare_btn.setEnabled(False)
         self.stats.clear()
         self.clock.clear()
         self.sticks.center = None
@@ -340,6 +368,7 @@ class Studio(QWidget):
             )
             self.play_btn.setEnabled(mode != "camera" or bool(self.host.addresses.toPlainText().strip()))
             self.observer.use_points(allow_space=mode == "camera" or len(self.deck.tiles) >= 2)
+            self.replot()
             if mode == "video" and self.isVisible():
                 self.decoder = Decoder(self.trial, None)
                 self.request_images()
@@ -489,6 +518,7 @@ class Studio(QWidget):
         self.deck.show_images({})
         self.observer.use_points(allow_space=len(ids) > 1)
         self.history = deque(maxlen=1800)
+        self.replot()
         self.queue = deque(maxlen=3)
         self.times.clear()
         self.last = None
@@ -618,18 +648,16 @@ class Studio(QWidget):
                 self.pause_playback()
 
     def replot(self):
-        field = self.observer.field
         joints = self.observer.joints
         self.sticks.joints = self.bones.joints = joints
         self.sticks.update()
         if self.model is not None:
             self.bones.update()
-        self.chart_title.setText(f"{self.observer.title}   {self.observer.unit}" if field else "")
         if not self.history:
-            self.graph.samples = []
-            self.graph.update()
-            return
-        if self.record:
+            points = []
+            current = {}
+            self.graph.cursor = None
+        elif self.record:
             now = self.record.times[self.index]
             times = self.record.times
             start = min(max(times[0], now - 5), max(times[0], times[-1] - 10))
@@ -643,10 +671,19 @@ class Studio(QWidget):
             current = recent[-1][1]
             self.graph.cursor = None
         self.observer.update_values(current)
-        samples = []
-        for i, (t, m, valid) in enumerate(points):
-            if i and (points[i - 1][2] != valid or t - points[i - 1][0] > 0.25):
-                samples.append((t, None))
-            samples.append((t, m.get(field)))
-        self.graph.samples = samples
+        comparing = bool(self.observer.comparison)
+        self.follow_btn.setVisible(comparing)
+        self.compare_btn.setEnabled(self.observer.can_compare)
+        self.compare_btn.setText("编辑曲线" if comparing else "比较曲线")
+        if comparing:
+            title, entries = self.observer.comparison_labels(current)
+        else:
+            title = f"{self.observer.title}   {self.observer.unit}" if self.observer.field else ""
+            entries = []
+        self.chart_title.setText(title)
+        self.chart_title.setToolTip(title)
+        self.legend.set_entries(entries)
+        series = trend_samples(points, self.observer.plot_fields)
+        self.graph.samples = series[0] if series else []
+        self.graph.overlays = series[1:]
         self.graph.update()

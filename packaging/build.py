@@ -69,6 +69,7 @@ def app_files(preview: bool) -> dict[str, Path]:
         "docs/动衡使用说明.md",
         "docs/实时分析.md",
         "docs/Kineo说明.md",
+        "docs/校准集成与维护.md",
         "docs/标点校对.md",
         "docs/关节指标.md",
         "docs/ForcePose接入说明.md",

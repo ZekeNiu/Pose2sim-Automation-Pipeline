@@ -46,7 +46,19 @@ def main() -> None:
     args = parser.parse_args()
     if Path(args.portable_name).name != args.portable_name or args.portable_name in {"", ".", ".."}:
         parser.error("Expected a single empty directory name")
-    root = Path(tempfile.mkdtemp(prefix="qa-", dir=OUT))
+    if args.keep:
+        verify_setup(args, Path(tempfile.mkdtemp(prefix="qa-", dir=OUT)))
+        return
+    # The portable application lives alongside this scratch workspace.
+    # Only the freshly created, private test directory is disposable.
+    with tempfile.TemporaryDirectory(prefix="qa-", dir=OUT) as scratch:
+        root = Path(scratch).resolve()
+        if root.parent != OUT.resolve() or not root.name.startswith("qa-"):
+            raise RuntimeError("Unexpected setup test directory")
+        verify_setup(args, root)
+
+
+def verify_setup(args, root: Path) -> None:
     install = OUT / args.portable_name if args.portable else root / "动衡 桌面"
     if install.exists():
         raise FileExistsError(f"Please preserve the existing portable copy: {install}")
@@ -62,6 +74,7 @@ def main() -> None:
         "安装与迁移",
         "实时分析",
         "Kineo说明",
+        "校准集成与维护",
         "ForcePose接入说明",
         "标点校对",
         "关节指标",
@@ -123,12 +136,28 @@ from PySide6.QtCore import Qt
 window.setAttribute(Qt.WA_DontShowOnScreen)
 window.show()
 app.processEvents()
+assert not any(page.isEnabled() for page in window.nav[2:])
+window.go(0)
+app.processEvents()
+assert window.save_button.isHidden() and window.open_folder.isHidden()
+assert window.readiness.kineo.menu() and window.readiness.force.menu()
+assert window.pages.currentIndex() == 0
+import time
+start = time.monotonic()
+while window.readiness._job is not None and time.monotonic() - start < 60:
+    app.processEvents()
+    time.sleep(.016)
+assert window.readiness._job is None
 project = demo_project()
 window.choose_name(project.name)
 for i in (1, 2, 3, 4, 5):
     window.go(i)
     app.processEvents()
     assert window.pages.currentIndex() == i
+    if i == 2:
+        window.setup.cal_choices[2].click()
+        assert window.setup.kineo.intrinsics.findData("board") >= 0
+        window.setup.cal_choices[0].click()
 assert window.pages.count() == 6
 assert len(list((project.project_dir / 'videos').glob('*.mp4'))) == 4
 window.close()

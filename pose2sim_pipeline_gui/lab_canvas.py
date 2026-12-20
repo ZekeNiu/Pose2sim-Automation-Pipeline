@@ -7,7 +7,7 @@ import math
 import numpy as np
 
 from PySide6.QtCore import QPointF, Qt, QRectF, Signal
-from PySide6.QtGui import QPainter, QPen, QColor, QImage, QPainterPath, QFont, QSurfaceFormat
+from PySide6.QtGui import QPainter, QPen, QColor, QImage, QPainterPath, QFont, QSurfaceFormat, QPolygonF
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget, QSizePolicy
 from .lab_osim import world_vertices
@@ -315,10 +315,97 @@ def scale_ticks(lo, hi, height):
     return lo, middle, hi
 
 
+CURVE_COLORS = ("#14766a", "#bc4921", "#845692", "#947011")
+
+
+def _symbol(painter, index, x, y, size):
+    """Shapes distinguish the series even when the user cannot separate their colours."""
+    if index == 1:
+        painter.drawRoundedRect(QRectF(x - size, y - size, 2 * size, 2 * size), 1, 1)
+    elif index == 2:
+        r = size * 1.3
+        painter.drawPolygon(
+            QPolygonF([QPointF(x - r, y), QPointF(x, y - r), QPointF(x + r, y), QPointF(x, y + r)])
+        )
+    elif index == 3:
+        r = size * 1.2
+        painter.drawPolygon(QPolygonF([QPointF(x - r, y + size), QPointF(x, y - r), QPointF(x + r, y + size)]))
+    else:
+        painter.drawEllipse(QPointF(x, y), size, size)
+
+
+class CurveLegend(QWidget):
+    """One stable row. Long labels elide before the current reading does."""
+
+    def __init__(self):
+        super().__init__()
+        self.entries = []
+        self.setFixedHeight(27)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def set_entries(self, entries):
+        if self.entries == entries:
+            return
+        self.entries = entries
+        text = "\n".join(f"{title}   {reading}" for title, reading in entries)
+        self.setAccessibleName(text)
+        self.setToolTip(text)
+        self.update()
+
+    def paintEvent(self, event):
+        if not self.entries:
+            return
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.Antialiasing)
+            font = p.font()
+            font.setPixelSize(13)
+            p.setFont(font)
+            fm = p.fontMetrics()
+            # A nominal value width keeps labels still during playback.
+            width = min(
+                self.width() / len(self.entries),
+                max(fm.horizontalAdvance(title) for title, _ in self.entries) + 91,
+            )
+            for index, (title, reading) in enumerate(self.entries):
+                left = index * width
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(CURVE_COLORS[index]))
+                _symbol(p, index, left + 6, self.height() / 2, 4)
+                value_width = max(fm.horizontalAdvance(reading), fm.horizontalAdvance("−99.9"))
+                space = width - 26
+                show_reading = space > value_width + 55
+                max_label = space - value_width - 7 if show_reading else space
+                title = fm.elidedText(title, Qt.ElideMiddle, int(max_label))
+                p.setPen(QColor("#353531"))
+                p.drawText(
+                    QRectF(left + 17, 0, max_label, self.height()), Qt.AlignLeft | Qt.AlignVCenter, title
+                )
+                if show_reading:
+                    p.setPen(QColor(CURVE_COLORS[index]))
+                    p.drawText(
+                        QRectF(left + 24 + fm.horizontalAdvance(title), 0, value_width + 3, self.height()),
+                        Qt.AlignLeft | Qt.AlignVCenter,
+                        reading,
+                    )
+
+
+def trace_path(samples, x, y):
+    path = QPainterPath()
+    gap = True
+    for t, v in samples:
+        if v is None or not math.isfinite(v):
+            gap = True
+            continue
+        (path.moveTo if gap else path.lineTo)(x(t), y(v))
+        gap = False
+    return path
+
+
 class Trace(QWidget):
     def __init__(self):
         super().__init__()
         self.samples = []
+        self.overlays = []
         self.cursor = None
         self.setMinimumHeight(86)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -328,8 +415,8 @@ class Trace(QWidget):
             p.setRenderHint(QPainter.Antialiasing)
             p.setFont(QFont("Segoe UI", 9))
             pts = self.samples
-            valid = [(t, v) for t, v in pts if v is not None and math.isfinite(v)]
-            values = [v for _, v in valid] or [0.0]
+            series = [pts, *self.overlays]
+            values = [v for line in series for _, v in line if v is not None and math.isfinite(v)] or [0.0]
             lo, hi = min(0.0, min(values)), max(0.0, max(values))
             if hi - lo < 0.01:
                 hi = lo + 1
@@ -356,28 +443,20 @@ class Trace(QWidget):
                     Qt.AlignCenter,
                     f"{t:.{precision}f} s",
                 )
-            path = QPainterPath()
-            gap = True
-            for t, v in pts:
-                if v is None or not math.isfinite(v):
-                    gap = True
-                    continue
-                (path.moveTo if gap else path.lineTo)(x(t), y(v))
-                gap = False
-            p.setPen(pen("#2d302b", 2.15))
-            p.drawPath(path)
+            colors = CURVE_COLORS if self.overlays else ("#2d302b",)
+            for samples, color in zip(series, colors):
+                p.setPen(pen(color, 1.9 if self.overlays else 2.15))
+                p.drawPath(trace_path(samples, x, y))
             if self.cursor is not None:
                 p.setPen(pen("#b19564", 1))
                 p.drawLine(QPointF(x(self.cursor), 8), QPointF(x(self.cursor), self.height() - 22))
-            point = (
-                next(((t, v) for t, v in valid if t == self.cursor), None)
-                if self.cursor is not None
-                else valid[-1]
-                if valid
-                else None
-            )
-            if point:
-                t, v = point
-                p.setBrush(QColor("#2e302b"))
+            for i, samples in enumerate(series):
+                if not samples:
+                    continue
+                t = self.cursor if self.cursor is not None else samples[-1][0]
+                v = next((v for time, v in reversed(samples) if time == t), None)
+                if v is None or not math.isfinite(v):
+                    continue
+                p.setBrush(QColor(colors[i]))
                 p.setPen(pen("#fff", 2))
-                p.drawEllipse(QPointF(x(t), y(v)), 4.8, 4.8)
+                _symbol(p, i, x(t), y(v), 4.8)

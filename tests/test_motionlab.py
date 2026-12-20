@@ -199,3 +199,51 @@ def test_result_error_metrics_require_matching_times(tmp_path):
     assert not marker_quality(mot, t + 0.025)
     (tmp_path / "b.mot").touch()
     assert not marker_quality(mot, t)
+
+
+def test_management_is_independent_and_refreshes_analysis(isolated, monkeypatch):
+    pytest.importorskip("PySide6")
+    from types import SimpleNamespace
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication
+    from pose2sim_pipeline_gui import desktop, lab_readiness
+
+    root = isolated.project_dir
+    monkeypatch.setattr(desktop, "WORKSPACE_ROOT", root.parent.parent)
+    monkeypatch.setattr(desktop, "PROJECTS_DIR", root.parent)
+    monkeypatch.setattr(desktop.LabWindow, "accelerator", lambda self: None)
+    monkeypatch.setattr(lab_readiness.ReadinessPage, "refresh", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    w = desktop.LabWindow()
+    try:
+        w.go(0)
+        assert w.workspace is None
+        assert all(widget.isHidden() for widget in (w.save_button, w.open_folder, w.trials))
+        assert w.readiness.kineo.menu() and w.readiness.force.menu()
+        force_check = SimpleNamespace(ready=True, message="ok")
+        w.readiness.component_changed.emit("force", force_check)
+        assert w.force.ready
+        w.readiness.component_changed.emit("force", None)
+        assert not w.force.ready and not w.force.runbtn.isEnabled()
+        assert w.pages.currentIndex() == 0
+        w.go(1)
+        assert not w.save_button.isHidden()
+        w.choose_name(isolated.name)
+        w.go(2)
+        w.setup.cal_choices[2].click()
+        assert w.setup.kineo.intrinsics.findData("board") >= 0
+        w.setup.kineo.distance.setText("2.5")
+        w.go(0)
+        w.readiness.component_changed.emit("kineo", None)
+        assert w.pages.currentIndex() == 0 and w.setup.kineo.distance.text() == "2.5"
+        w.go(2)
+        assert w.setup.cal_pages.currentIndex() == 2
+        (root / "calibration/Calib_kineo.toml").write_text("[metadata]\n")
+        w.setup.kineo.applied.emit()
+        assert w.setup.cal_pages.currentIndex() == 2
+        assert "Calib_kineo.toml" in w.setup.history_btn.toolTip()
+    finally:
+        w.close()
+        w.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.processEvents()

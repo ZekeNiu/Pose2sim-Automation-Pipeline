@@ -209,10 +209,19 @@ def _prepare_candidate(package: Path, candidate: Path, source: str) -> dict:
     return dict(record, sha256=MODEL_SHA256, model_size=MODEL_SIZE)
 
 
-def install_forcepose(process: ForcePoseProcess, on_log, local_package: Path | None = None) -> None:
+def install_forcepose(process: ForcePoseProcess, on_log, local_package: Path | None = None,
+                      *, allow_install_components: bool = True) -> None:
     process.check_cancelled()
     WEIGHTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="verify_", dir=WEIGHTS_PATH.parent) as tmp:
+        # A shared interpreter can read our verified code and weights. Its
+        # packages are maintained by the owner, never by this installation.
+        if not allow_install_components:
+            if not FORCEPOSE_PYTHON.is_file():
+                raise FileNotFoundError(f"外部 ForcePose 环境不存在，请核对 {FORCEPOSE_PYTHON}")
+            _source_files(process, on_log)
+            if "weights" not in _probe_environment(Path(tmp) / "no_weights.bin").details:
+                raise RuntimeError(f"外部环境未通过检查，请在外部环境中修复依赖。{FORCEPOSE_PYTHON}")
         candidate = Path(tmp) / MODEL_NAME
         if local_package:
             on_log("正在核对本地权重的文件大小和 SHA-256。")
@@ -227,8 +236,7 @@ def install_forcepose(process: ForcePoseProcess, on_log, local_package: Path | N
         process.check_cancelled()
         # Check dependencies independently of old model files so a broken
         # checkpoint can be replaced without a network install.
-        status = _probe_environment(Path(tmp) / "no_weights.bin")
-        if "weights" not in status.details:
+        if allow_install_components and "weights" not in _probe_environment(Path(tmp) / "no_weights.bin").details:
             _install_components(process, on_log)
         else:
             on_log("复用独立推理环境，正在核对模型参数。")

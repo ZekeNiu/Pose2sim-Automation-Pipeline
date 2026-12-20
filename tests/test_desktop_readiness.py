@@ -142,7 +142,17 @@ def test_environment_actions_track_status_without_global_task(status, ui, monkey
     pane.show()
     wait(lambda: pane._job is None)
     assert "3 / 4" in pane.total.text() and pane.prepare.isVisible()
-    assert not pane.kineo.isEnabled() and not pane.cuda.isEnabled()
+    assert pane.kineo.isEnabled() and pane.force.isEnabled() and not pane.cuda.isEnabled()
+    assert not {"人体自标定", "受力估算", "打开数据目录"} & {b.text() for b in pane.findChildren(QPushButton)}
+    assert {
+        "kineo.check",
+        "kineo.remove",
+        "force.check",
+        "force.import",
+        "force.remove",
+        "cuda.check",
+        "cuda.remove",
+    } <= pane.actions.keys()
     pane.prepare.click()
     assert actions == ["download"] and host.busy is False
     pane.more.click()
@@ -154,7 +164,7 @@ def test_environment_actions_track_status_without_global_task(status, ui, monkey
     pane.refresh()
     wait(lambda: pane._job is None)
     assert pane.prepare.isHidden() and pane.cuda.isEnabled() and pane.kineo.isEnabled()
-    assert not pane.force.isEnabled()
+    assert pane.force.isEnabled()
     assert "4 / 4" in pane.total.text()
 
 
@@ -304,3 +314,84 @@ def test_kineo_prerequisites_and_context_help(ui, tmp_path, monkeypatch):
     assert panel.start_btn.isEnabled()
     panel.set_project(tmp_path / "different")
     assert not panel.distance.text() and not panel.start_btn.isEnabled()
+
+
+def immediate_job(work, done, finally_=None, cancel=None):
+    try:
+        done(work(lambda _: None))
+    finally:
+        if finally_:
+            finally_()
+
+
+def test_component_check_in_place_without_project(ui, host, status, monkeypatch):
+    register, _ = ui
+    host.run_task = immediate_job
+    c = readiness.components
+    monkeypatch.setattr(readiness, "inspect_local", lambda: readiness.assess(status))
+    monkeypatch.setattr(c, "installed", lambda key: True)
+    seen = []
+
+    def run(key, log, stop):
+        seen.append(key)
+        return c.Diagnostic(key, True, f"{key} OK")
+
+    monkeypatch.setattr(c, "diagnose", run)
+    pane = register(readiness.ReadinessPage(host))
+    pane._display(readiness.assess(status), "")
+    pane.retry.click()
+    assert seen == ["kineo", "force", "cuda"]
+    assert pane.labels["kineo"].text() == "kineo OK"
+    host.cpu_only.setChecked(True)
+    seen.clear()
+    pane.retry.click()
+    assert seen == ["kineo", "force"]
+    assert not pane.actions["cuda.check"].isEnabled()
+    pane.actions["force.check"].trigger()
+    assert seen[-1] == "force"
+    assert "force OK" in host.environment_log.toPlainText()
+
+
+def test_component_remove_requires_confirmation_and_resets_consumers(ui, host, status, monkeypatch, tmp_path):
+    register, _ = ui
+    host.run_task = immediate_job
+    c = readiness.components
+    confirmations = []
+    removed = []
+    signals = []
+    approved = False
+    plan = c.Removal("kineo", tmp_path / "tools/kineo-env", (1, 2, 3))
+
+    def request(owner, title, message):
+        confirmations.append(message)
+        return approved
+
+    monkeypatch.setattr(readiness, "confirm", request)
+    monkeypatch.setattr(c, "removal_target", lambda key: plan)
+    monkeypatch.setattr(c, "remove_runtime", removed.append)
+    pane = register(readiness.ReadinessPage(host))
+    pane._display(readiness.assess(status), "")
+    pane.component_changed.connect(lambda *args: signals.append(args))
+    pane.actions["kineo.remove"].trigger()
+    assert not removed and not signals and str(plan.path) in confirmations[0]
+    approved = True
+    pane.actions["kineo.remove"].trigger()
+    assert removed == [plan] and signals == [("kineo", None)]
+
+
+def test_force_uses_external_guard_from_menu_and_feature(ui, host, monkeypatch):
+    register, _ = ui
+    host.run_task = immediate_job
+    c = readiness.components
+    captured = []
+    monkeypatch.setattr(readiness, "confirm", lambda *_: True)
+    monkeypatch.setattr(c, "external_force", lambda: True)
+    monkeypatch.setattr(c, "validate_install", lambda _: None)
+    monkeypatch.setattr(c.force, "install_forcepose", lambda *args, **kwargs: captured.append(kwargs))
+    monkeypatch.setattr(c, "diagnose", lambda *args: c.Diagnostic("force", True, "OK"))
+    pane = register(readiness.ReadinessPage(host))
+    pane._optional()
+    assert not pane.actions["force.remove"].isEnabled()
+    pane.actions["force.install"].trigger()
+    pane.install_force(False)
+    assert captured == [{"allow_install_components": False}] * 2

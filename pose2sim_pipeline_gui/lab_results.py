@@ -5,13 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFileDialog, QSlider, QWidget, QVBoxLayout
+from PySide6.QtWidgets import QSlider, QWidget, QVBoxLayout
 from .lab_ui import box, col, label, btn, note, combo, line, form, edit, scroll, help_btn
 from .lab_canvas import Trace
 from .lab_metrics import angular_velocity, mot_catalog, paired_model
 from .mot import read_mot
 from .forcepose_bridge import ForcePoseSettings, latest_result, result_is_current, run_forcepose, trial_videos
-from .forcepose_runtime import ForcePoseProcess, check_forcepose_environment, install_forcepose, WEIGHTS_PATH
+from .forcepose_runtime import ForcePoseProcess, check_forcepose_environment, WEIGHTS_PATH
 from .forcepose_report import export_opensim_bundle
 from .lab_forms import numbers, scalar
 from .lab_studio import number
@@ -262,8 +262,8 @@ class ForceControls:
         return item
 
     def checked(self, status):
-        self.status.setText(status.message)
-        self.ready = status.ready
+        self.status.setText(status.message if status is not None else "请重新检查 ForcePose 环境。")
+        self.ready = bool(status is not None and status.ready)
         self.update_actions()
 
     def update_actions(self):
@@ -284,22 +284,7 @@ class ForceControls:
         self.host.run_task(lambda log: check_forcepose_environment(), self.checked)
 
     def install(self, local=True):
-        from pathlib import Path
-
-        name = (
-            QFileDialog.getOpenFileName(self.host, "选择可信的官方权重", "", "权重 (*.bin *.tar.gz)")[0]
-            if local
-            else ""
-        )
-        if local and not name:
-            return
-        job = ForcePoseProcess()
-
-        def prepare(log):
-            install_forcepose(job, log, Path(name) if name else None)
-            return check_forcepose_environment()
-
-        self.host.run_task(prepare, self.checked, cancel=job.cancel)
+        self.host.readiness.install_force(local=local)
 
     def run(self):
         settings = self.settings()
