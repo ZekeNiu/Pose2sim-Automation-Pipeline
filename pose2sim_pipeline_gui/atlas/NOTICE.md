@@ -1,6 +1,6 @@
 # MotionLab 解剖图谱 · 来源与许可
 
-本目录的 `anatomy_atlas.npz` 与 `names.tsv` 是 MotionLab 对 Z-Anatomy 图谱的改作，采用 [Creative Commons 署名—相同方式共享 4.0 国际许可协议（CC BY-SA 4.0）](https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hans)。参见[许可全文](https://creativecommons.org/licenses/by-sa/4.0/legalcode)。
+本目录的 `anatomy_atlas.npz`、`bone_atlas.npz` 与 `names.tsv` 是 MotionLab 对 Z-Anatomy 图谱的改作，采用 [Creative Commons 署名—相同方式共享 4.0 国际许可协议（CC BY-SA 4.0）](https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hans)。参见[许可全文](https://creativecommons.org/licenses/by-sa/4.0/legalcode)。
 
 ## 原作与署名
 
@@ -11,6 +11,8 @@
 ## 改作与分享
 
 MotionLab 选取肌肉、腱性结构和骨骼参考网格，转换坐标与长度单位，三角化并简化表面，重新计算光照法线，转移肌腱材质分区，整理附着标注，并增加中文名称和分层索引。运行时按当前运动模型配准及变形。
+
+`bone_atlas.npz` 单独选取上述骨骼模型的 20 件骨骼，转换坐标与单位，三角化，去除重复和退化面，重算法线并重新编排局部索引。显示时按照运动模型的中立位、骨段尺寸与关节位置配准。
 
 共享图谱或基于图谱的改作时，请保留署名、作品及许可链接、改动说明，按许可要求以相同方式共享。原作者未对 MotionLab 作出背书。图谱按原样提供，不附带担保。
 

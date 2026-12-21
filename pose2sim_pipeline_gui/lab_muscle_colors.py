@@ -79,6 +79,39 @@ def _partition(tracks, rows, group, vertices):
     return rows[regions]
 
 
+def velocity_intervals(dt):
+    """Time intervals that can connect consecutive samples of a velocity curve."""
+    valid = np.isfinite(dt) & (dt > 0)
+    if valid.any():
+        valid &= dt <= min(.25, 2 * np.median(dt[valid])) + 1.e-8
+    return valid
+
+
+def length_velocity(times, lengths):
+    """dL/dt in mm/s on each continuous run, independent of playback order."""
+    y = np.asarray(lengths, float)
+    t = np.asarray(times, float)
+    result = np.full(y.shape, np.nan)
+    if t.ndim != 1 or t.size != y.shape[1] or t.size < 2:
+        return result
+    dt = np.diff(t)
+    valid = velocity_intervals(dt)
+    if not valid.any():
+        return result
+    good = np.isfinite(y) & (y > 0)
+    connected = valid[None, :] & good[:, :-1] & good[:, 1:]
+    slope = np.divide(np.diff(y, axis=1), dt, out=np.full_like(y[:, 1:], np.nan), where=connected)
+    # Use one-sided differences at run ends. For irregular clocks the
+    # opposite interval weights each adjacent slope (three-point derivative).
+    result[:, :-1] = slope
+    result[:, 1:] = np.where(connected, slope, result[:, 1:])
+    both = connected[:, :-1] & connected[:, 1:]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        centered = (slope[:, :-1] * dt[1:] + slope[:, 1:] * dt[:-1]) / (dt[:-1] + dt[1:])
+    result[:, 1:-1][both] = centered[both]
+    return result
+
+
 class MuscleColors:
     """Prepare the surface correspondence once, independent of playback pose.
 
@@ -86,12 +119,13 @@ class MuscleColors:
     shared with a tendon does not change that tendon's separate material.
     """
 
-    def __init__(self, skin):
+    def __init__(self, skin, *, display=None):
         tracks = skin.tracks
         self._keys = tracks["anatomy_keys"]
         allowed = {unit.key for unit in available(tracks)}
         self._rows = {key: i for i, key in enumerate(self._keys) if key in allowed}
         self._lengths = tracks["anatomy_length_mm"]
+        self._rate = length_velocity(tracks.get("times"), self._lengths)
         n = len(self._keys)
         self._change = np.full(self._lengths.shape, np.nan)
         baseline = tracks.get("anatomy_neutral_length_mm")
@@ -127,6 +161,21 @@ class MuscleColors:
                 self._groups.append(rows)
                 self._vertex[ids] = n + len(self._groups)
 
+        self.shoulder_active = False
+        self._display = []
+        for key, (needs_shoulder, lengths) in (display or {}).items():
+            if len(lengths) != self._lengths.shape[1] + 1:
+                continue
+            change = 100 * (lengths[1:] / lengths[0] - 1)
+            rate = length_velocity(tracks.get("times"), lengths[None, 1:])[0]
+            idx = np.flatnonzero(skin.atlas["keys"] == key)
+            if len(idx) != 1:
+                continue
+            # Primary measurements always win if a future model adds a path.
+            ids = (owners == idx[0]) & (self._vertex == n)
+            self._display.append((needs_shoulder, change, 10 * rate / lengths[1:]))
+            self._vertex[ids] = n + len(self._groups) + len(self._display)
+
     def series(self, key, mode="neutral"):
         """Per-path percentages relative to anatomical neutral, or raw mm."""
         row = self._rows[key]
@@ -134,6 +183,8 @@ class MuscleColors:
             return self._change[row]
         if mode == "natural":
             return self._lengths[row]
+        if mode == "rate":
+            return self._rate[row]
         raise ValueError(mode)
 
     def unit_at(self, vertex):
@@ -145,11 +196,17 @@ class MuscleColors:
         """Belly RGB, float32 in skin vertex order. None preserves natural material."""
         if mode == "natural":
             return None
-        if mode != "neutral":
+        if mode not in ("neutral", "rate"):
             raise ValueError(mode)
         n = len(self._keys)
-        values = np.full(n + 1 + len(self._groups), np.nan)
-        values[:n] = self._change[:, index]
+        values = np.full(n + 1 + len(self._groups) + len(self._display), np.nan)
+        if mode == "rate":
+            # Relative speed normalizes the tint across long and short paths.
+            # Natural within 0.5%/s, full saturation at 100%/s.
+            length = self._lengths[:, index]
+            np.divide(10 * self._rate[:, index], length, out=values[:n], where=length > 0)
+        else:
+            values[:n] = self._change[:, index]
         for row, members in enumerate(self._groups, n + 1):
             v = values[members]
             if not np.isfinite(v).all():
@@ -159,4 +216,7 @@ class MuscleColors:
             if v.min() < -_HALF_STEP and v.max() > _HALF_STEP:
                 continue
             values[row] = np.where(np.abs(v) > _HALF_STEP, v, 0).mean()
+        for row, (shoulder, change, rate) in enumerate(self._display, n + 1 + len(self._groups)):
+            if not shoulder or self.shoulder_active:
+                values[row] = (rate if mode == "rate" else change)[index]
         return _palette(values)[self._vertex]

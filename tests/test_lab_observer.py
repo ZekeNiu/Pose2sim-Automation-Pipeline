@@ -194,7 +194,7 @@ def test_observer_selects_and_remembers_multiple_joint_axes(window, tmp_path):
     w.changed.connect(lambda: changes.append(w.field))
     assert w.pick("left_hip")
     assert "left_hip" in w.joints and "right_knee" in w.joints
-    assert changes[-1] == "left_hip_deg_s"
+    assert changes[-1] == "left_hip_deg"
     w.select_coordinate("hip_rotation_l", speed=True)
     history = w.use_mot(sample(tmp_path))
     assert w.field == "hip_rotation_l_deg_s" and w.unit == "°/s"
@@ -207,7 +207,7 @@ def test_observer_selects_and_remembers_multiple_joint_axes(window, tmp_path):
     w.update_values({})
     assert w.value.text() == "—"
     w.use_points()
-    assert w.field == "left_hip_deg_s"
+    assert w.field == "left_hip_deg"
     w.use_points(set())
     assert not w.choose_btn.isEnabled()
     assert not w.pick("right_knee")

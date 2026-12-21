@@ -87,13 +87,13 @@ def test_excel_web_and_pending_native_export_use_one_measurement(case):
     assert records["glmed1_r"]["high"] == 3
     assert records["ext_BRA_l"]["region"] == "上肢"
     with closing(load_workbook(book, read_only=True)) as workbook:
-        summary = list(workbook["肌长摘要"].values)
+        summary = list(workbook["肌肉长度摘要"].values)
         values = {row[1]: dict(zip(summary[0], row)) for row in summary[1:]}
         assert values["glmed1_r"]["最长时刻 (s)"] == 2
         assert values["glmed1_r"]["最短时刻 (s)"] == 1.1
         assert values["glmed1_r"]["长度范围 (mm)"] == 30
         assert values["ext_BRA_l"]["来源"] == "辅助路径"
-        for sheet, mode in (("逐帧肌长(mm)", "natural"), ("相对中立位变化(%)", "neutral")):
+        for sheet, mode in (("逐帧肌肉长度(mm)", "natural"), ("相对中立位变化(%)", "neutral")):
             rows = iter(workbook[sheet].values)
             headers = next(rows)
             samples = np.asarray(list(rows), dtype=float)
@@ -118,7 +118,7 @@ def test_default_and_missing_models_skip_optional_workers_and_keep_other_motion_
     assert len(added.pop("muscles")["bundles"]) == 5
     assert added == first and other == second
     with closing(load_workbook(book, read_only=True)) as workbook:
-        assert "01_肌长摘要" in workbook.sheetnames and "02_肌长摘要" not in workbook.sheetnames
+        assert "01_肌肉长度摘要" in workbook.sheetnames and "02_肌肉长度摘要" not in workbook.sheetnames
         assert "02_统计摘要" in workbook.sheetnames
     case.model.unlink()
     assert muscle_source(case.path) is None

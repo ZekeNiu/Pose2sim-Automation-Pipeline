@@ -304,7 +304,7 @@ class LabWindow(QMainWindow):
             "分析多机位录像，或根据已有运动文件生成报告",
             "实时预览设备、查看录像或回放关键点与 OpenSim 运动",
             "根据单人录像和实测体重估算受力",
-            "查看运动学、肌长、受力和双侧对照，导出报告",
+            "查看运动学、肌肉长度、受力和双侧对照，导出报告",
         )):
             button.setAccessibleDescription(hint)
             if button.isEnabled():

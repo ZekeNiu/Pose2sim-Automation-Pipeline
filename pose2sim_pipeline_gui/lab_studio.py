@@ -11,7 +11,7 @@ import time
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QEvent
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QWidget, QSlider, QVBoxLayout, QStyle, QSizePolicy
+from PySide6.QtWidgets import QWidget, QSlider, QVBoxLayout, QStyle, QSizePolicy, QStackedWidget
 
 from .lab_ui import btn, box, col, combo, label, check, help_btn, icon
 from .lab_projects import videos
@@ -22,6 +22,8 @@ from .lab_anatomy_view import AnatomyView
 from .lab_deck import ViewDeck, split
 from .lab_observer import Observer
 from .lab_watch import Watch
+from .lab_study import StudyPanel
+from .lab_metric_dialog import MetricDialog, metric_kinds
 from .lab_replay import Decoder, nearest_index, recording, version
 from .lab_metrics import angular_velocity as angular_velocity
 
@@ -152,26 +154,21 @@ class Studio(QWidget):
         self.bones, self.sticks = self.deck.bones, self.deck.sticks
         self.observer = Observer()
         self.observer.setMinimumWidth(240)
+        self.sidebar = QStackedWidget()
+        self.study = StudyPanel()
+        self.sidebar.addWidget(self.observer)
+        self.sidebar.addWidget(self.study)
         self.anatomy = AnatomyView(self)
         self.watch = Watch(self)
         self.muscle_request = None
         self.graph = Trace()
         self.muscle_graph = Trace()
         self.kin_toggle = check("运动学", True)
-        self.muscle_toggle = check("肌长")
+        self.muscle_toggle = check("肌肉长度")
         self.muscle_toggle.hide()
         self.kin_toggle.toggled.connect(self.toggle_kin)
         self.muscle_toggle.toggled.connect(self.toggle_muscle)
-        self.dual = check("双轴叠加")
-        self.dual.setToolTip("两类曲线叠加，分别读取左右纵轴")
-        self.dual.setEnabled(False)
-        self.pair = combo([("运动学 + 受力", (0, 2)), ("运动学 + 肌长", (0, 1)), ("肌长 + 受力", (1, 2))])
-        self.pair.setFixedWidth(155)
-        self.pair.setAccessibleName("左轴和右轴")
-        self.pair.setToolTip("前者使用左轴，后者使用右轴")
-        self.pair.currentIndexChanged.connect(self.arrange)
-        self.pair.hide()
-        self.dual.toggled.connect(self.arrange)
+        self.overlay_pair = None
         self.manual_range = None
         self.want_force = True
         self.force_focus = None
@@ -189,12 +186,19 @@ class Studio(QWidget):
         self.chart_title = label("", "status")
         self.chart_title.setMaximumWidth(350)
         self.legend = CurveLegend()
-        self.compare_btn = btn("比较曲线", self.observer.choose_comparison, "tune", kind="flat")
+        self.compare_btn = btn("选择指标", lambda: self.select_metrics(chart=0), "tune", kind="flat")
         self.compare_btn.setToolTip("选择一条或多条同一单位的曲线")
         self.compare_btn.setEnabled(False)
         a = self.anatomy
         self.headers = (box(self.chart_title, (self.legend, 1), self.compare_btn, gap=6),
                         box(a.title, a.unit, (a.legend, 1), a.choose, gap=6), self.force_plot.header)
+        self.force_choose = btn("选择指标", lambda: self.select_metrics(chart=2), "tune", kind="flat")
+        self.force_plot.header.layout().insertWidget(6, self.force_choose)
+        for control in (self.force_plot.axis, self.force_plot.detail, self.force_plot.unit):
+            control.hide()
+        self.force_changed()
+        self.overlay_buttons = tuple(btn("叠加对比", lambda j=i: self.toggle_overlay(j), kind="flat")
+                                     for i in range(3))
         self.toggles = (self.kin_toggle, self.muscle_toggle, self.force_toggle)
         self.axes = tuple(label("", "muted") for _ in self.traces)
         self.zoomers = (zoom_buttons(self.graph), zoom_buttons(self.muscle_graph), self.force_plot.zoom)
@@ -215,14 +219,15 @@ class Studio(QWidget):
                 header.layout().addWidget(self.zoomers[i])
                 self.traces[i].installEventFilter(self)
                 self.traces[i].setCursor(Qt.CrossCursor)
+            header.layout().addWidget(self.overlay_buttons[i])
             header.layout().addWidget(close)
-        self.viewer = split(self.deck, self.observer, sizes=[760, 282])
+        self.viewer = split(self.deck, self.sidebar, sizes=[760, 282])
         self.viewer.setStretchFactor(0, 1)
         self.viewer.setStretchFactor(1, 0)
         self.transport = box(
             self.play_btn, self.end_btn, self.prev, (self.slider, 1), self.next, self.clock, gap=6
         )
-        self.chart_tools = box(label("曲线", "muted"), *self.toggles, None, self.dual, self.pair, gap=14)
+        self.chart_tools = box(label("曲线", "muted"), *self.toggles, None, gap=14)
         self.splitter = split(
             col((self.viewer, 1), self.transport, self.chart_tools, gap=4), self.chart, vertical=True, sizes=[490, 148]
         )
@@ -231,9 +236,9 @@ class Studio(QWidget):
             "回放和画面布局",
             "选择已有的轨迹或模型会自动显示第一帧。拖动时间轴、点击下方曲线或按左右方向键逐帧检查，空格播放或暂停。\n\n"
             "按住骨架拖动可旋转，滚轮缩放，双击复位。旋转时暂停动作，便于观察同一姿势。\n\n"
-            "默认点击读数切换下方曲线。点「比较曲线」选择一条或多条同一单位的曲线。在「编辑曲线」中保留一条即可恢复单条显示。\n\n"
-            "在 OpenSim 画面右上角打开图层。选中肌肉后可查看各束长度，或用「肌长」跨部位比较。\n\n"
-            "勾选两类以上曲线时可用「双轴叠加」，三类同时开启时可选择组合。滚轮缩放时间，右键拖动平移，双击复位。按住 Ctrl 点击方向可比较多组受力。\n\n"
+            "点每张图的「选择指标」，可以选择一条或多条同单位的曲线。\n\n"
+            "在 OpenSim 画面右上角打开图层。选中肌肉后可查看各束长度，或用「肌肉长度」跨部位比较。\n\n"
+            "点「叠加对比」可选择另一类指标使用右轴，点「取消叠加」恢复上下分图。滚轮缩放时间，右键拖动平移，双击复位。\n\n"
             "拖动画面标题可以交换位置，拖动分隔线调整大小。用「画面」菜单添加或关闭机位、三维视图和曲线。\n\n"
             "原片优先按轨迹、同步和人物匹配记录核对。无法确认帧号时默认留空。可在「画面」里选择按时间估看，未核对的画面不能用于逐帧比较。\n\n"
             "视频重算会重新识别每帧人体。现场采集需要先在视频页添加设备。切换模式或离开页面会结束采集并关闭录像。",
@@ -349,7 +354,43 @@ class Studio(QWidget):
         self.arrange(reopen=visible)
         self.replot()
 
+    def select_metrics(self, *, chart=None, primary=None):
+        if not metric_kinds(self, chart=chart, primary=primary):
+            return False
+        self.pause_playback()
+        self.anatomy.overlay.close_panel()
+        picker = MetricDialog(self, chart=chart, primary=primary)
+        accepted = bool(picker.exec())
+        if accepted:
+            picker.commit()
+        picker.deleteLater()
+        return accepted
+
+    def toggle_overlay(self, primary):
+        if self.overlay_pair and primary == self.overlay_pair[0]:
+            self.overlay_pair = None
+            self.arrange()
+            self.replot()
+        else:
+            self.select_metrics(primary=primary)
+
+    def set_overlay(self, primary, secondary):
+        if primary == secondary or not {primary, secondary} <= {0, 1, 2}:
+            raise ValueError("请选择两类不同指标")
+        self.overlay_pair = (primary, secondary)
+        for i in self.overlay_pair:
+            with QSignalBlocker(self.toggles[i]):
+                self.toggles[i].setChecked(True)
+        if 2 in self.overlay_pair:
+            self.want_force = True
+        self.arrange(reopen=True)
+        self.replot()
+
     def force_changed(self):
+        f = self.force_plot
+        direction = {0: "内外侧", 1: "垂直", 2: "前后"}
+        name = direction[f.axis.keys[0]] + "受力" if len(f.axis.keys) == 1 else "受力"
+        f.caption.setText(f"{name}   {f.unit.currentData()}")
         for trace in self.traces[:2]:
             if trace.secondary is self.force_plot.trace:
                 trace.update()
@@ -357,12 +398,15 @@ class Studio(QWidget):
     def arrange(self, *_args, reopen=False):
         shown = [i for i, flag in enumerate(self.toggles) if flag.isChecked() and
                  (i == 0 or (i == 1 and self.anatomy.curves) or (i == 2 and self.force_plot.data))]
-        self.dual.setEnabled(len(shown) >= 2)
-        dual = self.dual.isChecked() and len(shown) >= 2
-        self.pair.setVisible(dual and len(shown) == 3)
-        if dual and len(shown) == 3:
-            pair = tuple(self.pair.currentData())
-            shown = [*pair, *(i for i in shown if i not in pair)]
+        if self.overlay_pair and not set(self.overlay_pair) <= set(shown):
+            self.overlay_pair = None
+        dual = self.overlay_pair is not None
+        if dual:
+            shown = [*self.overlay_pair, *(i for i in shown if i not in self.overlay_pair)]
+        for i, button in enumerate(self.overlay_buttons):
+            button.setVisible(bool(metric_kinds(self, primary=i))
+                              and (not dual or i != self.overlay_pair[1]))
+            button.setText("取消叠加" if dual and i == self.overlay_pair[0] else "叠加对比")
         layout = (tuple(shown), dual) if shown else None
         old = self.arrangement
         self.arrangement = layout
@@ -388,7 +432,12 @@ class Studio(QWidget):
             trace.show_time = bool(visible) and i == visible[-1]
             trace.secondary = self.traces[secondary] if i == primary else None
             trace.reserve_right = dual
-            trace.setMinimumHeight(82 if trace.show_time else 57)
+            # At 1060 × 705 the splitter has 478 px for the viewer and plots.
+            # Three headers leave only 16 px of data per plot plus its axes.
+            if len(visible) == 3:
+                trace.setMinimumHeight(54 if trace.show_time else 36)
+            else:
+                trace.setMinimumHeight(82 if trace.show_time else 57)
             trace.update()
             axis.setVisible(i in (primary, secondary))
             axis.setText("右轴" if i == secondary else "左轴")
@@ -452,7 +501,7 @@ class Studio(QWidget):
             graph.set_range(None)
             graph.domain = None
         self.force_focus = None
-        self.muscle_request = None
+        self.muscle_request = self.overlay_pair = None
         self.watch.reset()
         self.anatomy.clear()
         self.muscle_toggle.hide()
@@ -461,6 +510,7 @@ class Studio(QWidget):
             self.kin_toggle.setChecked(True)
         self.muscle_graph.samples, self.muscle_graph.overlays = [], []
         self.force_reader.clear()
+        self.record = self.model = None
         self.set_force(None)
         if self.pending:
             self.pending[1].set()
@@ -471,7 +521,6 @@ class Studio(QWidget):
             self.decoder = None
         self.displayed = None
         self.playing = False
-        self.record = self.model = None
 
     def open_mode(self, mode, path=None, stamp=None, coordinate=None):
         with QSignalBlocker(self.mode):
@@ -615,7 +664,7 @@ class Studio(QWidget):
             return
         if (not self.record or not self.model or self.model["source"] != source
                 or not np.array_equal(self.record.times, tracks["times"])):
-            self.host.message("运动文件或模型有变化，请重新打开肌长报告。")
+            self.host.message("运动文件或模型有变化，请重新打开肌肉长度报告。")
             return
         self.anatomy.load(on_ready=lambda: self.anatomy.show_track(key, mode), tracks=tracks)
 
@@ -639,6 +688,7 @@ class Studio(QWidget):
             self.observer.use_points({m for frame in data.points for m in frame})
             self.deck.canvas.setCurrentWidget(self.sticks)
         self.pending_coordinate = None
+        self.arrange()
         self.deck.main.header.text.setText(self.caption)
         self.status_text()
         self.play_btn.setEnabled(True)
@@ -891,7 +941,8 @@ class Studio(QWidget):
 
     def replot(self):
         joints = self.observer.joints
-        self.sticks.joints = self.bones.joints = joints
+        self.sticks.joints = set()
+        self.bones.joints = joints if self.anatomy.picker.joints else set()
         self.sticks.update()
         if self.model is not None:
             self.bones.update()
@@ -930,8 +981,7 @@ class Studio(QWidget):
         if self.anatomy.curves and self.record and self.history and self.muscle_toggle.isChecked():
             self.anatomy.plot(a, b)
         comparing = bool(self.observer.comparison)
-        self.compare_btn.setEnabled(self.observer.can_compare)
-        self.compare_btn.setText("编辑曲线" if comparing else "比较曲线")
+        self.compare_btn.setEnabled(bool(self.observer._catalog))
         if comparing:
             title, entries = self.observer.comparison_labels(current)
         else:

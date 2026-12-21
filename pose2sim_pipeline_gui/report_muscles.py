@@ -157,7 +157,7 @@ def muscle_sheets(data):
             "有效帧": record["count"], "总帧数": len(times),
             "来源": "辅助路径" if record["key"].startswith("ext_") else "主模型",
         })
-    yield "肌长摘要", pd.DataFrame(summary)
-    yield "逐帧肌长(mm)", pd.DataFrame(lengths)
+    yield "肌肉长度摘要", pd.DataFrame(summary)
+    yield "逐帧肌肉长度(mm)", pd.DataFrame(lengths)
     if len(changes) > 1:
         yield "相对中立位变化(%)", pd.DataFrame(changes)

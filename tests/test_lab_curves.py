@@ -253,3 +253,8 @@ def test_four_curves_keep_joint_side_and_direction_when_narrow(gui):
     width = metrics.horizontalAdvance("左髋屈伸")
     assert fit_curve_name("左髋 · 内收 / 外展", metrics, width) == "左髋收展"
     assert fit_curve_name("右髋 · 内旋 / 外旋", metrics, width) == "右髋旋转"
+    width = metrics.horizontalAdvance("左髋关节夹角")
+    assert fit_curve_name("左髋关节躯干与大腿夹角", metrics, width) == "左髋关节夹角"
+    assert fit_curve_name("右踝关节小腿与足轴夹角", metrics, width) == "右踝关节夹角"
+    assert fit_curve_name("右腕关节前臂与手掌夹角", metrics, width) == "右腕关节夹角"
+    assert fit_curve_name("右髋关节内旋与外旋", metrics, width) == "右髋关节旋转"

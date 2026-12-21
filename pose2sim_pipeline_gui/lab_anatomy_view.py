@@ -5,16 +5,16 @@ from pathlib import Path
 import threading
 
 import numpy as np
-from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtWidgets import QDialog, QListWidget, QListWidgetItem, QVBoxLayout
+from PySide6.QtCore import QSignalBlocker
 
 from .lab_anatomy import TRACK_GROUPS, available
 from .lab_atlas import ATLAS, register, tracks_for
 from .lab_canvas import muscle_style, CurveLegend
 from .lab_layers import LayerOverlay
-from .lab_muscle_colors import MuscleColors
+from .lab_muscle_colors import MuscleColors, velocity_intervals
 from .lab_replay import anatomy_tracks, model_identity, stamp
-from .lab_ui import box, btn, combo, edit, label
+from .lab_ui import btn, combo, label
+from .lab_metric_dialog import muscle_label
 
 
 def build_skin(path, stop, source, times, tracks=None):
@@ -28,74 +28,11 @@ def build_skin(path, stop, source, times, tracks=None):
     skin = register(tracks, stop)
     if skin is None or stop.is_set():
         raise ValueError("当前模型没有匹配的肌肉图层。")
-    return skin, MuscleColors(skin)
-
-
-class MuscleChooser(QDialog):
-    """Keep a draft independent of both the anatomical layer filter and the displayed plot."""
-
-    def __init__(self, parent, units, selected=(), *, allow_empty=False):
-        super().__init__(parent)
-        self.allow_empty = allow_empty
-        self.resize(575, 540)
-        self.setWindowTitle("选择肌长曲线")
-        self.search = edit("", "搜索肌肉、分束、椎节或英文名称")
-        self.search.setClearButtonEnabled(True)
-        self.region = combo([("全身", "")] + [(r, r) for r in dict.fromkeys(u.region for u in units)])
-        self.region.setFixedWidth(100)
-        self.list = QListWidget()
-        self.list.setStyleSheet("QListWidget::item {padding:4px}")
-        self.items = {}
-        self.units = {u.key: u for u in units}
-        self.keys = [u.key for u in selected]
-        for unit in sorted(units, key=lambda u: (u.group, u.label[1:], u.side)):
-            item = QListWidgetItem(unit.label)
-            item.setToolTip(unit.key)
-            item.setData(Qt.UserRole, unit.key)
-            item.setCheckState(Qt.Checked if unit.key in self.keys else Qt.Unchecked)
-            self.items[unit.key] = item
-            self.list.addItem(item)
-        self.apply = btn("应用", self.accept, primary=True)
-        self.count = label("", "muted")
-        self.chosen = label("", "status", True)
-        bar = box(self.count, btn("清空", self.clear, kind="flat"), None, btn("取消", self.reject), self.apply)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.addWidget(box(self.region, (self.search, 1)))
-        layout.addWidget(self.chosen)
-        layout.addWidget(self.list, 1)
-        layout.addWidget(bar)
-        self.region.currentIndexChanged.connect(self.filter)
-        self.search.textChanged.connect(self.filter)
-        self.list.itemChanged.connect(self.change)
-        self.refresh()
-
-    def change(self, item):
-        key = item.data(Qt.UserRole)
-        if item.checkState() == Qt.Checked:
-            self.keys.append(key)
-        else:
-            self.keys.remove(key)
-        self.refresh()
-
-    def clear(self):
-        for key in self.keys.copy():
-            self.items[key].setCheckState(Qt.Unchecked)
-
-    def filter(self):
-        q, r = self.search.text().strip().casefold(), self.region.currentData()
-        for k, item in self.items.items():
-            u = self.units[k]
-            item.setHidden(bool(r and r != u.region) or q not in (u.label + k).casefold())
-
-    def refresh(self):
-        n = len(self.keys)
-        self.count.setText(f"已选 {n} 条")
-        names = [self.units[k].label for k in self.keys]
-        self.chosen.setText("　".join(names[:3]) + (" …" if n > 3 else ""))
-        self.chosen.setToolTip("\n".join(names))
-        self.chosen.setVisible(bool(n))
-        self.apply.setEnabled(n > 0 or self.allow_empty)
+    from .lab_material import material_coordinates
+    from .lab_surface_motion import display_lengths
+    colors = MuscleColors(skin, display=display_lengths(skin.tracks, skin.atlas))
+    colors.material = material_coordinates(skin)
+    return skin, colors
 
 
 class AnatomyView:
@@ -107,15 +44,19 @@ class AnatomyView:
         self.job = self.skin = self.colors = None
         self.curves = ()
         self.last = None
-        self.title = label("肌长", "status")
+        self.title = label("肌肉长度", "status")
         self.title.setToolTip("OpenSim 肌肉肌腱单元路径长度")
         self.legend = CurveLegend()
-        self.unit = combo([("长度 mm", "natural"), ("相对中立位 %", "neutral")])
+        self.unit = combo([("长度 mm", "natural"), ("相对中立位 %", "neutral"), ("伸缩速度 mm/s", "rate")])
         self.unit.setFixedWidth(127)
         self.unit.setStyleSheet("QComboBox {min-height:20px;font-size:12px;padding:2px 5px}")
         self.unit.currentIndexChanged.connect(studio.replot)
-        self.choose = btn("选择肌长", self.compare, "tune", kind="flat")
+        self.choose = btn("选择指标", self.compare, "tune", kind="flat")
         self.overlay.openRequested.connect(self.load)
+        self.overlay.learn.toggled.connect(self.study)
+        studio.study.finished.connect(lambda: self.overlay.learn.setChecked(False))
+        studio.study.picked.connect(self.pick)
+        self.overlay.panelOpened.connect(self.reveal)
         self.picker.changed.connect(self.configure)
         studio.bones.muscle_picked.connect(self.pick)
         self.clear()
@@ -126,8 +67,14 @@ class AnatomyView:
             self.job[0].cancel()
             self.job = None
         self.skin = self.colors = None
+        self.units = ()
+        self.background = False
         self.overlay.set_loading(False)
         self.overlay.hide()
+        self.overlay.learn.setChecked(False)
+        self.studio.study.bind(None)
+        self.on_error = None
+        self.quiet_load = False
         with QSignalBlocker(self.picker):
             self.picker.bind(None)
         self.studio.bones.layers(None)
@@ -136,12 +83,14 @@ class AnatomyView:
         self.want_compare = False
         self.on_ready = None
 
-    def load(self, compare=False, *, on_ready=None, tracks=None):
+    def load(self, compare=False, *, on_ready=None, on_error=None, tracks=None, background=False):
         s = self.studio
         if s.record is None or s.model is None:
             return
+        self.background = background
         self.want_compare = compare
         self.on_ready = on_ready
+        self.on_error = on_error
         if self.job:
             return
         if self.skin is not None:
@@ -155,8 +104,13 @@ class AnatomyView:
 
     def _loaded(self):
         callback, self.on_ready = self.on_ready, None
+        self.on_error = None
+        if not self.background:
+            self.reveal()
         if callback:
             callback()
+        elif self.background:
+            return
         elif self.want_compare:
             self.compare()
         else:
@@ -165,7 +119,7 @@ class AnatomyView:
     def show_track(self, key, mode):
         unit = next((u for u in self.units if u.key == key), None)
         if unit is None:
-            self.studio.host.message("当前模型没有这条肌长曲线。")
+            self.studio.host.message("当前模型没有这条肌肉长度曲线。")
             return
         self.overlay.close_panel()
         self.follow(False)
@@ -190,16 +144,27 @@ class AnatomyView:
                 raise ValueError("图谱已更新，请重新打开肌肉图层。")
         except Exception as exc:
             self.on_ready = None
-            self.studio.host.message(str(exc))
+            self.overlay.learn.setChecked(False)
+            error, self.on_error = self.on_error, None
+            if error:
+                error(str(exc))
+            else:
+                self.studio.host.message(str(exc))
             self.studio.show_muscles(False)
             return
         self.skin, self.colors = skin, colors
+        self.studio.study.bind(skin.atlas)
+        self.quiet_load = self.background
+        bones = self.studio.bones
+        self.picker.set_bone_options(bones.bone_atlas_available, bones.shoulder_available)
         self.units = available(skin.tracks)
         groups = {(u.group, u.side) for u in self.units}
         tracked = {k for k, name, side in zip(*(skin.atlas[c] for c in ("keys", "names_en", "sides")))
                    if (TRACK_GROUPS.get(name), side) in groups}
         with QSignalBlocker(self.picker):
             self.picker.bind(skin.atlas, track_keys=tracked)
+            if self.background:
+                self.picker.switches["muscles"].setChecked(False)
         self.configure()
         if not self.studio.isVisible():
             self.want_compare = False
@@ -207,9 +172,31 @@ class AnatomyView:
             return
         self._loaded()
 
+    def reveal(self):
+        if self.quiet_load:
+            self.quiet_load = False
+            self.picker.switches["muscles"].setChecked(True)
+
+    def study(self, enabled):
+        s = self.studio
+        self.overlay.close_panel()
+        if not enabled:
+            s.sidebar.setCurrentWidget(s.observer)
+            if self.skin is not None:
+                self.last = (self.picker.focus, self.picker.curves)
+                s.replot()
+        elif self.skin is None:
+            self.load(on_ready=lambda: self.study(self.overlay.learn.isChecked()))
+        else:
+            self.reveal()
+            self.picker.switches["muscles"].setChecked(True)
+            self.picker.switches["bellies"].setChecked(True)
+            s.sidebar.setCurrentWidget(s.study)
+            s.study.show_key(self.picker.focus)
+
     def pick(self, key):
         self.picker.pick(key)
-        if key:
+        if key and not self.overlay.learn.isChecked():
             self.overlay.open_panel()
 
     def compare(self):
@@ -217,14 +204,8 @@ class AnatomyView:
             self.load(compare=True)
             return
         self.overlay.close_panel()
-        dialog = MuscleChooser(self.studio, self.units, self.curves)
-        if dialog.exec():
-            self.curves = tuple(dialog.units[k] for k in dialog.keys)
-            self.follow(False)
-            self.studio.show_muscles(True)
-        elif not self.curves:
+        if not self.studio.select_metrics(chart=1) and not self.curves:
             self.studio.show_muscles(False)
-        dialog.deleteLater()
 
     def follow(self, enabled):
         with QSignalBlocker(self.picker):
@@ -237,7 +218,12 @@ class AnatomyView:
         s, p = self.studio, self.picker
         key = p.focus if p.focus in p.selected else ""
         tracks = tracks_for(self.skin.tracks, key) if key else ()
+        s.bones.set_bone_atlas(p.high_res.isChecked(), p.shoulder.isChecked())
+        self.colors.shoulder_active = s.bones.shoulder_active
         s.bones.layers(self.skin, p, tuple(t.key for t in tracks) if p.paths else (), self.colors)
+        if self.overlay.learn.isChecked():
+            s.study.show_key(key)
+            return
         if self.last != (key, p.curves):
             following = self.last and self.last[1]
             self.last = (key, p.curves)
@@ -256,13 +242,17 @@ class AnatomyView:
         styles = tuple(muscle_style(i) for i in range(len(self.curves)))
         groups = {u.label.split(" · ")[0] for u in self.curves}
         single = len(groups) == 1
-        self.title.setText(next(iter(groups)) if single and len(self.curves)>1 else "肌长")
+        self.title.setText(next(iter(groups)) if single and len(self.curves)>1 else "肌肉长度")
         labels, lines = [], []
         times = s.record.times
-        stops = np.flatnonzero(np.diff(times) > np.median(np.diff(times))*2)+1 if len(times)>1 else []
+        dt = np.diff(times)
+        if mode == "rate":
+            stops = np.flatnonzero(~velocity_intervals(dt)) + 1
+        else:
+            stops = np.flatnonzero(dt > np.median(dt) * 2) + 1 if dt.size else []
         for unit in self.curves:
             values = self.colors.series(unit.key, mode)
-            name = unit.label.split(" · ")[-1] if single and len(self.curves) > 1 and " · " in unit.label else unit.label
+            name = unit.label.split(" · ")[-1] if single and len(self.curves) > 1 and " · " in unit.label else muscle_label(unit.label)
             value = values[s.index]
             reading = "—"
             if np.isfinite(value):
@@ -276,5 +266,5 @@ class AnatomyView:
         self.legend.set_entries(labels, styles)
         graph.styles = styles
         graph.samples, graph.overlays = lines[0], lines[1:]
-        graph.include_zero = mode == "neutral"
+        graph.include_zero = mode != "natural"
         graph.update()

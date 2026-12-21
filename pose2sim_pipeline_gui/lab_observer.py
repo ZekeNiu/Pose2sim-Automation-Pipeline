@@ -39,10 +39,22 @@ def _formatted(value, unit):
     return text.lstrip("-") if text in ("-0.0", "-0.00") else text
 
 
+def metric_label(item):
+    base, sep, movement = item.title.partition(" · ")
+    if sep and base[-1:] in ("肩", "肘", "腕", "髋", "膝", "踝") and item.speed:
+        base += "关节"
+    if sep and base.endswith(("距下", "跖趾")):
+        base += "关节"
+    if movement in ("躯干与大腿", "小腿与足轴", "前臂与手掌"):
+        movement += "夹角"
+    text = base + movement.replace(" / ", "与").replace(" · ", " ")
+    return text + ("（约束）" if item.constrained else "")
+
+
 def _description(item):
     text = item.detail
     if item.coordinate:
-        text += f"\nOpenSim · {item.coordinate}"
+        text += f"\nOpenSim 坐标  {item.coordinate}"
     return text
 
 
@@ -66,7 +78,7 @@ class SelectionDialog(QDialog):
     def __init__(self, parent, catalogue, selected, active, *, compare_unit=None):
         super().__init__(parent)
         self.comparing = compare_unit is not None
-        self.setWindowTitle("比较曲线" if self.comparing else "选择观察指标")
+        self.setWindowTitle("选择指标" if self.comparing else "选择观察指标")
         self.resize(660 if self.comparing else 600, 520)
         self.search = edit("", "搜索关节、动作或坐标名称")
         self.search.setClearButtonEnabled(True)
@@ -74,7 +86,7 @@ class SelectionDialog(QDialog):
         if self.comparing:
             units = _comparison_units(catalogue)
             self.groups = combo([(f"{UNIT_NAMES[u]}   {u}", u) for u in units])
-            self.groups.setAccessibleName("比较曲线的单位")
+            self.groups.setAccessibleName("曲线单位")
             self.groups.setFixedWidth(153)
             self.groups.setCurrentIndex(max(0, self.groups.findData(compare_unit)))
             self._order = list(selected)
@@ -100,7 +112,7 @@ class SelectionDialog(QDialog):
             grid.setColumnStretch(0, 1)
             grid.setColumnStretch(1, 1)
             for item in members:
-                selector = check(item.title, item.field in selected)
+                selector = check(metric_label(item), item.field in selected)
                 # filter_items toggles visibility before the first layout pass.
                 # Qt shows a parentless control as its own top-level window.
                 selector.setParent(grid_widget)
@@ -177,7 +189,7 @@ class SelectionDialog(QDialog):
                 tag.setVisible(i < count)
                 if i < count:
                     item = self._catalog[fields[i]]
-                    name = item.label
+                    name = metric_label(item)
                     style = curve_style(item)
                     tag.setIcon(curve_icon(style))
                     tag.setStyleSheet(f"""
@@ -274,8 +286,11 @@ class Observer(QWidget):
         if not item:
             return "暂无可用指标"
         if not item.speed:
-            return item.title
-        return item.title + (" · 角速度" if self.field == item.speed else " · 角度")
+            return metric_label(item)
+        name = metric_label(item)
+        if self.field == item.speed:
+            return name.removesuffix("夹角") + "角速度"
+        return name if name.endswith("角") else name + "角度"
 
     @property
     def unit(self):
@@ -316,7 +331,7 @@ class Observer(QWidget):
 
     def comparison_labels(self, metrics):
         unit = self._unit(self.comparison[0])
-        names = [(self._lookup[k].label, _formatted(metrics.get(k), unit)) for k in self.comparison]
+        names = [(metric_label(self._lookup[k]), _formatted(metrics.get(k), unit)) for k in self.comparison]
         return f"{UNIT_NAMES[unit]}   {unit}", names
 
     def set_comparison(self, fields):
@@ -335,7 +350,7 @@ class Observer(QWidget):
     def _button_hints(self):
         for button, _ in self._buttons.values():
             name = button.accessibleName()
-            button.setToolTip(f"查看{name}读数，保留比较曲线" if self.comparison else f"查看{name}曲线")
+            button.setToolTip(f"查看{name}读数，保持所选曲线" if self.comparison else f"查看{name}曲线")
 
     def choose_comparison(self):
         if not self.can_compare:
@@ -368,8 +383,8 @@ class Observer(QWidget):
         )
         return (
             detail
-            + "点「添加」选择运动学、肌长和受力读数。点击读数在上方放大查看。点击骨架上的关节也可加入观察。\n\n"
-            + "点图表右上角「比较曲线」，可同时选择多条同单位曲线。在「编辑曲线」中只选一条可恢复单条显示。\n\n"
+            + "点「添加」选择运动学、肌肉长度和受力读数。点击读数在上方放大查看。点击骨架上的关节也可加入观察。\n\n"
+            + "在「选择指标」中勾选同单位的曲线。用「叠加对比」将另一类指标放在右轴。\n\n"
             + "左侧用青绿色，右侧用橙红色，中轴与无侧别坐标用紫灰色。曲线颜色对应图例，切换顺序不会换色。\n\n"
             + mode
             + "\n\n空间速率为速度大小。分轴速度有正负号。缺少可用数据时显示短横线。"
@@ -419,7 +434,7 @@ class Observer(QWidget):
         # The last plotted kinematic field can outlive its readout row.
         if focus not in self._lookup or (self._selected and self._lookup[focus].field not in self._selected):
             first = self._catalog[self._selected[0]] if self._selected else None
-            focus = (first.speed or first.field) if first else ""
+            focus = first.field if first else ""
         self.field = focus
         self._buttons.clear()
         self._rows.clear()
@@ -447,12 +462,12 @@ class Observer(QWidget):
         self._focus(focus, notify=notify)
 
     def _row(self, item):
-        name = label(item.label, "status")
+        name = label(metric_label(item), "status")
         name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         name.setToolTip(_description(item))
         remove = btn("×", lambda: self._remove(item.field), kind="flat")
         remove.setFixedSize(24, 23)
-        remove.setToolTip(f"移除{item.title}")
+        remove.setToolTip(f"移除{metric_label(item)}")
         remove.setAccessibleName(remove.toolTip())
         head = box((name, 1), remove, gap=2)
         remove.setVisible(len(self._selected) > 1 or not self.extras.isHidden())
@@ -461,7 +476,7 @@ class Observer(QWidget):
             if not field:
                 continue
             unit = "°/s" if field == item.speed else item.unit
-            title = item.title + ("角速度" if field == item.speed else "角度" if item.speed else "")
+            title = metric_label(item) + ("角速度" if field == item.speed else "角度" if item.speed else "")
             button = _field_button(title, lambda key=field: self._focus(key))
             self._buttons[field] = (button, unit)
             cells.append((button, 1))
@@ -517,7 +532,7 @@ class Observer(QWidget):
         if not options:
             return False
         current = self._lookup.get(self.field)
-        speed = current is None or not current.speed or self.field == current.speed
+        speed = bool(current and current.speed and self.field == current.speed)
         item = next((m for m in options if m.field in self._selected), options[0])
         self._select(item, speed)
         return True

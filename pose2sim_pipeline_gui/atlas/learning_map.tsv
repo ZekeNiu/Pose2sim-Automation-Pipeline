@@ -1,0 +1,212 @@
+atlas	name	row	起点	止点	功能	神经支配
+Lateral rectus muscle	外直肌	4.7	中	中	中	英13=展神经（第Ⅵ脑神经）
+Superior oblique muscle	上斜肌	4.9	Z6:93:128=眼眶内上方	中	中	中
+Inferior oblique muscle	下斜肌	4.10	中	中	中	中
+Inferior rectus muscle	下直肌	4.5	中	中	中	中
+Levator palpebrae superioris	提上睑肌	4.1	中	中	中	中
+Medial rectus muscle	内直肌	4.6	中	中	中	中
+Superior rectus muscle	上直肌	4.4	中	中	中	中
+Frontalis muscle	额肌	2.3	额肌	Z26:159:183=眉部皮肤	额肌	中
+Occipitalis muscle	枕肌	2.2	中	中	中	中
+Temporoparietalis muscle	颞顶肌	5.1	-	中	-	中
+Nasalis muscle	鼻肌		鼻肌	-	鼻肌	鼻肌
+Orbital part of orbicularis oculi|Palpebral part of orbicularis oculi	眼轮匝肌	3.1	中	眼轮匝肌	眼轮匝肌	眼轮匝肌
+Orbicularis oris muscle	口轮匝肌	7.5	中	中	中	中
+Zygomaticus major muscle	颧大肌	7.2	中	中	中	中
+Corrugator supercilii	皱眉肌	3.2	Z17=起于眉弓内侧端。	Z21=止于眶弓中部上方眉部皮肤的深面。	中	-
+Depressor anguli oris	降口角肌	7.8	Z16=降口角肌起于下颌骨外侧面。	中	中	中
+Depressor labii inferioris	降下唇肌	7.9	中	中	中	中
+Levator anguli oris	提口角肌	7.1	中	中	中	中
+Procerus muscle	鼻根肌	6.1	中	中	中	中
+Risorius muscle	笑肌	7.6	中	中	中	中
+Zygomaticus minor muscle	颧小肌	7.3	中	中	中	中
+Levator labii superioris	提上唇肌	7.4	中	中	中	中
+Depressor septi nasi	降鼻中隔肌	6.2	英30=上颌骨切牙窝	中	中	中
+Mentalis muscle	颏肌	7.10	中	中	中	中
+Levator nasolabialis	提上唇鼻翼肌	6.3	中	中	英31=扩张鼻孔、提上唇及鼻翼	中
+Bucinator	颊肌	7.7	英40=上颌骨与下颌骨的牙槽突、翼下颌缝	中	中	中
+Superficial part of masseter	咬肌浅部	9.1	Z23:80:202=颧骨颞突和颧弓下缘前 2/3。	中	中:0:12	中
+Deep part of masseter	咬肌深部	9.1	Z23=深头较小，肌性成分较多。起于颧弓下缘后 1/3 及整个内侧面。	Z25=肌纤维向下前方走行，止于下颌支上半部，上达下颌骨冠突。	英47=上提并后缩下颌骨（闭口）	中
+Medial pterygoid muscle	翼内肌	9.3	中	中	中	中
+Inferior head of lateral pterygoid muscle|Superior head of lateral pterygoid muscle	外翼肌	9.4	中	中	中	中
+Temporalis muscle	颞肌	9.2	Z14=在人体，起于颞窝和颞筋膜深部。	中	中:0:12	中
+Hyoglossus muscle	舌骨舌肌	10.4	中	中	中	中
+Genioglossus muscle	颏舌肌	10.3	中	中	Z32=颏舌肌收缩能稳定并扩大上呼吸道中最易塌陷的部分。	中
+Palatopharyngeus muscle	腭咽肌	8.4	中	中	Z31:111:234=腭咽肌收缩时将咽部向上拉过食团，两侧肌肉几乎相贴	中
+Sternocleidomastoid muscle	胸锁乳突肌	13.2	中	中	中	中
+Anterior belly of digastric muscle|Posterior belly of digastric muscle	二腹肌	18.1	中	Z61:0:45=两个肌腹止于中间腱	中	中
+Mylohyoid muscle	下颌舌骨肌	18.3	中	Z27=后部肌纤维向内下方走行，止于舌骨前面。	中	中
+Stylohyoid muscle	茎突舌骨肌	18.2	中	Z14=止于舌骨体。	中	中
+Geniohyoid muscle	颏舌骨肌	18.4	Z13:15:81=下颌联合后方的颏下棘	中	中	中
+Omohyoid muscle	肩胛舌骨肌	19.4	中	中	中	中
+Sternohyoid muscle	胸骨舌骨肌	19.2	中	中	中	中
+Sternothyroid muscle	胸骨甲状肌	19.3	中	中	中	中
+Thyrohyoid muscle	甲状舌骨肌	19.1	中	中	中	中
+Superior pharyngeal constrictor	咽上缩肌	20.3	英73=翼突内侧板、翼下颌缝、牙槽突	英73=咽缝、咽结节	中	中
+Middle pharyngeal constrictor	咽中缩肌	20.4	中	英71=咽缝	中	中
+Inferior pharyngeal constrictor	咽下缩肌	20.5	中	英69=咽缝	中	英69=迷走神经（第Ⅹ脑神经）、喉上神经、喉外支及喉返神经
+Stylopharyngeus muscle	茎突咽肌	20.1	中	中	中	中
+Oblique part of cricothyroid muscle|Straight part of cricothyroid muscle	环甲肌	21.1	中	中	中	英77=迷走神经（第Ⅹ脑神经）、喉上神经及喉外支
+External part of thyro-arytenoid muscle	甲杓肌外侧部	21.7	中	中	中	中
+Ary-epiglottic part of oblique arytenoid muscle	杓斜肌杓会厌部	21.6	中	中	英81=关闭喉口	中
+Thyro-epiglottic part of thyro-arytenoid muscle	甲杓肌甲会厌部	21.9	中	中	-	中
+Transverse arytenoid muscle	杓横肌	21.4	中	中	英79=使杓状软骨相互靠近，关闭声门裂	中
+Lateral crico-arytenoid muscle	环杓侧肌	21.3	中	中	英86=内收并使软骨内旋，向内、向后牵拉声韧带，关闭声门裂	中
+Posterior crico-arytenoid muscle	环杓后肌	21.2	中	中	英85=外展并使软骨外旋，向外、向前牵拉声韧带，开放声门裂	中
+Platysma	颈阔肌	13.1	Z15=颈阔肌是一片宽大的薄层肌肉，起于覆盖胸大肌和三角肌上部的筋膜。	Z21=后部肌纤维跨过下颌骨，一部分止于下颌骨斜线下方，一部分止于面部下方的皮肤及皮下组织。	中	中
+Scalenus medius muscle	中斜角肌	15.2	Z22=中斜角肌起于下六节颈椎横突的后结节。	Z24=沿脊柱侧方向下走行，宽阔地附着于第一肋上面、锁骨下动脉沟后方。	中	中
+Scalenus posterior muscle	后斜角肌	15.3	中	中	中	中
+Scalenus anterior muscle	前斜角肌	15.1	中	中	中	中
+Longus capitis muscle	头长肌	14.3	英102=第 3、4、5、6 颈椎横突前结节	中	英102=使颈部在寰枕关节处前屈	中
+Longus colli muscle	颈长肌	14.4	中	中	中	中
+Rectus anterior capitis muscle	头前直肌	14.1	中	中	英103=使颈部在寰枕关节处前屈	中
+Rectus lateralis capitis muscle	头外侧直肌	14.2	中	中	英104:0:21=使颈部侧屈	中
+Obliquus inferior capitis muscle	头下斜肌	17.4	中	Z8:121:183=寰椎横突的后下部	英111=使颈部旋转	中
+Obliquus superior capitis muscle	头上斜肌	17.3	Z8=起于寰椎侧块。	Z10=向上后方走行，止于枕骨外面的下项线外侧半。	Z14=作用于寰枕关节，使头后伸及向同侧侧屈。	中
+Rectus posterior major capitis muscle	头后大直肌	17.2	中	英113=枕骨下项线	中	中
+Rectus posterior minor capitis muscle	头后小直肌	17.1	英112=寰椎（C1）后弓结节	中	英112:38:58=使头后伸	中
+Iliocostalis lumborum muscle	腰髂肋肌	24.5	Z15=髂肋肌共同起于髂嵴、骶骨、胸腰筋膜及 T11 至 L5 椎骨的棘突。	英122=下六或七根肋骨	中	英122=脊神经后支
+Iliocostalis thoracis muscle	胸髂肋肌	24.5	Z19:96:218=下六根肋骨肋角上缘，位于腰髂肋肌止腱内侧	Z19:265:395=上六根肋骨肋角上缘及第七颈椎横突后面	中	英123=脊神经后支
+Iliocostalis colli muscle	颈髂肋肌	24.5	Z17:57:111=第三、四、五、六肋肋角	Z17:134:236=第四、五、六颈椎横突后结节	中	英121=脊神经后支
+Longissimus thoracis muscle	胸最长肌	24.6	-	Z19=胸段（胸最长肌）以圆腱止于全部胸椎横突尖，并以肌性突起止于下九或十根肋骨的肋结节与肋角之间。	中	英126=脊神经后支
+Longissimus capitis muscle	头最长肌	16.2	中	中	中	英124=脊神经后支
+Longissimus colli muscle	颈最长肌	24.6	Z6:102:166=第 1 至 5 胸椎横突尖	Z6:208:285=第 2 至 6 颈椎横突后结节	中	英125=脊神经后支
+Spinalis capitis muscle	头棘肌	24.7	-	-	中	英128=脊神经后支
+Spinalis colli muscle	颈棘肌	24.7	英129=棘突	英129=棘突	中	英129=脊神经后支
+Spinalis thoracis muscle	胸棘肌	24.7	英130=棘突	英130=棘突	中	英130=脊神经后支
+Splenius capitis muscle	头夹肌	24.2	头夹肌	头夹肌	中	英152=C3、C4
+Splenius colli muscle	颈夹肌	24.3	中	中	中	英153=C5、C6
+Multifidus colli muscle	颈多裂肌	24.12	Z23:0:81=颈段起于下四节颈椎关节突。	英137=棘突	中	英137=脊神经后支
+Multifidus thoracis muscle	胸多裂肌	24.12	Z6=这些多裂肌肌束起于全部胸椎的横突。	英136=棘突	中	英136=脊神经后支
+Multifidus lumborum muscle	腰多裂肌	24.12	Z6=这些多裂肌腰段肌束起于全部腰椎的乳突。	英135=棘突	中	英135=脊神经后支
+Semispinalis thoracis muscle	胸半棘肌	24.11	中	中	英132=伸展或旋转脊柱	英132=脊神经后支
+Semispinalis colli muscle	颈半棘肌	24.10	中	中	英133=伸展或旋转脊柱	英133=脊神经后支
+Rotatores	回旋肌	24.13	Z8:72:129=横突后上部	Z8:152:224=上一椎骨椎板的下缘及外侧面	中	中
+Interspinales colli muscles	颈棘间肌		英144=棘突	英144=棘突	棘间肌=脊柱本体感觉	英144=脊神经后支
+Interspinales thoracis muscles	胸棘间肌		英143=棘突	英143=棘突	棘间肌=脊柱本体感觉	英143=脊神经后支
+Interspinales lumborum muscles	腰棘间肌		英142=棘突	英142=棘突	棘间肌=脊柱本体感觉	英142=脊神经后支
+Ascending part of trapezius muscle|Descending part of trapezius muscle|Transverse part of trapezius muscle	斜方肌		英178=沿正中线，枕外隆凸、项韧带、上项线内侧部及 C7 至 T12 椎骨棘突	英178=肩部的锁骨外侧 1/3、肩胛骨肩峰及肩胛冈	英178=使肩胛骨后缩并辅助旋转。下部纤维使肩胛骨下降，上部纤维使之上提，中部纤维使之内收。	英178=运动支配为副神经（第Ⅺ脑神经），感觉支配为第 3、4 颈神经。
+Dorsal parts of lateral intertransversarii lumborum muscles	腰外侧横突间肌背侧部		英148=横突	英148=上方的横突	英148=使躯干侧屈	-
+Ventral parts of lateral intertransversarii lumborum muscles	腰外侧横突间肌腹侧部		英149=横突	英149=上方的横突	英149=使躯干侧屈	-
+Levator scapulae	肩胛提肌	23.8	中	中	中	中
+Rhomboid major muscle	大菱形肌	23.7	英182=第 2 至 5 胸椎棘突	中	中	中
+Rhomboid minor muscle	小菱形肌	23.6	英183=项韧带及第 7 颈椎至第 1 胸椎棘突	中	中	中
+Latissimus dorsi muscle	背阔肌	23.4	背阔肌/p6:153:473=起于下六节胸椎棘突（斜方肌深面），经胸腰筋膜起于腰椎和骶椎的棘突，还起于髂嵴外唇后 1/3 及最下四根肋骨（与腹外斜肌呈锯齿状交错）。	中	中	中
+Serratus posterior inferior muscle	下后锯肌	26.10	英161=T11 至 L3 椎骨	中	中	英161=肋间神经
+Serratus posterior superior muscle	上后锯肌	26.9	中	中	中	中
+Clavicular head of pectoralis major muscle	胸大肌锁骨部	25.1	中	英185=肱骨结节间沟	中	中
+Sternocostal head of pectoralis major muscle	胸大肌胸肋部	25.2	中	英185=肱骨结节间沟	中	中
+(Abdominal part of pectoralis major muscle)	胸大肌腹部	25.3	中	英186=肱骨结节间沟	中	中
+Levatores longi costarum|Levatores breves costarum	提肋肌	26.7	提肋肌=第 7 颈椎至第 11 胸椎横突	中	中	提肋肌=脊神经后支 C8 至 T11（肋间神经）
+Pectoralis minor muscle	胸小肌	25.4	中	中	英187=向前下方牵拉肩胛骨，使其贴靠胸壁并保持稳定	中
+External intercostal muscles	肋间外肌	26.2	中	中	中	中
+Internal intercostal muscles	肋间内肌	26.3	中	中	中	中
+Serratus anterior muscle	前锯肌	25.6	中	中	中	中
+Innermost intercostal muscles	肋间最内肌	26.4	中	中	-	中
+Subclavius muscle	锁骨下肌	25.5	中	英188=锁骨下肌沟	中	中
+Transversus thoracis muscle	胸横肌	26.6	胸横肌=最下方 3 至 4 对真肋的肋软骨、胸骨体及剑突	中	中	中
+Diaphragm	膈肌	26.11	Z33:70:121=胸廓下口周缘	Z33:155:171=中心腱	中	Z84=膈肌主要由膈神经支配，该神经由第 3、4、5 颈神经组成。
+Rectus abdominis muscle	腹直肌	27.4	中	中	腹直肌	中
+External abdominal oblique muscle	腹外斜肌	27.1	中	中	中	腹外斜肌
+Internal abdominal oblique muscle	腹内斜肌		腹内斜肌	腹内斜肌	腹内斜肌	腹内斜肌
+Transversus abdominis muscle	腹横肌	27.3	英118=第 7 至 12 肋软骨内面、胸腰筋膜、髂嵴前 2/3 及髂耻弓	中	英118:28:67=压迫腹腔脏器、呼气	英118=第 7 至 11 肋间神经、肋下神经、髂腹下神经和髂腹股沟神经
+Pyramidalis muscle	锥状肌	27.5	中	中	中	中
+Quadratus lumborum muscle	腰方肌	27.6	中	中	英120=使躯干向同侧侧屈，吸气时固定第 12 肋，伸展躯干	中
+Coccygeus muscle	尾骨肌	28.1	中	中	中	中
+Iliococcygeus muscle	髂尾肌	28.3	中	英165=尾骨和肛尾缝	中	英165=肛提肌神经（S4）、来自阴部神经的直肠下神经（S3、S4）、尾丛
+Pubo-analis muscle	耻骨肛门肌		英167=耻骨联合下部	-	英167=抑制排便	英167=S3、S4，肛提肌神经
+Pubococcygeus muscle	耻骨尾肌	28.4	中	-	英166=控制尿流，性高潮时收缩	英166=肛提肌神经（S4）、来自阴部神经的直肠下神经（S3、S4）、尾丛
+External anal sphincter	肛门外括约肌	29.2	-	-	中	英170=S4 及来自阴部神经的直肠下神经小支
+Acromial part of deltoid muscle|Clavicular part of deltoid muscle|Scapular spinal part of deltoid muscle	三角肌	31.1	中	中	三角肌	中
+Subscapularis muscle	肩胛下肌	31.4	中	中	中	中
+Supraspinatus muscle	冈上肌	31.5	中	英192=肱骨大结节上面	中	中
+Teres minor muscle	小圆肌	31.7	中	英194=肱骨大结节下面	中	中
+Infraspinatus muscle	冈下肌	31.6	中	英193=肱骨大结节中面	中	中
+Teres major muscle	大圆肌	31.2	中	中	中	中
+Long head of biceps brachii|Short head of biceps brachii	肱二头肌	32.2	英197=短头为肩胛骨喙突，长头为盂上结节	中	英197=屈肘、使前臂旋后	中
+Brachialis muscle	肱肌	32.4	Z15:31:85=肱骨远侧半的前面	中	中	中
+Coracobrachialis muscle	喙肱肌	32.1	中	中	英196=肩关节屈曲及内收	中
+Medial head of triceps brachii|Lateral head of triceps brachii|Long head of triceps brachii	肱三头肌	33.1	英199=长头为肩胛骨盂下结节，外侧头为肱骨后面（桡神经沟上方），内侧头为肱骨后面（桡神经沟下方）	中	中	中
+Superficial head of pronator teres|Deep head of pronator teres	旋前圆肌	34.1	中	中	中	中
+Humeral head of flexor carpi ulnaris	尺侧腕屈肌肱头	34.4	中	中	中	中
+Ulnar head of flexor carpi ulnaris	尺侧腕屈肌尺头	34.4	Z6:8:111=经腱膜起于鹰嘴内侧缘和尺骨背侧缘上 2/3。	中	中	中
+Humero-ulnar head of flexor digitorum superficialis|Radial head of flexor digitorum superficialis	屈指浅肌	34.5	中	英206=第 2、3、4、5 指中节指骨底	中	中
+Flexor carpi radialis	桡侧腕屈肌	34.2	中	中	中	中
+Palmaris longus muscle	掌长肌	34.3	中	中	中	中
+Flexor digitorum profundus	指深屈肌	34.6	中	中	中	中
+Flexor pollicis longus	拇长屈肌	34.7	中	中	中	中
+Pronator quadratus	旋前方肌	34.8	中	中	Z29=旋前方肌收缩时，将桡骨外侧拉向尺骨，使手旋前。	中
+Extensor digitorum	指伸肌	35.5	中	中	中	中
+Ulnar head of extensor carpi ulnaris|Humeral head of extensor carpi ulnaris	尺侧伸腕肌	35.7	中	中	中	中
+Brachioradialis muscle	肱桡肌	35.2	中	中	中	中
+Extensor carpi radialis longus	桡侧腕长伸肌	35.3	中	中	中	中
+Extensor carpi radialis brevis	桡侧腕短伸肌	35.4	中	中	中	中
+Anconeus muscle	肘肌	33.2	中	中	英201=部分与肱三头肌融合，伸前臂、稳定肘关节，并在旋前时使尺骨外展	中
+Extensor digiti minimi	小指伸肌	35.6	中	中	中	中
+Supinator	旋后肌	35.9	中	中	中	Z26=由桡神经深支支配。
+Abductor pollicis longus	拇长展肌	35.12	Z17=起于尺骨体背侧面外侧部（肘肌止点下方）、骨间膜及桡骨体背侧面中 1/3。	中	中	中
+Extensor indicis	示指伸肌	35.10	中	中	中	中
+Extensor pollicis brevis	拇短伸肌	35.13	中	中	中	中
+Extensor pollicis longus	拇长伸肌	35.14	中	中	中	中
+Superficial head of flexor pollicis brevis|Deep head of flexor pollicis brevis	屈拇短肌	36.2	拇短屈肌=大多角骨、屈肌支持带	中	中	中
+Oblique head of adductor pollicis|Transverse head of adductor pollicis	内收拇肌	36.4	英224=横头起于第三掌骨体前面，斜头起于第二、三掌骨底及邻近的小多角骨和头状骨	中	中	中
+Abductor pollicis brevis	拇短展肌	36.1	中	中	中	中
+Opponens pollicis muscle	拇对掌肌	36.3	中	中	中	中
+Abductor digiti minimi of hand	小指展肌	37.4	中	中	中	中
+Flexor digiti minimi of hand	小指短屈肌	37.3	中	中	中	中
+Opponens digiti minimi muscle of hand	小指对掌肌	37.2	中	中	中	中
+Lumbrical muscles of hand	手蚓状肌	38.1	中	中	中	中
+Dorsal interossei muscles of hand	手骨间背侧肌	38.3	中	中	中	中
+Palmar interossei muscles	手骨间掌侧肌	38.2	中	中	中	中
+Iliacus muscle	髂肌	40.3	英235=髂窝	英235=股骨小转子	英235=屈髋	中
+Psoas major	腰大肌	40.2	中	中	英233=使大腿屈曲和外旋	中
+Gluteus medius muscle	臀中肌		臀中肌	臀中肌	臀中肌	臀中肌
+Gluteus maximus muscle	臀大肌		臀大肌	臀大肌	臀大肌	臀大肌
+Gluteus minimus muscle	臀小肌		臀小肌	臀小肌	臀小肌	臀小肌
+Tensor fasciae latae	阔筋膜张肌	41.1	中	中	中	中
+Piriformis muscle	梨状肌	41.7	中	中	中	中
+Quadratus femoris muscle	股方肌	41.11	中	中	中	英245=股方肌神经（L4、L5、S1）
+Inferior gemellus muscle	下孖肌	41.10	中	中	中	英244=股方肌神经（L4、L5、S1）
+Obturator internus	闭孔内肌	41.8	中	中	Z11=髋关节伸展时辅助股骨外旋，髋关节屈曲时辅助股骨外展，并使股骨头在髋臼内保持稳定。	中
+Superior gemellus muscle	上孖肌	41.9	中	中	中	中
+Rectus femoris muscle	股直肌	42.3	Z36=股直肌起于髂前下棘和髋臼上缘。	Z42=股四头肌的四个部分最终都经髌骨止于胫骨粗隆，股四头肌腱在髌骨处移行为髌韧带。	中	中
+Vastus lateralis muscle	股外侧肌	42.4	股外侧肌/p2:0:285=股外侧肌起于股骨多处，包括转子间线上部、大转子下缘和前缘至臀肌粗隆外缘，以及粗线外侧缘的上半部。	Z44=股四头肌的四个部分最终都经髌骨止于胫骨粗隆，股四头肌腱在髌骨处移行为髌韧带。	中	中
+Vastus medialis muscle	股内侧肌	42.6	股内侧肌/p3:0:383=股内侧肌起于股骨上一条连续的附着线，始于股骨转子间线前内侧，沿耻骨肌线向后下方延伸，再沿粗线内侧唇下行至股骨内侧髁上线。	Z44=股四头肌的四个部分最终都经髌骨止于胫骨粗隆，股四头肌腱在髌骨处移行为髌韧带。	中	中
+Vastus intermedius muscle	股中间肌	42.5	中	Z44=股四头肌的四个部分最终都经髌骨止于胫骨粗隆，股四头肌腱在髌骨处移行为髌韧带。	中	中
+Sartorius muscle	缝匠肌	42.1	中	中	中	中
+Adductor magnus	大收肌	44.5	中	中	中	中
+Adductor longus	长收肌	44.3	中	中	中	中
+Pectineus muscle	耻骨肌	44.1	中	Z17:318:409=从小转子延伸至粗线的股骨耻骨肌线。	中	中:0:3
+Adductor brevis	短收肌	44.4	中	Z23:76:195=粗线上部，紧邻耻骨肌止点外侧，位于长收肌止点上方。	中	中
+(Adductor minimus)	小收肌		Z10=小收肌作为大收肌最前方的部分，起于骨盆的耻骨下支。	Z12=止于股骨后面的粗线内侧唇，因而跨过大收肌本体的近端。	英260=大腿内收和外旋	英260=闭孔神经和胫神经
+Gracilis muscle	股薄肌	44.2	中	中	英255:0:11=髋关节内收	中
+Obturator externus	闭孔外肌	41.12	中	Z17:196:231=股骨转子窝	中	中
+Long head of biceps femoris|Short head of biceps femoris	股二头肌	43.1	中	中	中	中
+Semimembranosus muscle	半膜肌	43.3	中	中	中	中
+Semitendinosus muscle	半腱肌	43.2	中	中	中	中
+Extensor digitorum longus	趾长伸肌	45.3	Z11:15:178=胫骨外侧髁、腓骨体前面上 3/4 及骨间膜上部	中	英264:0:17=伸趾	中
+Tibialis anterior muscle	胫骨前肌	45.1	中	中	中	中
+Fibularis tertius muscle	第三腓骨肌	45.4	中	英265=第五跖骨背侧面	中	中
+Extensor hallucis longus	拇趾长伸肌	45.2	英263=腓骨前面中段、骨间膜前面	英263=拇趾远节趾骨底背侧	中	中
+Fibularis longus muscle	腓骨长肌	47.1	中	英273=第一跖骨和内侧楔骨	英273=踝关节跖屈和外翻	中
+Fibularis brevis muscle	腓骨短肌	47.2	中	英274=第五跖骨	英274=踝关节跖屈和外翻	中
+Lateral head of gastrocnemius|Medial head of gastrocnemius	腓肠肌	46.2	英266=股骨内侧髁和外侧髁	中	英266=踝关节跖屈、轻度屈膝	中
+Soleus muscle	比目鱼肌	46.3	中	中	英267=踝关节跖屈	中
+Plantaris muscle	跖肌	46.4	中	中	中	中
+Flexor digitorum longus	趾长屈肌	46.9	中	中	中	中
+Popliteus muscle	腘肌	46.6	腘肌/p2:0:113=腘肌通过圆形肌腱起于股骨外侧髁的外侧面。	腘肌=胫骨后面比目鱼肌线的近侧	中	中
+Tibialis posterior muscle	胫骨后肌	46.8	中	中	中	中
+Flexor hallucis longus	拇趾长屈肌	46.10	Z17:15:139=腓骨体后面下 2/3，最下方 2.5 厘米除外	英270=拇趾远节趾骨底	英270=屈拇趾各关节，使踝关节跖屈	中
+Medial head of flexor hallucis brevis|Lateral head of flexor hallucis brevis	屈拇趾短肌	50.1	中	中	中	中
+Oblique head of adductor hallucis|Transverse head of adductor hallucis	内收拇趾肌	50.2	中	中	中	中
+Abductor digiti minimi of foot	小趾展肌	48.3	中	中	中	中
+Abductor hallucis	拇趾展肌	48.1	中	中	中	中
+Extensor digitorum brevis	趾短伸肌	52.2	中	英275=足趾	中	中
+Extensor hallucis brevis	拇趾短伸肌	52.1	中	中	中	中
+Dorsal interossei muscles of foot	足骨间背侧肌	51.2	中	中	中	足骨间背侧肌=足底外侧神经
+Flexor digitorum brevis	趾短屈肌	48.2	中	中	中	中
+Flexor digiti minimi of foot	小趾短屈肌	50.3	Z8:15:97=第五跖骨底和腓骨长肌腱鞘	Z8:127:193=第五趾近节趾骨底外侧	小趾短屈肌=屈曲和内收第五趾	中
+Lumbrical muscles of foot	足蚓状肌	49.2	英283=趾长屈肌腱	英283=外侧四趾近节趾骨处伸肌扩张的内侧面	中	英283=足底外侧神经（外侧三块蚓状肌）和足底内侧神经（第一蚓状肌）
+(Opponens digiti minimi muscle of foot)	小趾对跖肌		-	Z10=偶有一些深层肌纤维止于第五跖骨远侧半的外侧。部分学者将其视为一块独立的肌肉，即小趾对跖肌。	-	-
+Plantar interossei muscles	足骨间足底肌	51.1	中	中	中	中
+Quadratus plantae muscle	足底方肌	49.1	中	中	中	中

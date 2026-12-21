@@ -35,6 +35,7 @@ opensim.log
 *.m4v
 *.webm
 *.json
+!pose2sim_pipeline_gui/atlas/learning.json
 *.trc
 *.c3d
 *.mot

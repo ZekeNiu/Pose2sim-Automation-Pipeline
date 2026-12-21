@@ -14,7 +14,10 @@ from .mot import read_mot
 
 def _face_normals(triangles: np.ndarray) -> np.ndarray:
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    normals /= np.maximum(np.linalg.norm(normals, axis=1)[:, None], 1.0e-10)
+    # Sliver faces in the detailed bone atlas can have twice-area below
+    # 1e-10 m². The corner correction requires unit vectors even for those.
+    lengths = np.linalg.norm(normals, axis=1)[:, None]
+    np.divide(normals, lengths, out=normals, where=lengths > 0)
     return np.broadcast_to(normals[:, None, :], triangles.shape)
 
 
@@ -102,7 +105,7 @@ def _mesh(path: Path, scale: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return triangles, _corner_normals(triangles, normals[faces] if normals is not None else None)
 
 
-def _frames(model, root, folders, osim):
+def _frames(model, root, folders, osim, *, include_mesh=False):
     for elem in root.findall(".//Body"):
         body = model.getBodySet().get(elem.get("name"))
         for node in (elem, *elem.findall(".//PhysicalOffsetFrame")):
@@ -121,18 +124,99 @@ def _frames(model, root, folders, osim):
                 if frame is None or mesh.findtext("socket_frame", "..") != "..":
                     raise ValueError(f"无法定位网格的参考系 {filename}")
                 scale = np.fromstring(mesh.findtext("scale_factors", "1 1 1"), dtype=np.float32, sep=" ")
-                yield frame, *_mesh(path, scale.reshape(3))
+                part = (frame, *_mesh(path, scale.reshape(3)))
+                yield (*part, path) if include_mesh else part
 
 
-def _rig(model, state, selected, count, folders, root, osim):
+def _chest_parts(triangles):
+    """Split the known OpenSim cage by connectivity, never by a spatial cut."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    if len(triangles) != 9680:
+        return None
+    points, inverse = np.unique(triangles.reshape(-1, 3), axis=0, return_inverse=True)
+    faces = inverse.reshape(-1, 3)
+    edges = (faces.ravel(), np.roll(faces, 1, axis=1).ravel())
+    graph = coo_matrix((np.ones(faces.size), edges), shape=(len(points),) * 2)
+    count, components = connected_components(graph, directed=False)
+    if count != 29:
+        return None
+    sizes = np.bincount(components)
+    drop = []
+    for size in (798, 264):  # scapula and clavicle
+        pair = np.flatnonzero(sizes == size)
+        if len(pair) != 2 or {np.sign(points[components == j, 2].mean()) for j in pair} != {-1, 1}:
+            return None
+        drop.extend(pair)
+    return np.isin(components[faces[:, 0]], drop)
+
+
+def _joint_frames(model):
+    """Share the same joint origins between display bones, skin and markers."""
+    joints = model.getJointSet()
+    frames = {}
+    for side in ("r", "l"):
+        for kind, names in (
+            ("Knee", ("walker_knee_", "knee_")),
+            ("Patella", ("patellofemoral_",)),
+            ("Elbow", ("elbow_",)),
+            ("Forearm", ("radioulnar_",)),
+            ("Hip", ("hip_",)),
+            ("Shoulder", ("acromial_", "shoulder_")),
+            ("Wrist", ("radius_hand_", "wrist_")),
+            ("Ankle", ("ankle_",)),
+            ("BigToe", ("mtp_",)),
+            ("Heel", ("subtalar_",)),
+        ):
+            for prefix in names:
+                if joints.contains(prefix + side):
+                    frames[side.upper() + kind] = joints.get(prefix + side).getChildFrame()
+                    break
+    for key, joint_name in (
+        ("Neck", "head_torso"), ("Hip", "ground_pelvis"), ("Lumbar", "L5_S1_IVDjnt"),
+        ("L4_L5", "L4_L5_IVDjnt"), ("L3_L4", "L3_L4_IVDjnt"), ("L2_L3", "L2_L3_IVD_jnt"),
+        ("L1_L2", "L1_L2_IVD_jnt"), ("L1_T12", "L1_T12_IVD_jnt"),
+    ):
+        if joints.contains(joint_name):
+            frames[key] = joints.get(joint_name).getChildFrame()
+    if "Lumbar" not in frames and joints.contains("back"):
+        frames["Lumbar"] = joints.get("back").getChildFrame()
+    return frames
+
+
+def _condyle_width(points, hip, knee):
+    """AP and ML ranges near the two femoral condyles, or no local estimate."""
+    axis = hip - knee
+    length2 = axis @ axis
+    if not length2 > 1.e-6:
+        return None
+    band = points[((points - knee) @ axis) < .08 * length2]
+    band = np.unique(band, axis=0)
+    # Sparse or one-sided surfaces are unsuitable for local scaling.
+    if len(band) < 40:
+        return None
+    axial = (band - knee)[:, [0, 2]]
+    threshold = .02 * np.sqrt(length2)
+    if np.min(np.sum(axial < -threshold, axis=0)) < 5 or np.min(np.sum(axial > threshold, axis=0)) < 5:
+        return None
+    return np.ptp(axial, axis=0)
+
+
+def _rig(model, state, selected, count, folders, root, osim, *, frames, rest, parts=None):
     """Map atlas landmarks to the scaled model in a separate arms-down reference state."""
-    from .lab_anatomy import neutral_state
-    rest = neutral_state(model, state, osim)
+    landmarks = {}
     if rest is None:
         rest = osim.State(state)
         for coord, _ in selected:
             if coord.getName().startswith(("arm_", "elbow_flex_", "pro_sup_", "wrist_")):
                 coord.setValue(rest, 0., False)
+    else:
+        centres = {k: f.getPositionInGround(rest).to_numpy() for k, f in frames.items()}
+        landmarks.update(
+            bone_joint_names=np.asarray(list(centres)), bone_joint_centers=np.asarray(list(centres.values())),
+            rig_condyles=np.zeros((2, 2)),
+        )
     model.realizePosition(rest)
     bodies = {b.getName(): b for b in model.getBodySet()}
 
@@ -144,7 +228,9 @@ def _rig(model, state, selected, count, folders, root, osim):
     # Mesh bounds use the actual PhysicalOffsetFrame and Mesh.scale_factors.
     boxes = {k: [] for k in bodies}
     chest = []
-    for frame, triangles, _ in _frames(model, root, folders, osim):
+    if parts is None:
+        parts = _frames(model, root, folders, osim)
+    for frame, triangles, _ in parts:
         body = frame.getAbsolutePathString().split("/")[2]
         mat = np.asarray(transform(frame, rest))
         xyz = triangles.reshape(-1, 3) @ mat[:, :3].T + mat[:, 3]
@@ -152,11 +238,22 @@ def _rig(model, state, selected, count, folders, root, osim):
             boxes[body].extend([xyz.min(axis=0), xyz.max(axis=0)])
             if body == "torso":
                 chest.append(xyz)
+            elif landmarks and body in {"femur_r", "femur_l"}:
+                side = body[-1].upper()
+                if side + "Hip" in centres and side + "Knee" in centres:
+                    width = _condyle_width(xyz, centres[side + "Hip"], centres[side + "Knee"])
+                    if width is not None:
+                        landmarks["rig_condyles"]["RL".index(side)] = width
+    ribs = np.empty((0, 3))
     if chest:
         # Only the rib cage is homologous to the atlas thorax. Including the
         # cervical spine would shift every rib and shoulder attachment down.
         cage = max(chest, key=lambda x: np.ptp(x[:, 2]))
         boxes["torso"] = [cage.min(axis=0), cage.max(axis=0)]
+        triangles = cage.reshape(-1, 3, 3)
+        shoulder = _chest_parts(triangles)
+        if shoulder is not None:
+            ribs = np.unique(triangles[~shoulder].reshape(-1, 3), axis=0)
     names = [k for k in bodies if boxes[k]]
     base = np.asarray([transform(bodies[k], rest) for k in names])
     bounds = np.asarray([[np.min(boxes[k], axis=0), np.max(boxes[k], axis=0)] for k in names])
@@ -169,7 +266,7 @@ def _rig(model, state, selected, count, folders, root, osim):
         moves[i, :, :, 3:] = poses[:, :, 3:] - rot @ base[:, :, 3:]
 
     return capture, dict(rig_names=np.asarray(names), rig_bounds=bounds, rig_moves=moves, rig_neutral=base,
-                         rig_chest=np.unique(cage, axis=0) if chest else np.empty((0, 3)))
+                         rig_chest=np.unique(cage, axis=0) if chest else np.empty((0, 3)), rig_ribs=ribs, **landmarks)
 
 
 def export_model(model_path: Path, mot_path: Path, target: Path, *, anatomy_only=False):
@@ -209,10 +306,14 @@ def export_model(model_path: Path, mot_path: Path, target: Path, *, anatomy_only
             model.realizePosition(state)
             yield k
 
+    from .lab_anatomy import neutral_state
+    frames = _joint_frames(model)
+    rest = neutral_state(model, state, osim)
     if anatomy_only:
         from .lab_anatomy import AnatomyRecorder
         recorder = AnatomyRecorder(model, len(times), mot_path=mot_path, coordinates=fields)
-        capture, rig = _rig(model, state, selected, len(times), folders, ET.parse(model_path), osim)
+        capture, rig = _rig(model, state, selected, len(times), folders, ET.parse(model_path), osim,
+                            frames=frames, rest=rest)
         for k in poses_at_samples():
             recorder.capture(state, k)
             capture(k)
@@ -223,48 +324,37 @@ def export_model(model_path: Path, mot_path: Path, target: Path, *, anatomy_only
         return
 
     mesh_frames, geometry, normals, group = [], [], [], []
+    components = []
+    root = ET.parse(model_path)
     indices = {}
-    for frame, triangles, directions in _frames(model, ET.parse(model_path), folders, osim):
+    for frame, triangles, directions, path in _frames(model, root, folders, osim, include_mesh=True):
         name = frame.getAbsolutePathString()
         if name not in indices:
             indices[name] = len(mesh_frames)
             mesh_frames.append(frame)
         geometry.append(triangles)
         normals.append(directions)
+        components.append((frame, path, len(group), len(group) + len(triangles)))
         group.extend([indices[name]] * len(triangles))
     if not geometry:
         raise ValueError("此模型没有受支持的骨骼几何。")
     poses = np.empty((len(times), len(mesh_frames), 3, 4), dtype=np.float32)
-    joints = model.getJointSet()
-    frames = {}
-    for side in ("r", "l"):
-        for kind, names in (
-            ("Knee", ("walker_knee_", "knee_")),
-            ("Patella", ("patellofemoral_",)),
-            ("Elbow", ("elbow_",)),
-            ("Forearm", ("radioulnar_",)),
-            ("Hip", ("hip_",)),
-            ("Shoulder", ("acromial_", "shoulder_")),
-            ("Wrist", ("radius_hand_", "wrist_")),
-            ("Ankle", ("ankle_",)),
-            ("BigToe", ("mtp_",)),
-            ("Heel", ("subtalar_",)),
-        ):
-            for prefix in names:
-                if joints.contains(prefix + side):
-                    frames[side.upper() + kind] = joints.get(prefix + side).getChildFrame()
-                    break
-    for key, joint_name in (
-        ("Neck", "head_torso"), ("Hip", "ground_pelvis"), ("Lumbar", "L5_S1_IVDjnt"),
-        ("L4_L5", "L4_L5_IVDjnt"), ("L3_L4", "L3_L4_IVDjnt"), ("L2_L3", "L2_L3_IVD_jnt"),
-        ("L1_L2", "L1_L2_IVD_jnt"), ("L1_T12", "L1_T12_IVD_jnt"),
-    ):
-        if joints.contains(joint_name):
-            frames[key] = joints.get(joint_name).getChildFrame()
-    if "Lumbar" not in frames and joints.contains("back"):
-        frames["Lumbar"] = joints.get("back").getChildFrame()
     markers = {name: np.empty((len(times), 3), dtype=np.float32) for name in frames}
+    atlas = {}
+    if rest is not None:
+        # Retain native measurements and mesh ownership. The renderer can
+        # then replace exactly one anatomical surface without duplicating it.
+        parts = ((part[0], xyz, n) for part, xyz, n in zip(components, geometry, normals))
+        capture_bones, atlas = _rig(model, state, selected, len(times), folders, root, osim,
+                                    frames=frames, rest=rest, parts=parts)
+        atlas.update(
+            bone_mesh_names=np.asarray([path.name for _, path, _, _ in components]),
+            bone_mesh_bodies=np.asarray([f.getAbsolutePathString().split("/")[2] for f, _, _, _ in components]),
+            bone_mesh_bounds=np.asarray([(a, b) for _, _, a, b in components], dtype=np.int32),
+        )
     for k in poses_at_samples():
+        if atlas:
+            capture_bones(k)
         for name, frame in frames.items():
             pos = frame.getPositionInGround(state)
             markers[name][k] = [pos.get(d) for d in range(3)]
@@ -286,6 +376,7 @@ def export_model(model_path: Path, mot_path: Path, target: Path, *, anatomy_only
             [c.getName() for c, _ in selected if c.getMotionType() == osim.Coordinate.Rotational], dtype=str
         ),
         constrained=np.asarray([c.getName() for c, _ in selected if c.isConstrained(state)], dtype=str),
+        **atlas,
         **markers,
     )
 

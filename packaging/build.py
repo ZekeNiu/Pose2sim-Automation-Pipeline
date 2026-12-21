@@ -63,7 +63,7 @@ def app_files(preview: bool) -> dict[str, Path]:
     # must never be packaged, even when their Git ignore rules change.
     result = {p.relative_to(ROOT).as_posix(): p for p in sorted(gui.glob("*.py"))}
     result["pose2sim_pipeline_gui/motion_report.html"] = gui / "motion_report.html"
-    for name in ("anatomy_atlas.npz", "NOTICE.md", "names.tsv"):
+    for name in ("anatomy_atlas.npz", "bone_atlas.npz", "NOTICE.md", "names.tsv", "learning.json", "learning_NOTICE.md"):
         result["pose2sim_pipeline_gui/atlas/" + name] = gui / "atlas" / name
     result["verify_install.py"] = HERE / "verify_install.py"
     result["licenses/组件说明.txt"] = HERE / "third-party.txt"

@@ -53,7 +53,7 @@ def test_fallback_light_keeps_silhouettes_visible_and_does_not_mutate_normals():
     np.testing.assert_array_equal(normals, original)
 
 
-def test_joint_markers_survive_opening_layers_and_win_over_skin_on_release():
+def test_joint_markers_require_opt_in_and_win_over_skin_on_release():
     app = QApplication.instance() or QApplication([])
     view = ModelView()
     try:
@@ -88,7 +88,7 @@ def test_joint_markers_survive_opening_layers_and_win_over_skin_on_release():
             view.mouseReleaseEvent(event)
 
         repaint()
-        assert set(view.hits) == {"RKnee"} and len(batches) == 3
+        assert not view.hits and not batches
         picker.joints_touched = picker.joints = True
         repaint()
         assert set(view.hits) == set(view.model) and len(batches) == 5

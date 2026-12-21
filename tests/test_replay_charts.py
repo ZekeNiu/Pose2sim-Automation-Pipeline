@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt, QPointF, QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 
 from pose2sim_pipeline_gui.lab_anatomy import group_units
-from pose2sim_pipeline_gui.lab_anatomy_view import MuscleChooser
+from pose2sim_pipeline_gui.lab_metric_dialog import MetricDialog, KIN, LENGTH, FORCE
 from pose2sim_pipeline_gui.lab_canvas import ModelView, Trace
 from pose2sim_pipeline_gui.lab_studio import Studio
 
@@ -52,48 +52,111 @@ def test_different_axes_share_x_but_keep_scale_and_actual_selection(gui):
 def test_curve_dialog_preserves_selection_order_across_filters(gui):
     units = (*group_units("臀中肌", "r"), *group_units("股直肌", "l"), *group_units("股直肌", "r"))
     assert len(units) == 5
-    dialog = MuscleChooser(None, units, units[:3])
+    s = Studio(SimpleNamespace())
+    s.model, s.anatomy.skin = {}, SimpleNamespace()
+    s.anatomy.units, s.anatomy.curves = units, units[:3]
+    dialog = MetricDialog(s, chart=LENGTH)
     try:
         assert [item.label.split(" · ")[1] for item in units[:3]] == ["前束", "中束", "后束"]
-        dialog.search.setText("股直肌")
-        assert dialog.items[units[0].key].isHidden()
-        dialog.items[units[3].key].setCheckState(Qt.Checked)
-        assert dialog.keys == [u.key for u in units[:4]]
-        dialog.items[units[4].key].setCheckState(Qt.Checked)
-        assert len(dialog.keys) == 5 and dialog.apply.isEnabled()
-        dialog.clear()
-        assert not dialog.keys and not dialog.apply.isEnabled()
-        dialog.items[units[4].key].setCheckState(Qt.Checked)
+        dialog.query.setText("股直肌")
+        assert dialog.items[LENGTH, units[0].key][0].isHidden()
+        dialog.items[LENGTH, units[3].key][0].setCheckState(Qt.Checked)
+        assert dialog.selected() == [(LENGTH, u.key) for u in units[:4]]
+        dialog.items[LENGTH, units[4].key][0].setCheckState(Qt.Checked)
+        assert len(dialog.selected()) == 5 and dialog.apply.isEnabled()
+        dialog.clear.click()
+        assert not dialog.selected() and not dialog.apply.isEnabled()
+        dialog.items[LENGTH, units[4].key][0].setCheckState(Qt.Checked)
         assert dialog.apply.isEnabled()
+        dialog.reject()
+        assert s.anatomy.curves == units[:3]
     finally:
         dialog.deleteLater()
+        s.deleteLater()
+
+
+def test_cross_category_readouts_use_one_draft_and_the_first_metric(gui):
+    s = Studio(SimpleNamespace())
+    s.model, s.anatomy.skin = {}, SimpleNamespace()
+    u = group_units("臀中肌", "r")[0]
+    s.anatomy.units = (u,)
+    s.anatomy.colors = SimpleNamespace(series=lambda *_: [123.])
+    s.force_plot.data = SimpleNamespace()
+    s.index = 0
+    d = MetricDialog(s)
+    try:
+        assert d.kinds == [KIN, LENGTH, FORCE]
+        d.clear.click()
+        key = next(iter(s.observer._catalog))
+        first = (FORCE, (1, 0))
+        for kind, field in (first, (LENGTH, u.key), (KIN, key)):
+            d.buttons[kind].click()
+            assert all("·" not in item.text() for item, _ in d.items.values())
+            d.items[kind, field][0].setCheckState(Qt.Checked)
+        assert d.selected() == [first, (LENGTH, u.key), (KIN, key)]
+        d.accept()
+        d.commit()
+        assert s.observer.extra_focus == ((1, 0), "N")
+        assert not s.bones.draw_joints and not s.sticks.joints
+        assert s.watch.muscles == (u,) and s.watch.forces == ((1, 0),)
+        d.remove(d.chosen.item(0))
+        d.commit()
+        assert s.observer.extra_focus == (u.key, "mm")
+        d.remove(d.chosen.item(0))
+        d.commit()
+        assert s.observer.extra_focus is None and s.observer.field == key
+    finally:
+        d.deleteLater()
+        s.deleteLater()
+
+
+def test_leaving_model_removes_unavailable_overlay_and_blocks_stale_actions(gui):
+    s = Studio(SimpleNamespace())
+    try:
+        s.model = {}
+        s.arrange()
+        assert not s.overlay_buttons[KIN].isHidden()
+        s.release_file()
+        assert s.overlay_buttons[KIN].isHidden()
+        assert not s.select_metrics(primary=KIN)
+        assert not s.select_metrics(chart=LENGTH)
+        s.observer.use_points(set())
+        assert not s.select_metrics()
+    finally:
+        s.shutdown()
+        s.deleteLater()
 
 
 def test_three_independent_rows_close_restore_and_sync_zoom(gui):
     s = Studio(SimpleNamespace())
     try:
-        assert s.viewer.widget(1) == s.observer
+        assert s.viewer.widget(1) == s.sidebar and s.sidebar.currentWidget() == s.observer
         assert s.anatomy.overlay.parentWidget() == s.deck.main
         s.anatomy.curves = group_units("臀中肌", "r")
         s.force_plot.data = SimpleNamespace()
         s.muscle_toggle.setChecked(True)
         assert s.arrangement == ((0, 1, 2), False)
-        assert s.dual.isEnabled() and all(not row.isHidden() for row in s.rows)
-        s.dual.click()
-        for i, (primary, secondary, single) in enumerate(((0, 2, 1), (0, 1, 2), (1, 2, 0))):
-            s.pair.setCurrentIndex(i)
+        assert not hasattr(s, "dual") and all(not row.isHidden() for row in s.rows)
+        # Keep room for all three plots in the minimum-height replay window.
+        assert sum(t.minimumHeight() for t in s.traces) <= 126
+        assert s.traces[-1].show_time
+        for primary, secondary, single in ((0, 2, 1), (0, 1, 2), (1, 2, 0), (2, 1, 0), (2, 0, 1), (1, 0, 2)):
+            s.set_overlay(primary, secondary)
             assert s.traces[primary].secondary is s.traces[secondary]
             assert s.traces[single].reserve_right and not s.rows[single].isHidden()
             assert s.headers[secondary].parentWidget() is s.rows[primary]
-        s.dual.click()
+            assert s.traces[single].minimumHeight() == 82
+        s.toggle_overlay(1)
         assert all(h.parentWidget() is r for h, r in zip(s.headers, s.rows))
         s.force_toggle.click()
         assert s.arrangement == ((0, 1), False)
-        s.dual.click()
+        s.set_overlay(0, 1)
         assert s.graph.secondary == s.muscle_graph and s.muscle_graph.isHidden()
         s.kin_toggle.click()
         assert s.graph.secondary is None and not s.muscle_graph.isHidden()
         s.force_toggle.click()
+        assert s.overlay_pair is None
+        s.set_overlay(1, 2)
         assert s.muscle_graph.secondary == s.force_plot.trace
         s.muscle_graph.samples = [(0., 31.), (1., 42.)]
         s.muscle_graph.zoom(.5)

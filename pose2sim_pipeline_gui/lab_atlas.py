@@ -1,13 +1,14 @@
 """Register one anatomical atlas to one solved OpenSim motion.
 
-The atlas skeleton supplies registration landmarks only. Its bones are never
-drawn. All skinning transforms are measured from this motion's own model.
+The skin uses this motion's segment transforms. The optional shoulder display
+shares the same neutral registration and poses as the shoulder bone layer.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from zipfile import BadZipFile
 
 import numpy as np
 
@@ -76,6 +77,8 @@ def _candidates(name, region, side):
             frames.add("torso")
         return frames
     if region == "下肢":
+        if re.search("tibialis|fibularis|soleus|of foot|hallucis|digitorum|calcaneal tendon", n):
+            return {k + "_" + side for k in ("tibia", "calcn", "talus", "toes")}
         if re.search("gluteus|piriformis|gemellus|obturator|quadratus femoris", n):
             return {"pelvis", "femur_" + side}
         frames = {k + "_" + side for k in ("femur", "tibia", "calcn", "talus", "toes")}
@@ -97,6 +100,36 @@ def _source_bones(atlas):
     return {name: np.concatenate(parts) for name, parts in grouped.items()}
 
 
+def _binding_markers(atlas):
+    """Use the physical parent when a marker suffix disagrees with its side."""
+    positions = {}
+    parents = atlas.get("attachment_bones", [""] * len(atlas["attachment_keys"]))
+    for k, p, bone in zip(atlas["attachment_keys"], atlas["attachment_centers"], parents):
+        if bone.endswith((".r", ".l")):
+            side = bone[-1]
+            if (1 if side == "r" else -1) * p[2] < 0:
+                continue
+            k = k[:-1] + side
+        positions[k] = bone, p
+    # In this symmetric display atlas a few paired origins/insertions
+    # have a marker on just one side. Reflect only for the display skin.
+    for key, (bone, point) in tuple(positions.items()):
+        if key[:-1] not in ("Short head of biceps brachii.o", "Pectineus muscle.e",
+                            "Piriformis muscle.e", "Popliteus muscle.o"):
+            continue
+        if not bone.endswith((".r", ".l")):
+            continue
+        other = "l" if bone[-1] == "r" else "r"
+        peer = bone[:-1] + other
+        if peer in atlas["keys"] and key[:-1] + other not in positions:
+            positions[key[:-1] + other] = peer, point * np.array([1., 1., -1.])
+    return positions
+
+
+def _markers(atlas):
+    return {key: p for key, (_, p) in _binding_markers(atlas).items()}
+
+
 def _shoulder_weights(atlas, names, starts, weights, xyz, bones, allowed):
     """Locate each cross-shoulder attachment once in the unposed atlas.
 
@@ -109,7 +142,10 @@ def _shoulder_weights(atlas, names, starts, weights, xyz, bones, allowed):
     if "torso" not in bones:
         return []
     thorax = bones.index("torso")
-    markers = dict(zip(atlas["attachment_keys"], atlas["attachment_centers"]))
+    markers = _markers(atlas)
+    contacts = {(marker.rpartition(".")[0], parent[-1]): point
+                for marker, (parent, point) in _binding_markers(atlas).items()
+                if parent.startswith(("Clavicle.", "Scapula."))}
     bindings = []
     for side in ("r", "l"):
         linked = np.flatnonzero(atlas["keys"] == "Humerus." + side)
@@ -136,7 +172,7 @@ def _shoulder_weights(atlas, names, starts, weights, xyz, bones, allowed):
             p = xyz[part]
             if re.search("biceps brachii|long head of triceps|coracobrachialis|deltoid", name.lower()):
                 # Carry the arm belly with the humerus. Its proximal attachment
-                # follows the scapula/clavicle, which are fixed to this torso.
+                # follows the torso plus the optional shoulder girdle motion.
                 carrier, target = arm, thorax
                 origin = markers.get(name + ".o" + side)
                 if origin is None:
@@ -172,12 +208,264 @@ def _shoulder_weights(atlas, names, starts, weights, xyz, bones, allowed):
                 span = .48 if "Latissimus" in name else .42 if "pectoralis major" in name else .30
                 t = np.clip((distance - .035 * length) / (span * length), 0., 1.)
                 influence = (1 - t)**2 * (1 + 2*t)
+                # Scapular slips and the cuff have two independent contacts.
+                # The humeral support must fall to zero at the other end.
+                marker = contacts.get((name, side))
+                if marker is not None:
+                    other = np.argmin(np.linalg.norm(p - marker, axis=1))
+                    width = min(.3 * length, distance[other])
+                    if width > 1.e-6:
+                        influence *= _ramp(np.linalg.norm(p - p[other], axis=1) / width)
             # Keep the lumbar/pelvic and forearm contributions unchanged.
             combined = weights[part, carrier] + weights[part, target]
             weights[part, target] = combined * influence
             weights[part, carrier] = combined * (1 - influence)
             bindings.append((part, carrier, target, lo + anchor))
     return bindings
+
+
+def _ramp(t):
+    t = np.clip(t, 0., 1.)
+    return t * t * (3 - 2*t)
+
+
+def _thigh_weights(atlas, ids, weights, xyz, bones, src):
+    """Separate proximal and distal attachment zones of the thigh.
+
+    In deep flexion a nearest-bone field may alternate between pelvis, knee
+    and thigh across neighbouring triangles. A continuous progression from
+    the insertion along the same femur avoids these isolated rotations.
+    """
+    rows = []
+    marks = _markers(atlas)
+    counts = np.diff(atlas["vertex_bounds"][ids]).ravel()
+    pelvis = bones.index("pelvis")
+    for i, lo, hi in zip(ids, np.cumsum(counts) - counts, np.cumsum(counts)):
+        name, side = atlas["names_en"][i], atlas["sides"][i]
+        if atlas["regions"][i] != "下肢" or side not in ("r", "l"):
+            continue
+        n = name.lower()
+        if re.search("tibialis|fibularis|soleus|digitorum longus|hallucis longus", n):
+            tibia = "tibia_" + side
+            if tibia in bones:
+                shaft = src[tibia][:, 1]
+                blend = _ramp((xyz[lo:hi, 1] - shaft.min()) / (.22 * np.ptp(shaft)))
+                weights[lo:hi] *= 1 - blend[:, None]
+                weights[lo:hi, bones.index(tibia)] += blend
+            continue
+        extensor = "vastus" in n or "rectus femoris" in n
+        crosses = re.search("sartorius|gracilis|biceps femoris|semitendinosus|semimembranosus|iliotibial", n)
+        short = re.search("gluteus|piriformis|gemellus|obturator|quadratus femoris|pectineus|adductor (?!hallucis)", n)
+        calf = re.search("gastrocnemius|popliteus|plantaris", n)
+        if not (extensor or crosses or short or calf or "tensor fasciae" in n or "iliacus" in n):
+            continue
+        femur = "femur_" + side
+        knee = ("patella_" if extensor else "tibia_") + side
+        if femur not in bones or knee not in bones or "tibia_" + side not in bones:
+            continue
+        f, k = bones.index(femur), bones.index(knee)
+        shaft = src[femur][:, 1]
+        length = np.ptp(shaft)
+        if length < 1e-6:
+            continue
+        part = slice(lo, hi)
+        p = xyz[part]
+        w = weights[part]
+        if "iliacus" in n:
+            insertion = marks.get("Iliopsoas muscle.e" + side, p[np.argmin(p[:, 1])])
+            anchor = np.argmin(np.linalg.norm(p - insertion, axis=1))
+            w[:] = 0.
+            w[:, pelvis] = _ramp((p[:, 1] - p[anchor, 1]) / (.42 * length))
+            w[:, f] = 1 - w[:, pelvis]
+            continue
+        w[:] = 0
+        if calf:
+            origin = marks.get(name + ".o" + side, p[np.argmax(p[:, 1])])
+            anchor = np.argmin(np.linalg.norm(p - origin, axis=1))
+            span = .16 if "popliteus" in n else .32
+            w[:, k] = _ramp((p[anchor, 1] - p[:, 1]) / (span * length))
+            w[:, f] = 1 - w[:, k]
+            if "plantaris" in n and "calcn_" + side in bones:
+                heel = bones.index("calcn_" + side)
+                w[:, heel] = 1 - _ramp((p[:, 1] - src["calcn_" + side][:, 1].mean()) / (.2 * length))
+                w[:, k] -= w[:, heel]
+            rows.append((part, k, f, lo + anchor))
+            continue
+        if extensor:
+            contact = marks.get("Quadriceps femoris muscle.e" + side, src[knee].mean(0))
+            anchor = np.argmin(np.linalg.norm(p - contact, axis=1))
+            w[:, k] = 1 - _ramp((p[:, 1] - contact[1]) / (.36 * length))
+            rows.append((part, f, k, lo + anchor))
+        elif crosses:
+            contact = shaft.min() - .025 * length
+            w[:, k] = 1 - _ramp((p[:, 1] - contact) / (.29 * length))
+        if "vastus" not in n and "short head" not in n:
+            origin = marks.get(name + ".o" + side)
+            anchor = (np.argmax(p[:, 1]) if origin is None else
+                      np.argmin(np.linalg.norm(p - origin, axis=1)))
+            if short:
+                insertion = marks.get(name + ".e" + side)
+                if insertion is None and "adductor" in n:
+                    insertion = p[np.argmin(p[:, 1])]
+                if insertion is None:
+                    # Trochanteric attachments need a lateral component,
+                    # including the short, nearly horizontal rotators.
+                    insertion = marks.get("Trochanteric insertion.e" + side, p[np.argmin(p[:, 1])])
+                axis = insertion - p[anchor]
+                width = max(np.linalg.norm(axis), .12 * length)
+                t = (p - p[anchor]) @ axis / width**2
+                if re.search("adductor|quadratus femoris|pectineus", n):
+                    rows.append((part, f, pelvis, lo + anchor))
+            else:
+                # Anterior and lateral sheets wrap over the flexing hip.
+                # Let them rotate across it. Translating their upper ends
+                # alone folds the sheet at the greater trochanter.
+                span = .63 if "sartorius" in n else .52 if "tensor fasciae" in n else .43
+                t = (p[anchor, 1] - p[:, 1]) / (span * length)
+                if not re.search("iliotibial|sartorius|tensor fasciae", n):
+                    rows.append((part, f, pelvis, lo + anchor))
+            w[:, pelvis] = (1 - _ramp(t)) * (1 - w[:, k])
+        w[:, f] = np.maximum(1 - w[:, pelvis] - w[:, k], 0)
+        if extensor:
+            # Some quadriceps meshes include the continuation of the
+            # patellar ligament well below the patella.
+            tibia = bones.index("tibia_" + side)
+            end = marks.get("Patellar ligament.e" + side, p[np.argmin(p[:, 1])])
+            distal = np.argmin(np.linalg.norm(p - end, axis=1))
+            w[:, tibia] = w[:, k] * (1 - _ramp((p[:, 1] - end[1]) / (.14 * length)))
+            w[:, k] -= w[:, tibia]
+            rows.append((part, f, tibia, lo + distal))
+    return rows
+
+
+def _forearm_weights(atlas, ids, weights, xyz, bones, src):
+    """Transfer proximal flexor/extensor tendons to the epicondyles."""
+    rows = []
+    marks = _markers(atlas)
+    counts = np.diff(atlas["vertex_bounds"][ids]).ravel()
+    for i, lo, hi in zip(ids, np.cumsum(counts) - counts, np.cumsum(counts)):
+        name, side = atlas["names_en"][i], atlas["sides"][i]
+        if "triceps brachii" in name or name == "Anconeus muscle":
+            arm, forearm = "humerus_" + side, "ulna_" + side
+            if arm not in bones or forearm not in bones:
+                continue
+            part = slice(lo, hi)
+            p = xyz[part]
+            h, u = bones.index(arm), bones.index(forearm)
+            width = np.ptp(src[arm][:, 1])
+            if name == "Anconeus muscle":
+                origin = marks.get(name + ".o" + side)
+                if origin is None:
+                    continue
+                anchor = np.argmin(np.linalg.norm(p - origin, axis=1))
+                weights[part] = 0.
+                weights[part, u] = _ramp((p[anchor, 1] - p[:, 1]) / (.19 * width))
+                weights[part, h] = 1 - weights[part, u]
+                rows.append((part, u, h, lo + anchor))
+            else:
+                tip = marks.get("Triceps brachii muscle.e" + side)
+                if tip is None:
+                    continue
+                # Keep the long head's independent scapular attachment.
+                total = weights[part, h] + weights[part, u]
+                w = _ramp((p[:, 1] - tip[1]) / (.28 * width))
+                weights[part, h] = total * w
+                weights[part, u] = total * (1 - w)
+            continue
+        if name not in ("Extensor carpi radialis longus", "Extensor carpi radialis brevis",
+                        "Extensor digitorum", "Extensor digiti minimi", "Flexor carpi radialis",
+                        "Brachioradialis muscle"):
+            continue
+        humerus, radius, hand = (body + "_" + side for body in ("humerus", "radius", "hand"))
+        if not {humerus, radius, hand} <= set(bones):
+            continue
+        common = ("Common flexor tendon" if "Flexor" in name else "Common extensor tendon")
+        origin = marks.get(name + ".o" + side, marks.get(common + ".o" + side))
+        if origin is None:
+            continue
+        part = slice(lo, hi)
+        p = xyz[part]
+        h, r, d = (bones.index(b) for b in (humerus, radius, hand))
+        shaft = src[radius][:, 1]
+        length = np.ptp(shaft)
+        if length < 1e-6:
+            continue
+        anchor = np.argmin(np.linalg.norm(p - origin, axis=1))
+        w = weights[part]
+        w[:] = 0
+        w[:, h] = 1 - _ramp((p[anchor, 1] - p[:, 1]) / (.48 * length))
+        if "Brachioradialis" not in name:
+            w[:, d] = 1 - _ramp((p[:, 1] - shaft.min() + .08 * length) / (.25 * length))
+        w[:, r] = np.maximum(1 - w[:, h] - w[:, d], 0.)
+        rows.append((part, r, h, lo + anchor))
+    return rows
+
+
+@dataclass
+class _Girdle:
+    """Additional thorax-relative display motion, independent of DQ skinning."""
+    deltas: dict
+    bindings: tuple
+
+    @classmethod
+    def prepare(cls, tracks, atlas, ids, xyz, fitted, weights, rows):
+        from .lab_shoulder import shoulder_moves, shoulder_neutral
+
+        if "rig_neutral" not in tracks:
+            return None
+        bones = list(tracks["rig_names"])
+        torso = bones.index("torso")
+        rest = shoulder_neutral(tracks)
+        deltas = {key: (move - tracks["rig_moves"][:, torso]).astype("f4")
+                  for key, move in shoulder_moves(tracks).items()}
+        if not deltas:
+            return None
+        parts = {part.start: (carrier, target) for part, carrier, target, _ in rows}
+        contacts = {}
+        for marker, (parent, point) in _binding_markers(atlas).items():
+            if not parent.startswith(("Scapula.", "Clavicle.")):
+                continue
+            key = parent.lower().replace(".", "_")
+            if key not in rest or point[2] * (1 if key.endswith("r") else -1) < 0:
+                continue
+            name = marker.rpartition(".")[0]
+            if name == "Pectoralis major muscle":
+                name = "Clavicular head of pectoralis major muscle"
+            contacts[name + "." + parent[-1]] = (key, point)
+        counts = np.diff(atlas["vertex_bounds"][ids]).ravel()
+        bindings = []
+        for i, lo, hi in zip(ids, np.cumsum(counts) - counts, np.cumsum(counts)):
+            contact = contacts.get(atlas["keys"][i])
+            if contact is None:
+                continue
+            key, point = contact
+            part = slice(lo, hi)
+            local = xyz[part]
+            distance = np.linalg.norm(local - point, axis=1)
+            if distance.min() > .025:
+                continue
+            if lo in parts and parts[lo][1] == torso:
+                influence = weights[part, torso]
+            elif lo in parts and re.search("spinatus|scapularis|Teres", atlas["names_en"][i]):
+                influence = 1 - weights[part, parts[lo][1]]
+            else:
+                # The latissimus and clavicular pectoral slip also converge
+                # on the humerus. Never displace their humeral insertions.
+                width = np.clip(np.ptp(distance), .05, .15)
+                influence = 1 - _ramp((distance - distance.min()) / width)
+                if lo in parts:
+                    influence *= 1 - weights[part, parts[lo][1]]
+            influence = influence[:, None].astype("f4")
+            matrix = rest[key]
+            fit = local @ matrix[:, :3].T + matrix[:, 3]
+            fitted[part] += (fit - fitted[part]) * influence
+            bindings.append((part, key, influence))
+        return cls(deltas, tuple(bindings))
+
+    def apply(self, index, neutral, points):
+        for part, key, influence in self.bindings:
+            delta = self.deltas[key][index]
+            points[part] += influence * (neutral[part] @ delta[:, :3].T + delta[:, 3])
 
 
 @dataclass
@@ -188,13 +476,16 @@ class _ShoulderMotion:
     incidence: object
 
     @classmethod
-    def prepare(cls, rows, weights, fitted, faces):
+    def prepare(cls, rows, weights, fitted, faces, girdle=None):
         """Separate rigid carrier motion from local attachment displacement."""
         from scipy.sparse import csr_matrix
 
         if not rows:
             return None
         active = np.zeros(len(fitted), bool)
+        if girdle is not None:
+            for part, _, _ in girdle.bindings:
+                active[part] = True
         bindings = []
         for part, carrier, target, anchor in rows:
             influence = weights[part, target].copy()
@@ -212,17 +503,27 @@ class _ShoulderMotion:
         local = np.searchsorted(vertices, triangles.ravel())
         incidence = csr_matrix((np.ones(len(local), np.float32), (local, np.repeat(np.arange(len(triangles)), 3))),
                                shape=(len(vertices), len(triangles)))
-        return cls(tuple(bindings), vertices, triangles, incidence)
+        return cls(tuple(bindings), vertices, np.ascontiguousarray(triangles.T, dtype=np.intp), incidence)
 
     def apply(self, moves, points, normals):
         for part, carrier, target, anchor, influence in self.bindings:
             shift = (moves[target] - moves[carrier]) @ anchor
             points[part] += influence * shift
-        a, b, c = points[self.triangles].transpose(1, 0, 2)
-        area = self.incidence @ np.cross(b - a, c - a)
-        norm = np.linalg.norm(area, axis=1)
-        valid = norm > 1e-12
-        normals[self.vertices[valid]] = area[valid] / norm[valid, None]
+        # Gather one scalar component at a time to avoid a large strided
+        # (faces, 3, 3) temporary for the triangle cross products.
+        def edges(column):
+            a, b, c = np.take(column, self.triangles)
+            return b - a, c - a
+        x, u = edges(points[:, 0])
+        y, v = edges(points[:, 1])
+        z, w = edges(points[:, 2])
+        area = self.incidence @ np.column_stack((y*w - z*v, z*u - x*w, x*v - y*u))
+        norm = np.sqrt(np.einsum("ij,ij->i", area, area))
+        flat = norm <= 1.e-12
+        if flat.any():
+            area[flat] = normals[self.vertices[flat]]
+            norm[flat] = 1.
+        normals[self.vertices] = area / norm[:, None]
 
 
 def _attachment_weights(atlas, ids, weights, xyz, bones, allowed, *, shared_insertions=False):
@@ -317,13 +618,107 @@ def _fit(points, target, body):
     return matrix, center - matrix @ source
 
 
-def _thoracic_relief(xyz, reference, target):
-    """Transfer local rib-cage support. A single bounding box misses the lower costal margin."""
-    from scipy.ndimage import gaussian_filter, map_coordinates
+def _shared_frames(tracks):
+    """Reuse the fitted articular centres when the detailed skeleton is available."""
+    if "bone_joint_centers" not in tracks or "bone_joint_names" not in tracks:
+        return {}
+    from .lab_bone_atlas import _registrations
+    try:
+        return {body: (key, fit) for key, (body, fit) in _registrations(tracks).items()}
+    except (KeyError, ValueError, TypeError, OSError, EOFError, BadZipFile, IndexError, np.linalg.LinAlgError):
+        return {}
+
+
+def _rib_cage(atlas):
+    ids = [i for i in np.flatnonzero(atlas["kinds"] == "bone")
+           if atlas["names_en"][i].endswith(("rib", "sternum", "Scapula", "Clavicle", "Xiphoid process"))]
+    return np.concatenate([atlas["vertices"][slice(*atlas["vertex_bounds"][i])] for i in ids])
+
+
+class _NeutralFit:
+    """The same neutral-space mapping for an attachment and its parent mesh."""
+    def __init__(self, tracks, atlas, src):
+        from .lab_shoulder import shoulder_neutral
+        self.tracks = tracks
+        self.shared = _shared_frames(tracks)
+        self.shoulder = shoulder_neutral(tracks) if "rig_neutral" in tracks else {}
+        self.source = {**src, "torso": _rib_cage(atlas)}
+        self.bounds = dict(zip(tracks["rig_names"], tracks["rig_bounds"]))
+        self.chest = tracks.get("rig_chest", ())
+        self.parents = {atlas["keys"][i]: _frame(atlas["names_en"][i], atlas["sides"][i])
+                        for i in np.flatnonzero(atlas["kinds"] == "bone")}
+        for parent in atlas["attachment_bones"]:
+            if parent.startswith("Costal cartilage of "):
+                self.parents[parent] = "torso"
+        self.fits = {}
+        self.relief = None
+
+    def segment(self, body, xyz, normal):
+        if body in self.shared:
+            from .lab_bone_atlas import _fit_surface
+            key, fit = self.shared[body]
+            points, _, axes = _fit_surface(key, (xyz, None, normal), fit, model=self.tracks)
+            return points, axes
+        if body not in self.fits:
+            self.fits[body] = _fit(self.source[body], self.bounds[body], body)
+        mat, offset = self.fits[body]
+        points = xyz @ mat.T + offset
+        if body == "torso":
+            if self.relief is None:
+                self.relief = _rib_support(self.source[body] @ mat.T + offset, self.chest)
+            if self.relief:
+                _thoracic_relief(points, *self.relief)
+        return points, normal @ np.linalg.inv(mat)
+
+    def __call__(self, bone, xyz):
+        xyz = np.asarray(xyz, dtype=float)
+        if xyz.ndim not in (1, 2) or xyz.shape[-1] != 3:
+            raise ValueError("附着点必须为三维坐标。")
+        if not xyz.size:
+            return xyz.copy()
+        key = bone.lower().replace(".", "_")
+        if key in self.shoulder:
+            fit = self.shoulder[key]
+            return xyz @ fit[:, :3].T + fit[:, 3]
+        points = xyz.reshape(-1, 3)
+        mapped, _ = self.segment(self.parents[bone], points, np.zeros_like(points))
+        return mapped.reshape(xyz.shape)
+
+    def abdominal_wall(self, names, counts, xyz, normal, fitted, directions):
+        # A broad sheet spans the iliac crest and the costal margin. Its
+        # neutral outline cannot be set by the nearest individual vertebra.
+        wall = np.isin(names, ("Rectus abdominis muscle", "External abdominal oblique muscle",
+                               "Internal abdominal oblique muscle", "Transversus abdominis muscle"))
+        idx = np.flatnonzero(np.repeat(wall, counts))
+        if not len(idx):
+            return
+        pelvis, ribs = self.source["pelvis"], self.source["torso"]
+        lo = pelvis[:, 1].max() - .2 * np.ptp(pelvis[:, 1])
+        hi = ribs[:, 1].min() + .2 * np.ptp(ribs[:, 1])
+        t = _ramp((xyz[idx, 1:2] - lo) / (hi - lo))
+        p, v = self.segment("pelvis", xyz[idx], normal[idx])
+        q, u = self.segment("torso", xyz[idx], normal[idx])
+        fitted[idx] = p + t * (q - p)
+        directions[idx] = v + t * (u - v)
+
+
+def make_fitter(tracks, atlas=None):
+    """Return fit(atlas_bone_key, xyz) mapping metre coordinates to neutral ground."""
+    if atlas is None:
+        with np.load(ATLAS, allow_pickle=False) as package:
+            atlas = dict(package)
+    return _NeutralFit(tracks, atlas, _source_bones(atlas))
+
+
+def _rib_support(reference, target):
+    """Construct the costal margin once for all muscles and attachments."""
+    from scipy.ndimage import gaussian_filter
     if not len(target):
-        return
+        return ()
     low, high = target[:, 1].min(), target[:, 1].max()
     span = high - low
+    if not span > 0.:
+        return ()
     center = (target.min(0) + target.max(0))[[0, 2]] * .5
     angles = np.arange(64) * np.pi / 32
     axes = np.stack((np.cos(angles), np.sin(angles)))
@@ -340,7 +735,13 @@ def _thoracic_relief(xyz, reference, target):
 
     src, dst = support(reference), support(target)
     if src is None or dst is None:
-        return
+        return ()
+    return low, span, center, src, dst
+
+
+def _thoracic_relief(xyz, low, span, center, src, dst):
+    """Transfer local rib-cage support. A single bounding box misses the lower costal margin."""
+    from scipy.ndimage import map_coordinates
     rel = xyz[:, [0, 2]] - center
     radius = np.linalg.norm(rel, axis=1)
     y = (xyz[:, 1] - low) / span
@@ -434,9 +835,12 @@ class Skin:
     faces: np.ndarray
     tendon: np.ndarray
     shoulders: _ShoulderMotion | None = None
+    girdle: _Girdle | None = None
 
-    def pose(self, index):
+    def pose(self, index, shoulder=True):
         points, normals = _pose(self.weights @ self.transforms[index], self.neutral, self.directions)
+        if shoulder and self.girdle is not None:
+            self.girdle.apply(index, self.neutral, points)
         if self.shoulders is not None:
             self.shoulders.apply(self.tracks["rig_moves"][index], points, normals)
         return points, normals
@@ -495,22 +899,23 @@ def register(tracks, stop, path=ATLAS):
     for _ in range(5):
         weights = .55 * weights + .45 * (adj @ weights)
     rows = _attachment_weights(atlas, ids, weights, xyz, bones, allowed, shared_insertions=True)
+    rows.extend(_thigh_weights(atlas, ids, weights, xyz, bones, src))
+    rows.extend(_forearm_weights(atlas, ids, weights, xyz, bones, src))
     fitted = np.zeros_like(xyz)
     directions = np.zeros_like(normal)
-    cage = [i for i in np.flatnonzero(atlas["kinds"] == "bone")
-            if atlas["names_en"][i].endswith(("rib", "sternum", "Scapula", "Clavicle", "Xiphoid process"))]
-    src["torso"] = np.concatenate([atlas["vertices"][slice(*atlas["vertex_bounds"][i])] for i in cage])
+    fit = _NeutralFit(tracks, atlas, src)
     for j, body in enumerate(bones):
-        mat, offset = _fit(src[body], tracks["rig_bounds"][j], body)
         idx = np.flatnonzero(weights[:, j])
+        if not len(idx):
+            continue
         w = weights[idx, j, None]
-        points = xyz[idx] @ mat.T + offset
-        if body == "torso":
-            _thoracic_relief(points, src[body] @ mat.T + offset, tracks.get("rig_chest", ()))
+        points, axes = fit.segment(body, xyz[idx], normal[idx])
         fitted[idx] += points * w
-        directions[idx] += (normal[idx] @ np.linalg.inv(mat)) * w
+        directions[idx] += axes * w
+    fit.abdominal_wall(atlas["names_en"][ids], np.diff(starts).ravel(), xyz, normal, fitted, directions)
     directions /= np.maximum(np.linalg.norm(directions, axis=1, keepdims=True), 1e-8)
     transforms = _quaternions(tracks["rig_moves"], bones)
-    shoulders = _ShoulderMotion.prepare(rows, weights, fitted, faces)
+    girdle = _Girdle.prepare(tracks, atlas, ids, xyz, fitted, weights, rows)
+    shoulders = _ShoulderMotion.prepare(rows, weights, fitted, faces, girdle)
     return Skin(atlas, tracks, _operators(weights), transforms, directions, fitted, owners, faces,
-                atlas["face_tendon"][face_ids], shoulders)
+                atlas["face_tendon"][face_ids], shoulders, girdle)

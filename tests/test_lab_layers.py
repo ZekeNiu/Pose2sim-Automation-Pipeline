@@ -151,7 +151,9 @@ def test_layer_panel_is_limited_to_structure_selection_and_display(picker):
 
 def test_color_mode_uses_neutral_by_default_when_available(picker):
     assert picker.muscles and picker.color_mode == "neutral"
-    assert set(picker.colors) == {"neutral", "natural"}
+    assert set(picker.colors) == {"neutral", "natural", "rate"}
+    picker.colors["rate"].click()
+    assert picker.color_mode == "rate" and not picker.colors["neutral"].isChecked()
     picker.switches["muscles"].click()
     assert not picker.muscles and not picker.switches["bellies"].isEnabled()
     picker.switches["muscles"].click()

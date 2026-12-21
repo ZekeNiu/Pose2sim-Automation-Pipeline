@@ -41,6 +41,8 @@ https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose
 
 解剖图谱由 Z-Anatomy 和 BodyParts3D 改作，图谱采用 CC BY-SA 4.0。
 作者、原作、改动和许可见 pose2sim_pipeline_gui/atlas/NOTICE.md。
+解剖学习资料摘录和翻译自中英文维基百科及 Z-Anatomy。作者、固定版本和
+许可见 pose2sim_pipeline_gui/atlas/learning_NOTICE.md。
 https://creativecommons.org/licenses/by-sa/4.0/
 
 本地安装包未随附第三方项目的完整源码。对外发布前请逐项落实对应版本的

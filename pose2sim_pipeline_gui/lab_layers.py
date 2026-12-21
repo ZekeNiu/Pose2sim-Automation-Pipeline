@@ -69,9 +69,18 @@ class LayerPicker(QWidget):
             self.switches[attr] = switch
             setattr(self, attr, on)
 
+        self.high_res = btn("精细骨骼", None)
+        self.shoulder = btn("肩带随动", None)
+        self.shoulder.setToolTip("让肩胛骨和锁骨随手臂运动")
+        for switch in (self.high_res, self.shoulder):
+            switch.setStyleSheet(_LAYER_BUTTON)
+            switch.setCheckable(True)
+            switch.toggled.connect(self._bone_changed)
+        self.bone_row = box((self.high_res, 1), (self.shoulder, 1), gap=4)
+        self.set_bone_options(False, False)
         self.color_mode = "neutral"
         self.colors = {}
-        for key, title in (("natural", "自然色"), ("neutral", "相对中立位")):
+        for key, title in (("natural", "自然色"), ("neutral", "相对中立位"), ("rate", "伸缩方向")):
             switch = btn(title, lambda mode=key: self._color(mode))
             switch.setCheckable(True)
             switch.setAutoExclusive(True)
@@ -126,7 +135,8 @@ class LayerPicker(QWidget):
         layout.setContentsMargins(5, 4, 5, 2)
         layout.setSpacing(5)
         layout.addWidget(box(*[(self.switches[k], 1) for k in ("bones", "joints", "muscles", "bellies", "tendons")], gap=4))
-        layout.addWidget(box((self.colors["natural"], 2), (self.colors["neutral"], 3), gap=4))
+        layout.addWidget(self.bone_row)
+        layout.addWidget(box((self.colors["natural"], 3), (self.colors["neutral"], 5), (self.colors["rate"], 4), gap=3))
         layout.addWidget(box((self.region, 6), (self.side, 5), (self.layer, 5), gap=4))
         layout.addWidget(self.search)
         layout.addWidget(box(self.count, None, self.all_btn, self.clear_btn, self.only_btn, gap=2))
@@ -142,7 +152,6 @@ class LayerPicker(QWidget):
         self._items.clear()
         self._tracks.clear()
         self._pressed_item = None
-        self.joints_touched = False
         self.switches["joints"].setToolTip("显示全部关节，当前关节保持高亮")
         for field, (_, on) in _DEFAULTS.items():
             self._set_switch(field, on)
@@ -174,6 +183,18 @@ class LayerPicker(QWidget):
         self.colors[self.color_mode].setChecked(True)
         self._all()
 
+    def set_bone_options(self, available, moving):
+        self.bone_row.setVisible(available)
+        self.shoulder.setVisible(moving)
+        with QSignalBlocker(self.high_res), QSignalBlocker(self.shoulder):
+            self.high_res.setChecked(available)
+            self.shoulder.setChecked(moving)
+            self.shoulder.setEnabled(available and moving)
+
+    def _bone_changed(self):
+        self.shoulder.setEnabled(self.high_res.isChecked())
+        self.changed.emit()
+
     def _set_switch(self, field, on):
         with QSignalBlocker(self.switches[field]):
             self.switches[field].setChecked(on)
@@ -182,7 +203,6 @@ class LayerPicker(QWidget):
     def _switch(self, field, value):
         setattr(self, field, value)
         if field == "joints":
-            self.joints_touched = True
             self.switches[field].setToolTip("隐藏关节" if value else "显示全部关节")
         if field == "muscles":
             for key in ("bellies", "tendons"):
@@ -368,11 +388,13 @@ class _LengthLegend(QWidget):
         self.entries = []
         self.hide()
 
-    def place(self, width, height):
+    def place(self, width, height, mode="neutral"):
         from .lab_muscle_colors import LONG, SHORT
 
         metrics = self.fontMetrics()
-        items = ((LONG, "较长"), (SHORT, "较短"))
+        moving = mode == "rate"
+        self.setAccessibleName("肌肉正在伸长或缩短" if moving else "相对中立位的肌肉长度")
+        items = ((LONG, "正在伸长"), (SHORT, "正在缩短")) if moving else ((LONG, "较长"), (SHORT, "较短"))
         sizes = [metrics.horizontalAdvance(text) + 15 for _, text in items]
         step = max(19, metrics.height() + 3)
         self.entries.clear()
@@ -410,6 +432,7 @@ class LayerOverlay(QWidget):
     """An anchored launcher and a non-modal in-window panel. Never reparent the GL widget."""
 
     openRequested = Signal()
+    panelOpened = Signal()
     insetsChanged = Signal(int, int)
 
     def __init__(self, parent, picker=None):
@@ -428,6 +451,14 @@ class LayerOverlay(QWidget):
                          font-size:12px; padding:1px 4px; min-height:18px}
             QPushButton:hover, QPushButton:focus {background:#ebebe7; border-color:#99998e}
         """)
+        self.learn = btn("", None, "book")
+        self.learn.setParent(self)
+        self.learn.setIconSize(QSize(18, 18))
+        self.learn.setAccessibleName("解剖学习")
+        self.learn.setToolTip("解剖学习")
+        self.learn.setCheckable(True)
+        self.learn.setStyleSheet(self.button.styleSheet() +
+                                "QPushButton:checked {background:#dceee8; border-color:#618a7a}")
         self.panel = QFrame(self)
         self.panel.setObjectName("layerPanel")
         self.panel.setStyleSheet("#layerPanel {background:white; border:1px solid #dbdbd4; border-radius:12px}")
@@ -446,7 +477,7 @@ class LayerOverlay(QWidget):
         self.body.setWidgetResizable(True)
         self.body.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.body.setWidget(self.picker)
-        self.picker.setMinimumHeight(296)
+        self.picker.setMinimumHeight(322)
         self.body.setMinimumSize(0, 0)
         self.body.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         layout = QVBoxLayout(self.panel)
@@ -470,6 +501,7 @@ class LayerOverlay(QWidget):
     def set_loading(self, loading: bool):
         self._loading = bool(loading)
         self.button.setEnabled(not loading)
+        self.learn.setEnabled(not loading)
         if loading:
             self.close_panel()
             self._pulse()
@@ -489,10 +521,11 @@ class LayerOverlay(QWidget):
 
     def _place(self):
         tile = self.parentWidget()
-        width = 100 if self._loading else 32
+        width = 136 if self._loading else 68
         # Leave the header's 24-pixel close button and a 6-pixel gap clear.
         self.setGeometry(max(0, tile.width() - width - 30), 0, width, 26)
-        self.button.setGeometry(self.rect())
+        self.learn.setGeometry(0, 0, 32, 26)
+        self.button.setGeometry(36, 0, width - 36, 26)
         if self.panel.isHidden():
             self._inset_right = 0
             self._place_legend()
@@ -517,16 +550,17 @@ class LayerOverlay(QWidget):
     def _place_legend(self):
         p = self.picker
         if not (self.isVisible() and not self._loading and p.muscles and p.bellies
-                and p.selected and p.color_mode == "neutral"):
+                and p.selected and p.color_mode in ("neutral", "rate")):
             self.legend.hide()
             self.insetsChanged.emit(self._inset_right, 0)
             return
         tile = self.parentWidget()
         width = tile.width() - self._inset_right - 16
-        self.legend.place(width, tile.height())
+        self.legend.place(width, tile.height(), p.color_mode)
         self.insetsChanged.emit(self._inset_right, 0 if self.legend.isHidden() else self.legend.height()+6)
 
     def open_panel(self):
+        self.panelOpened.emit()
         if self._loading or self.isHidden():
             return
         # Use the current host so a short tile can still show the controls.

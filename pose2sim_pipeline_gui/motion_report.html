@@ -166,7 +166,7 @@ button,select{appearance:none;border:0;padding:0;background:none}h2{break-after:
 </style></head>
 <body><main>
 <header><div class="brand"><img alt="" width="29" height="29" src="data:image/png;base64,@@LOGO@@">MotionLab</div>
-<nav><a href="#overview">运动概览</a><a id="forceLink" href="#force" hidden>受力估算</a><a id="muscleLink" href="#muscles" hidden>肌长</a><a id="spaceLink" href="#space">空间运动</a><a href="#details">指标明细</a><a href="#quality">数据质量</a><a id="videoLink" href="#media">录像</a></nav>
+<nav><a href="#overview">运动概览</a><a id="forceLink" href="#force" hidden>受力估算</a><a id="muscleLink" href="#muscles" hidden>肌肉长度</a><a id="spaceLink" href="#space">空间运动</a><a href="#details">指标明细</a><a href="#quality">数据质量</a><a id="videoLink" href="#media">录像</a></nav>
 <button class="dark" id="print">打印 / PDF</button></header>
 <div class="row title"><div><h1>运动学报告</h1><p class="muted source">@@PROJECT@@　/　<span id="source"></span></p></div>
 <select aria-label="运动文件" id="subject-select"></select></div>
@@ -229,12 +229,12 @@ button,select{appearance:none;border:0;padding:0;background:none}h2{break-after:
  <div id="musclePanel">
   <div class="row"><h2 id="muscleName"></h2><div class="row">
    <label id="muscleCompareLabel"><input id="muscleCompare" type="checkbox" checked> 双侧对照</label>
-   <select id="muscleMode" aria-label="肌长显示方式"><option value="natural">长度 mm</option><option value="neutral">相对中立位 %</option></select>
+   <select id="muscleMode" aria-label="肌肉长度显示方式"><option value="natural">长度 mm</option><option value="neutral">相对中立位 %</option></select>
   </div></div>
   <p id="muscleRef" class="muted"></p>
   <div id="muscleValues" class="row"></div>
   <svg id="muscleChart" role="img" aria-label="肌肉分束长度时间曲线"></svg>
-  <input id="muscleTime" type="range" min="0" step="1" aria-label="肌长采样时刻">
+  <input id="muscleTime" type="range" min="0" step="1" aria-label="肌肉长度采样时刻">
   <div id="muscleEvents"></div>
  </div>
 </section>

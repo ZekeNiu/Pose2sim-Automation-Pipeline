@@ -135,7 +135,7 @@ class Results(QWidget):
         self.axes = {}
         self.trial = None
         self.panels = QStackedWidget()
-        view, self.buttons = tabs(["运动概览", "空间运动", "指标明细", "数据质量", "受力估算", "肌长"], self.set_view)
+        view, self.buttons = tabs(["运动概览", "空间运动", "指标明细", "数据质量", "受力估算", "肌肉长度"], self.set_view)
         self.buttons[4].hide()
         self.buttons[5].hide()
         self.buttons[5].setToolTip("查看肌肉各分束的长度和相对中立位变化，打开后可随报告导出")

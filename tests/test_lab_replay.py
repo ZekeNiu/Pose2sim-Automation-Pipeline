@@ -70,6 +70,7 @@ def test_axis_labels_have_clearance_on_asymmetric_ranges():
         labels = scale_ticks(lo, hi, 55)
         assert min(np.diff(labels)) * 55 / (hi - lo) >= 20
     assert scale_ticks(-5, 8, 110) == (-5, 0, 8)
+    assert scale_ticks(-5, 8, 16) == (-5, 8)
 
 
 def test_orbit_rigidly_rotates_every_bone_without_changing_pose():

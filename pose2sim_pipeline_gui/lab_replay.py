@@ -118,6 +118,7 @@ def matching_indices(times, track, stop):
 def recording(path, stop):
     path = Path(path).resolve()
     if path.suffix.lower() == ".mot":
+        from .lab_bone_atlas import register
         from .lab_metrics import mot_series
 
         source = model_identity(path)
@@ -129,6 +130,11 @@ def recording(path, stop):
             raise ValueError("运动文件已变化，请重新载入。")
         data["source"] = source
         catalog, history = mot_series(mot, data)
+        # Register while this recording is still on the loading worker. This
+        # also caches an unsupported-model result for the Qt drawing thread.
+        data["_bone_display"] = register(data)
+        if stop.is_set():
+            return
         track = path.parent.parent / "pose-3d" / (path.stem + ".trc")
         try:
             indices = matching_indices(data["times"], track, stop)

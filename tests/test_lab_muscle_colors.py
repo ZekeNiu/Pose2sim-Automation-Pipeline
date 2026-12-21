@@ -12,6 +12,26 @@ def _rgb(hex_code):
     return np.array(list(bytes.fromhex(hex_code[1:]))) / 255
 
 
+def test_surface_pigments_never_modify_original_or_reported_measurements():
+    skin = _skin()
+    skin.atlas["keys"] = np.array(["Gluteus medius muscle.r", "Pectoralis minor muscle.l"])
+    skin.tracks["times"] = np.array([0., .01])
+    snapshot = {k: v.copy() for k, v in skin.tracks.items() if isinstance(v, np.ndarray)}
+    display = {name: (True, np.array([100., 120., 90.])) for name in skin.atlas["keys"]}
+    colors = MuscleColors(skin, display=display)
+    baseline = colors.colors(0)
+    np.testing.assert_allclose(baseline[9], NATURAL_RGB)
+    colors.shoulder_active = True
+    np.testing.assert_allclose(colors.colors(0)[9], _rgb(LONG))
+    np.testing.assert_allclose(colors.colors(0, "rate")[9], _rgb(SHORT))
+    np.testing.assert_allclose(colors.colors(0)[:9], baseline[:9])
+    np.testing.assert_allclose(colors.colors(0)[12:], np.broadcast_to(NATURAL_RGB, (3, 3)))
+    with pytest.raises(KeyError):
+        colors.series("Pectoralis minor muscle.l")
+    for name, value in snapshot.items():
+        np.testing.assert_array_equal(skin.tracks[name], value)
+
+
 def _skin():
     # Intentionally store the posterior path before the other two.
     paths = [np.array([[x, 1., 0.], [x, 0., 0.]]) for x in (-1, 1, 0)]
@@ -30,6 +50,45 @@ def _skin():
         tendon=np.array([False, False, False, False, True]),
         atlas=dict(keys=np.array(["Gluteus medius muscle.r", "Brachialis muscle.l"])),
     )
+
+
+def test_length_and_motion_have_independent_signs_and_do_not_bridge_gaps():
+    from pose2sim_pipeline_gui.lab_muscle_colors import length_velocity
+    skin = _skin()
+    skin.tracks["times"] = np.array([.1, .11])
+    c = MuscleColors(skin)
+    assert c.series("glmed1_r", "neutral")[0] < 0 < c.series("glmed1_r", "rate")[0]
+    assert c.colors(0, "rate")[0, 2] > c.colors(0, "rate")[0, 0]
+    assert c.colors(0, "neutral")[0, 2] < c.colors(0, "neutral")[0, 0]
+    t = np.array([0., .01, .03, .8, .81, .83, 1.9])
+    raw = np.array([100 + t*t, 200 - 10*t])
+    raw[1, 1] = np.nan
+    v = length_velocity(t, raw)
+    assert v[0, 1] == pytest.approx(.02)
+    np.testing.assert_allclose(v[0, [2, 3]], [.04, 1.61])
+    assert np.isnan(v[1, :3]).all() and np.isnan(v[:, -1]).all()
+    np.testing.assert_allclose(v[1, 3:6], -10.)
+
+
+def test_velocity_plot_leaves_gap_between_valid_one_sided_slopes():
+    from pose2sim_pipeline_gui.lab_anatomy_view import AnatomyView
+    from pose2sim_pipeline_gui.lab_muscle_colors import length_velocity
+
+    times = np.array([0., .2, .5, .7])
+    values = length_velocity(times, np.array([[10., 11., 13., 15.]]))[0]
+    np.testing.assert_allclose(values, [5., 5., 10., 10.])
+    graph = SimpleNamespace(update=lambda: None)
+    view = SimpleNamespace(
+        studio=SimpleNamespace(muscle_graph=graph, record=SimpleNamespace(times=times), index=0),
+        curves=[SimpleNamespace(key="test", label="test")],
+        unit=SimpleNamespace(currentData=lambda: "rate"),
+        colors=SimpleNamespace(series=lambda key, mode: values),
+        title=SimpleNamespace(setText=lambda title: None),
+        legend=SimpleNamespace(set_entries=lambda *args: None),
+    )
+    AnatomyView.plot(view, 0, 4)
+    assert graph.samples[2] == (.5, None)
+    assert len(graph.samples) == 5
 
 
 def test_regional_color_uses_each_path_and_preserves_the_raw_series():

@@ -67,8 +67,13 @@ def main() -> None:
     print("Python", sys.version.split()[0], "Pose2Sim", metadata.version("pose2sim"),
           "OpenSim", opensim.__version__, "PySide6", metadata.version("PySide6"))
     from pose2sim_pipeline_gui.lab_atlas import ATLAS
-    if not ATLAS.is_file():
-        raise FileNotFoundError(ATLAS)
+    from pose2sim_pipeline_gui.lab_bone_atlas import load_bones
+    from pose2sim_pipeline_gui.lab_learning import catalog
+    for resource in (ATLAS, ATLAS.with_name("NOTICE.md"), ATLAS.with_name("learning_NOTICE.md")):
+        if not resource.is_file():
+            raise FileNotFoundError(resource)
+    if not load_bones() or not catalog():
+        raise ValueError("无法读取骨骼图谱或解剖学习资料")
     print("MotionLab install check passed", flush=True)
 
 

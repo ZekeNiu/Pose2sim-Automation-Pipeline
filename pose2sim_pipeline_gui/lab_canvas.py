@@ -24,7 +24,7 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from .lab_muscle_colors import NATURAL_RGB
-from .lab_osim import world_normals, world_vertices
+from .lab_osim import world_normals
 
 LINKS = [("Head", "Neck"), ("Neck", "Hip"), ("RShoulder", "LShoulder"), ("LHip", "RHip")]
 for side in "RL":
@@ -225,16 +225,23 @@ class StickView(Orbit, QWidget):
 _BONE_VERTEX = """#version 120
 varying vec3 viewNormal;
 varying vec3 pigment;
+varying vec4 surface;
 void main() {
     gl_Position = gl_ProjectionMatrix * (gl_ModelViewMatrix * gl_Vertex);
     viewNormal = mat3(gl_ModelViewMatrix) * gl_Normal;
     pigment = gl_Color.rgb;
+    surface = gl_MultiTexCoord0;
 }
 """
 
 _BONE_FRAGMENT = """#version 120
 varying vec3 viewNormal;
 varying vec3 pigment;
+varying vec4 surface;
+uniform vec2 tissue;
+float strand(float phase) {
+    return sin(phase) * (1.0 - smoothstep(1.0, 3.1, fwidth(phase)));
+}
 void main() {
     vec3 n = viewNormal * inversesqrt(max(dot(viewNormal, viewNormal), 1.0e-10));
     if (!gl_FrontFacing) n = -n;
@@ -244,7 +251,24 @@ void main() {
     // Approximate display encoding after diffuse lighting. Do not darken
     // the silhouette a second time as the surface turns away from the key.
     float diffuse = sqrt(0.17 + 0.55 * key + 0.18 * fill + 0.04 * max(n.z, 0.0));
-    gl_FragColor = vec4(diffuse * pigment + 0.065 * highlight, 1.0);
+    vec3 base = pigment;
+    float gloss = 0.065;
+    if (tissue.x > 0.5) {
+        vec3 p = surface.xyz;
+        float bend = 0.63 * sin(.07*p.z + .19*p.y) + .29 * sin(.12*p.z - .24*p.x);
+        float u = 1.44*p.x + 1.31*p.y + bend;
+        float v = -2.17*p.x + 2.88*p.y + 1.7*bend;
+        // Vary strand spacing in the reference surface. A regular wave
+        // forms conspicuous concentric rings on wide, flattened muscles.
+        float grain = .031 * strand(u + 1.32*sin(.23*v) + .68*sin(.31*u))
+                    + .037 * strand(v + .92*sin(.55*u))
+                    + .016 * strand(.48*p.x - .54*p.y + .36*bend);
+        float ivory = smoothstep(0.04, 1.0, surface.w);
+        if (tissue.x < 1.5) base = mix(base, vec3(.96, .92, .84), ivory);
+        base *= 1.0 + grain * (1.0 - .54 * ivory);
+        gloss = .096 + .045 * ivory + .1 * tissue.y;
+    }
+    gl_FragColor = vec4(diffuse * base + gloss * highlight, 1.0);
 }
 """
 
@@ -354,6 +378,9 @@ class ModelView(Orbit, QOpenGLWidget):
         self.setFormat(fmt)
         self.start_view()
         self.model = None
+        self._bone_atlas = self._geometry = None
+        self.bone_atlas_available = self.shoulder_available = False
+        self._bone_mode = None
         self.joints = {"right_knee"}
         self._picked_joint = {}
         self.hits = {}
@@ -366,21 +393,49 @@ class ModelView(Orbit, QOpenGLWidget):
         self.layers(None)
         self._picked_joint.clear()
         self.model, self.index = data, 0
-        groups = data["group"]
-        boundaries = np.r_[0, np.flatnonzero(np.diff(groups)) + 1, len(groups)]
-        self._runs = [(int(groups[a]), int(3 * a), int(3 * (b - a))) for a, b in pairwise(boundaries)]
-        self._cache_frame()
-        self.center, self.span, self.breadth = motion_bounds(data, self._runs)
+        self.center, self.span, self.breadth = motion_bounds(data, self._mesh_runs(data))
+        self._bone_atlas = None
+        if "_bone_display" in data:
+            self._bone_atlas = data["_bone_display"]
+        elif "bone_joint_centers" in data:
+            from .lab_bone_atlas import register
+            self._bone_atlas = register(data)
+        self.bone_atlas_available = self._bone_atlas is not None
+        self.shoulder_available = self.bone_atlas_available and self._bone_atlas.shoulder_poses is not None
+        self._bone_mode = None
+        self.set_bone_atlas()
         self.reset_view()
+
+    @staticmethod
+    def _mesh_runs(record):
+        groups = record["group"]
+        boundaries = np.r_[0, np.flatnonzero(np.diff(groups)) + 1, len(groups)]
+        return [(int(groups[a]), int(3 * a), int(3 * (b - a))) for a, b in pairwise(boundaries)]
+
+    @property
+    def shoulder_active(self):
+        return bool(self._bone_mode and self._bone_mode[1])
+
+    def set_bone_atlas(self, enabled=True, shoulder=True):
+        """Switch only the drawing buffers. Camera and joint readouts retain native coordinates."""
+        enabled = bool(enabled and self.bone_atlas_available)
+        shoulder = bool(enabled and shoulder and self.shoulder_available)
+        if self.model is None or self._bone_mode == (enabled, shoulder):
+            return
+        self._bone_mode = enabled, shoulder
+        self._geometry = self._bone_atlas.display(shoulder) if enabled else self.model
+        self._runs = self._mesh_runs(self._geometry)
+        self._cached_index = -1
+        self._skin_index = -1
+        self._posed = None
+        self.update()
 
     def layers(self, skin, picker=None, paths=(), colors=None):
         self.skin, self.path_keys = skin, paths
         self.color_source, self.color_mode = colors, picker.color_mode if picker else "natural"
         self.draw_bones = picker is None or picker.bones
-        # Opening the atlas preserves an existing joint selection. The first
-        # explicit switch shows all centres, and switching it off hides all.
         self._all_joints = bool(picker and picker.joints)
-        self.draw_joints = picker is None or self._all_joints or not getattr(picker, "joints_touched", True)
+        self.draw_joints = self._all_joints
         self.hits = {}
         self.highlight = picker.focus if picker else ""
         self.subsets = (skin.indices(picker.selected, picker.bellies, picker.tendons, self.highlight)
@@ -391,7 +446,7 @@ class ModelView(Orbit, QOpenGLWidget):
 
     def _skin_frame(self):
         if self._skin_index != self.index:
-            self._posed = self.skin.pose(self.index)
+            self._posed = self.skin.pose(self.index, shoulder=self.shoulder_active)
             self._pigment = self.color_source.colors(self.index, self.color_mode) if self.color_source else None
             self._skin_index = self.index
         return self._posed
@@ -508,8 +563,18 @@ class ModelView(Orbit, QOpenGLWidget):
                     self.muscle_picked.emit(str(key))
 
     def _cache_frame(self):
-        self._vertices = world_vertices(self.model, self.index)
-        self._normals = world_normals(self.model, self.index, self._vertices)
+        # Transform a contiguous bone at a time. Expanding one 3x4 matrix
+        # per triangle is needlessly expensive on the detailed atlas.
+        vertices = self._geometry["vertices"]
+        src = vertices.reshape(-1, 3)
+        self._vertices = np.empty_like(vertices, order="C")
+        dst = self._vertices.reshape(-1, 3)
+        poses = self._geometry["poses"][self.index]
+        for group, first, count in self._runs:
+            section = slice(first, first + count)
+            np.matmul(src[section], poses[group, :, :3].T, out=dst[section])
+            dst[section] += poses[group, :, 3]
+        self._normals = world_normals(self._geometry, self.index, self._vertices)
         self._cached_index = self.index
 
     def initializeGL(self):
@@ -520,8 +585,8 @@ class ModelView(Orbit, QOpenGLWidget):
 
     def _draw_lit(self, rotation, center, factor):
         gl = self.gl
-        v = self.model["vertices"]
-        n = self.model.get("normals")
+        v = self._geometry["vertices"]
+        n = self._geometry.get("normals")
         if (
             self._program is None
             or n is None
@@ -530,7 +595,7 @@ class ModelView(Orbit, QOpenGLWidget):
             or not self._program.bind()
         ):
             return False
-        transforms = _view_matrices(self.model["poses"][self.index], rotation, center)
+        transforms = _view_matrices(self._geometry["poses"][self.index], rotation, center)
         gl.glMatrixMode(0x1701)  # projection
         gl.glPushMatrix()
         gl.glLoadIdentity()
@@ -563,6 +628,10 @@ class ModelView(Orbit, QOpenGLWidget):
         gl = self.gl
         vertices, normals = self._skin_frame()
         lit = self._program is not None and self._program.bind()
+        material = getattr(self.color_source, "material", None)
+        # Explicit location and a float pair avoid the ambiguous QColor overload.
+        location = self._program.uniformLocation("tissue") if lit and material is not None else -1
+        textured = location >= 0
         matrix = np.eye(4, dtype=np.float32)
         matrix[:3, :3] = rotation
         matrix[:3, 3] = -rotation @ center
@@ -582,15 +651,20 @@ class ModelView(Orbit, QOpenGLWidget):
                 gl.glNormalPointer(0x1406, 0, ct.c_void_p(normals.ctypes.data))
             else:
                 shade = _vertex_light(normals, rotation)
+            if textured:
+                gl.glEnableClientState(0x8078)  # GL_TEXTURE_COORD_ARRAY
+                gl.glTexCoordPointer(4, 0x1406, 0, ct.c_void_p(material.ctypes.data))
             for tendon, active, faces, _ in self.subsets:
-                rgb = (.925, .92, .94) if tendon else NATURAL_RGB
+                if textured:
+                    self._program.setUniformValue(location, 2.0 if tendon else 1.0, float(active))
+                rgb = (.96, .92, .84) if tendon else NATURAL_RGB
                 if active:
-                    rgb = (1., .88, .51) if tendon else (1., .46, .16)
+                    rgb = (.99, .94, .85) if tendon else (.86, .42, .32)
                 elif self.highlight:
-                    rgb = (.83, .82, .8) if tendon else (.73, .59, .54)
+                    rgb = (.92, .89, .83) if tendon else (.74, .58, .54)
                 tint = None if tendon else self._pigment
                 if tint is not None and self.highlight and not active:
-                    tint = tint * .60 + .32
+                    tint = tint * .76 + .19
                 if lit and tint is not None:
                     gl.glEnableClientState(0x8076)
                     gl.glColorPointer(3, 0x1406, 0, ct.c_void_p(tint.ctypes.data))
@@ -598,10 +672,17 @@ class ModelView(Orbit, QOpenGLWidget):
                     gl.glDisableClientState(0x8076)
                     gl.glColor3f(*map(ct.c_float, rgb))
                 else:
-                    color = np.ascontiguousarray(shade[:, None] * (rgb if tint is None else tint), dtype=np.float32)
+                    base = rgb if tint is None else tint
+                    if material is not None and not tendon:
+                        weight = material[:, 3:4]
+                        base = (1 - weight) * base + weight * np.array([.96, .92, .84], np.float32)
+                    color = np.ascontiguousarray(shade[:, None] * base, dtype=np.float32)
                     gl.glColorPointer(3, 0x1406, 0, ct.c_void_p(color.ctypes.data))
                 gl.glDrawElements(4, faces.size, 0x1405, ct.c_void_p(faces.ctypes.data))
         finally:
+            if textured:
+                gl.glDisableClientState(0x8078)
+                self._program.setUniformValue(location, 0.0, 0.0)
             gl.glDisableClientState(0x8076)
             if lit:
                 gl.glDisableClientState(0x8075)
@@ -725,6 +806,8 @@ class ModelView(Orbit, QOpenGLWidget):
 
 def scale_ticks(lo, hi, height):
     """Keep the zero line without crowding nearby labels on an asymmetric trace."""
+    if height < 40:
+        return lo, hi
     zero_inside = lo < 0 < hi
     middle = 0.0 if zero_inside and min(-lo, hi) * height / (hi - lo) >= 20 else (lo + hi) * 0.5
     return lo, middle, hi
@@ -855,13 +938,17 @@ def fit_curve_name(title, metrics, width):
     compact = title.replace(" · ", "").replace(" / ", "")
     for long, short in (
         ("内收外展", "收展"),
+        ("内收与外展", "收展"),
         ("内旋外旋", "旋转"),
+        ("内旋与外旋", "旋转"),
         ("背屈跖屈", "屈伸"),
+        ("背屈与跖屈", "屈伸"),
         ("内翻外翻", "翻转"),
+        ("内翻与外翻", "翻转"),
         ("屈伸夹角", "夹角"),
-        ("躯干与大腿", "夹角"),
-        ("小腿与足轴", "夹角"),
-        ("前臂与手掌", "夹角"),
+        ("躯干与大腿夹角", "夹角"),
+        ("小腿与足轴夹角", "夹角"),
+        ("前臂与手掌夹角", "夹角"),
         ("竖直速度", "Y速度"),
     ):
         compact = compact.replace(long, short)

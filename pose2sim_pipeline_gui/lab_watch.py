@@ -3,36 +3,11 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtWidgets import QDialog, QGridLayout, QMenu, QSizePolicy, QVBoxLayout
+from PySide6.QtWidgets import QSizePolicy
 
-from .lab_anatomy_view import MuscleChooser
+from .lab_metric_dialog import DIRECTIONS, SIDES, KIN, LENGTH, muscle_label
 from .lab_observer import _field_button
-from .lab_ui import box, btn, check, col, label
-
-SIDES = ("左侧", "右侧", "总力")
-DIRECTIONS = ("内外侧 X", "垂直 Y", "前后 Z")
-
-
-class ForceChooser(QDialog):
-    def __init__(self, parent, selected):
-        super().__init__(parent)
-        self.setWindowTitle("选择受力指标")
-        self.buttons = {}
-        layout = QVBoxLayout(self)
-        grid = QGridLayout()
-        grid.setSpacing(16)
-        for row, axis in enumerate((1, 0, 2)):
-            grid.addWidget(label(DIRECTIONS[axis], "status"), row, 0)
-            for side, title in enumerate(SIDES):
-                key = (axis, side)
-                button = check(title, key in selected)
-                button.setAccessibleName(title + DIRECTIONS[axis])
-                self.buttons[key] = button
-                grid.addWidget(button, row, side + 1)
-        layout.setContentsMargins(22, 22, 22, 22)
-        layout.addLayout(grid)
-        layout.addSpacing(14)
-        layout.addWidget(box(None, btn("取消", self.reject), btn("应用", self.accept, primary=True)))
+from .lab_ui import box, btn, col, label
 
 
 class Watch:
@@ -40,44 +15,21 @@ class Watch:
         self.studio = studio
         self.panel = studio.observer
         self.panel.add_menu = self.menu
-        self.panel.choose_btn.setToolTip("选择运动学、肌长和受力指标")
+        self.panel.choose_btn.setToolTip("选择运动学、肌肉长度和受力指标")
+        self.order = []
         self.buttons = {}
         self.muscles = ()
         self.forces = ()
 
     def menu(self):
-        s = self.studio
-        s.pause_playback()
-        button = self.panel.choose_btn
-        menu = QMenu(button)
-        menu.addAction("运动学　角度、速度与位移", self.panel.choose).setEnabled(bool(self.panel._catalog))
-        if s.model is not None:
-            menu.addAction("肌长　长度与相对中立位变化", lambda: s.anatomy.load(on_ready=self.choose_muscles))
-        if s.force_plot.data is not None:
-            menu.addAction("受力　分侧与总力", self.choose_force)
-        menu.aboutToHide.connect(menu.deleteLater)
-        menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
-
-    def choose_muscles(self):
-        dialog = MuscleChooser(self.panel, self.studio.anatomy.units, self.muscles, allow_empty=True)
-        dialog.setWindowTitle("选择肌长指标")
-        if dialog.exec():
-            self.muscles = tuple(dialog.units[k] for k in dialog.keys)
-            self.rebuild()
-        dialog.deleteLater()
-
-    def choose_force(self):
-        dialog = ForceChooser(self.panel, self.forces)
-        if dialog.exec():
-            self.forces = tuple(k for k, b in dialog.buttons.items() if b.isChecked())
-            self.rebuild()
-        dialog.deleteLater()
+        self.studio.select_metrics()
 
     def reset(self, *, force_only=False):
         if not self.forces and (force_only or not self.muscles):
             return
         if not force_only:
             self.muscles = ()
+            self.order = []
         self.forces = ()
         self.rebuild()
 
@@ -86,7 +38,7 @@ class Watch:
         self.forces = tuple(k for k in self.forces if k != key)
         self.rebuild()
 
-    def rebuild(self):
+    def rebuild(self, *, first=None):
         o = self.panel
         layout = o.extras.layout()
         while layout.count():
@@ -95,8 +47,8 @@ class Watch:
             widget.deleteLater()
         self.buttons.clear()
         for group, entries, units in (
-            ("肌长", [(u.key, u.label) for u in self.muscles], ("mm", "%")),
-            ("受力", [(k, f"{SIDES[k[1]]} · {DIRECTIONS[k[0]]}") for k in self.forces], ("N", "N/kg")),
+            ("肌肉长度", [(u.key, muscle_label(u.label)) for u in self.muscles], ("mm", "%", "mm/s")),
+            ("受力", [(k, f"{SIDES[k[1]]}{DIRECTIONS[k[0]]}") for k in self.forces], ("N", "N/kg")),
         ):
             if entries:
                 layout.addWidget(label(group, "muted"))
@@ -119,7 +71,11 @@ class Watch:
         active = o.extra_focus
         o.extras.setVisible(bool(self.buttons))
         o._set_selection(o.selected, o.field, notify=False)
-        if self.buttons:
+        if first and first[0] == KIN:
+            self.studio.replot()
+        elif first:
+            self.focus((first[1], "mm" if first[0] == LENGTH else "N"))
+        elif self.buttons:
             self.focus(active if active in self.buttons else next(iter(self.buttons)))
         elif not o.selected and o._catalog:
             o._set_selection([next(iter(o._catalog))], "")
@@ -157,7 +113,7 @@ class Watch:
         for pair, (button, _) in self.buttons.items():
             key, unit = pair
             if isinstance(key, str):
-                mode = "natural" if unit == "mm" else "neutral"
+                mode = {"mm": "natural", "%": "neutral", "mm/s": "rate"}[unit]
                 value = s.anatomy.colors.series(key, mode)[s.index]
             elif i is not None:
                 axis, side = key

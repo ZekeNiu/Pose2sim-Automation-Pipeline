@@ -43,7 +43,7 @@ class MusclePanel(QWidget):
         self.message = label("", "status", True)
         self.retry = btn("重新读取", self.load)
         self.pages.addWidget(col(None, box(None, self.message, self.retry, None), None))
-        self.include = check("导出包含肌长", True)
+        self.include = check("导出包含肌肉长度", True)
         self.search = edit("", "搜索肌肉、分束或模型路径名")
         self.search.setClearButtonEnabled(True)
         self.region = combo([])
@@ -74,7 +74,7 @@ class MusclePanel(QWidget):
         left.setMinimumWidth(269)
         self.name = label("", "heading", True)
         self.mode = combo([("长度 mm", "natural"), ("相对中立位 %", "neutral")])
-        self.mode.setAccessibleName("肌长显示方式")
+        self.mode.setAccessibleName("肌肉长度显示方式")
         self.mode.setFixedWidth(150)
         self.mode.currentIndexChanged.connect(self.chart)
         self.compare = check("双侧对照", True)
@@ -87,7 +87,7 @@ class MusclePanel(QWidget):
         self.trace.setCursor(Qt.CrossCursor)
         self.trace.selected.connect(self.seek)
         self.slider = QSlider(Qt.Horizontal)
-        self.slider.setAccessibleName("肌长采样时刻")
+        self.slider.setAccessibleName("肌肉长度采样时刻")
         self.slider.valueChanged.connect(clock.setValue)
         clock.valueChanged.connect(self.scrub)
         self.events = [btn("", lambda n=j: self.locate(n)) for j in range(2)]
@@ -158,7 +158,7 @@ class MusclePanel(QWidget):
         try:
             self.data = future.result()
         except Exception as exc:
-            self.message.setText("未能读取肌长。")
+            self.message.setText("未能读取肌肉长度。")
             self.message.setToolTip(str(exc))
             self.retry.show()
             return
