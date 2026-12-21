@@ -76,15 +76,30 @@ def _export_model(path, stop, *, anatomy=False):
 
 def anatomy_tracks(path, stop, source, times):
     """An optional, isolated pass. Never pair a new muscle path with a previously loaded pose."""
+    from .lab_anatomy_cache import compatible, identify
+
+    if stop.is_set():
+        return None
     if not source or source != model_identity(path):
         raise ValueError("模型或运动文件有更新，请重新载入运动。")
-    data = _export_model(path, stop, anatomy=True)
+    cache = identify(path, paired_model(path), source)
+    data = cache.read() if cache else None
+    if stop.is_set():
+        return None
+    reused = compatible(data, source, times)
+    if not reused:
+        data = _export_model(path, stop, anatomy=True)
     if stop.is_set() or data is None:
         return None
     if (not np.array_equal(data["times"], times) or source != model_identity(path)
             or ("anatomy_source" in data and tuple(data["anatomy_source"][1:]) != source)):
         raise ValueError("模型或运动文件有更新，请重新载入运动。")
-    return data
+    if cache:
+        if cache != identify(path, paired_model(path), source):
+            raise ValueError("模型依赖的几何文件有更新，请重新载入运动。")
+        if not reused and not stop.is_set() and compatible(data, source, times):
+            cache.write(data)
+    return None if stop.is_set() else data
 
 
 def model_identity(path):

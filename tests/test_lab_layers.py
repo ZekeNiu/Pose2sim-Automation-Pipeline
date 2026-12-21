@@ -147,6 +147,7 @@ def test_mouse_checkbox_does_not_reenable_or_change_focus(picker):
 def test_layer_panel_is_limited_to_structure_selection_and_display(picker):
     for widget in [*picker.findChildren(QLabel), *picker.findChildren(QPushButton)]:
         assert "Z-Anatomy" not in widget.text() and "CC BY-SA" not in widget.text()
+        assert widget.text() not in {"精细骨骼", "肩带随动"}
 
 
 def test_color_mode_uses_neutral_by_default_when_available(picker):

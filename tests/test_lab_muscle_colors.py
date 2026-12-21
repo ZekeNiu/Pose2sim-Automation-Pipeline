@@ -12,6 +12,26 @@ def _rgb(hex_code):
     return np.array(list(bytes.fromhex(hex_code[1:]))) / 255
 
 
+@pytest.mark.parametrize("mode", ["rate", "neutral"])
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_both_directions_deepen_continuously_to_the_fixed_limit(mode, sign):
+    colors = MuscleColors(_skin())
+    samples = []
+    for amount in (0, .049, .1, .25, .5, 1., 3., 6., 10., 20.):
+        if mode == "rate":
+            colors._rate[:, 0] = sign * amount * colors._lengths[:, 0] / 10
+        else:
+            colors._change[:, 0] = sign * amount
+        samples.append(colors.colors(0, mode)[0])
+    rgb = np.array(samples)
+    np.testing.assert_allclose(rgb[:2], [NATURAL_RGB] * 2)
+    contrast = rgb[:, 0] - rgb[:, 1] if sign < 0 else rgb[:, 2] - rgb[:, 0]
+    assert np.all(np.diff(contrast[1:-1]) > 0)
+    assert contrast[3] > .3
+    assert np.all(np.diff(rgb[3:-1, 1]) < 0)
+    np.testing.assert_allclose(rgb[-2:], [_rgb(SHORT if sign < 0 else LONG)] * 2)
+
+
 def test_surface_pigments_never_modify_original_or_reported_measurements():
     skin = _skin()
     skin.atlas["keys"] = np.array(["Gluteus medius muscle.r", "Pectoralis minor muscle.l"])

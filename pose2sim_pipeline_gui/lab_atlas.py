@@ -185,15 +185,25 @@ def _shoulder_weights(atlas, names, starts, weights, xyz, bones, allowed):
                     end = markers.get("Deltoid muscle.e" + side)
                     if origin is None or end is None:
                         continue
-                    depth = (p - p[anchor]) @ (end - origin)
-                    span = depth.max()
+                    # The deltoid originates along a ridge. Keep the full
+                    # patch against its parent, not just the marker centre.
+                    parent = "Clavicle." if "Clavicular" in name else "Scapula."
+                    match = np.flatnonzero(atlas["keys"] == parent + side)
+                    if not len(match):
+                        continue
+                    surface = atlas["vertices"][slice(*atlas["vertex_bounds"][match[0]])]
+                    near = cKDTree(surface).query(p)[0] <= .005
+                    depth = (p - p[anchor]) @ (end - p[anchor])
+                    ridge = max(0., depth[near].max(initial=0.))
+                    span = .92 * depth.max() - ridge
+                    depth -= ridge
                 else:
                     depth = (p[anchor] - p) @ axis
                     span = .30 * length if origin is not None else depth.max()
                 if span <= 1e-8:
                     continue
                 t = np.clip(depth / span, 0., 1.)
-                influence = (1 - t)**2 if "deltoid" in name else (1 - t)**2 * (1 + 2*t)
+                influence = (1 - t)**2 * (1 + 2*t)
             else:
                 # Chest, latissimus and cuff. Some atlas markers describe the
                 # scapular slip, not the humeral insertion. Use the centre of
@@ -299,6 +309,12 @@ def _thigh_weights(atlas, ids, weights, xyz, bones, src):
         elif crosses:
             contact = shaft.min() - .025 * length
             w[:, k] = 1 - _ramp((p[:, 1] - contact) / (.29 * length))
+            if "iliotibial" in n:
+                # Use only the height of the knee landmark. The attachment
+                # stays on the lateral sheet, away from the patella.
+                landmark = marks.get("Patellar ligament.o" + side)
+                height = contact if landmark is None else landmark[1]
+                rows.append((part, f, k, lo + np.argmin(np.abs(p[:, 1] - height))))
         if "vastus" not in n and "short head" not in n:
             origin = marks.get(name + ".o" + side)
             anchor = (np.argmax(p[:, 1]) if origin is None else
@@ -314,6 +330,12 @@ def _thigh_weights(atlas, ids, weights, xyz, bones, src):
                 axis = insertion - p[anchor]
                 width = max(np.linalg.norm(axis), .12 * length)
                 t = (p - p[anchor]) @ axis / width**2
+                if "gluteus maximus" in n:
+                    # The medial sacral margin continues below the iliac
+                    # landmark. A single oblique line turns these fibres
+                    # with the thigh in deep hip flexion.
+                    medial = np.abs(p[:, 2]) / max(.001, abs(insertion[2]))
+                    t -= .28 * (1 - _ramp(medial))
                 if re.search("adductor|quadratus femoris|pectineus", n):
                     rows.append((part, f, pelvis, lo + anchor))
             else:
@@ -336,6 +358,38 @@ def _thigh_weights(atlas, ids, weights, xyz, bones, src):
             w[:, k] -= w[:, tibia]
             rows.append((part, f, tibia, lo + distal))
     return rows
+
+
+def _knee_anchors(rows, bones, fitted):
+    """Keep the distal footprint oriented with the shin in deep flexion.
+
+    Translating the insertion as one point leaves its edges rotating with
+    the femur. Use each fitted point at the tibial end and blend back to a
+    single traction point above the patella to avoid swinging the belly.
+    """
+    tibial = {}
+    patellar = {}
+    for part, carrier, target, anchor in rows:
+        if bones[carrier].startswith("femur_"):
+            if bones[target].startswith("tibia_"):
+                tibial[part.start] = part, target, fitted[anchor]
+            elif bones[target].startswith("patella_"):
+                patellar[part.start] = target, fitted[anchor]
+    anchors = {}
+    for start, (part, tibia, end) in tibial.items():
+        points = fitted[part]
+        if start in patellar:
+            patella, origin = patellar[start]
+            span = max(.7 * (origin[1] - end[1]), 1e-6)
+            delta = points - origin
+            anchors[start, patella] = origin + delta * _ramp(-delta[:, 1:2] / span)
+            anchors[start, tibia] = points
+        else:
+            # The iliotibial tract crosses the knee without a patellar row.
+            delta = points - end
+            span = max(.1 * np.ptp(points[:, 1]), 1e-6)
+            anchors[start, tibia] = end + delta * (1 - _ramp(delta[:, 1:2] / span))
+    return anchors
 
 
 def _forearm_weights(atlas, ids, weights, xyz, bones, src):
@@ -406,6 +460,7 @@ class _Girdle:
     """Additional thorax-relative display motion, independent of DQ skinning."""
     deltas: dict
     bindings: tuple
+    anchors: dict
 
     @classmethod
     def prepare(cls, tracks, atlas, ids, xyz, fitted, weights, rows):
@@ -433,7 +488,7 @@ class _Girdle:
                 name = "Clavicular head of pectoralis major muscle"
             contacts[name + "." + parent[-1]] = (key, point)
         counts = np.diff(atlas["vertex_bounds"][ids]).ravel()
-        bindings = []
+        bindings, anchors = [], {}
         for i, lo, hi in zip(ids, np.cumsum(counts) - counts, np.cumsum(counts)):
             contact = contacts.get(atlas["keys"][i])
             if contact is None:
@@ -446,6 +501,8 @@ class _Girdle:
                 continue
             if lo in parts and parts[lo][1] == torso:
                 influence = weights[part, torso]
+                if "deltoid" in atlas["names_en"][i]:
+                    anchors[lo, torso] = fitted[part]
             elif lo in parts and re.search("spinatus|scapularis|Teres", atlas["names_en"][i]):
                 influence = 1 - weights[part, parts[lo][1]]
             else:
@@ -453,6 +510,18 @@ class _Girdle:
                 # on the humerus. Never displace their humeral insertions.
                 width = np.clip(np.ptp(distance), .05, .15)
                 influence = 1 - _ramp((distance - distance.min()) / width)
+                if lo in parts and "Latissimus" in atlas["names_en"][i]:
+                    # The scapular slip does not carry the broad sheet over
+                    # the spine. Keep medial fibres with the rib cage.
+                    medial = abs(point[2]) - np.abs(local[:, 2])
+                    influence *= 1 - _ramp((medial - .008) / .056)
+                    # Follow the humeral insertion across its width, then
+                    # fade its rotation to a shared translation on the back.
+                    arm = parts[lo][1]
+                    centre = fitted[part][np.argmax(weights[part, arm])]
+                    diff = fitted[part] - centre
+                    gain = .016 / np.sqrt(.016**2 + np.sum(diff**2, axis=1))
+                    anchors[lo, arm] = centre + diff * gain[:, None]
                 if lo in parts:
                     influence *= 1 - weights[part, parts[lo][1]]
             influence = influence[:, None].astype("f4")
@@ -460,7 +529,7 @@ class _Girdle:
             fit = local @ matrix[:, :3].T + matrix[:, 3]
             fitted[part] += (fit - fitted[part]) * influence
             bindings.append((part, key, influence))
-        return cls(deltas, tuple(bindings))
+        return cls(deltas, tuple(bindings), anchors)
 
     def apply(self, index, neutral, points):
         for part, key, influence in self.bindings:
@@ -476,7 +545,7 @@ class _ShoulderMotion:
     incidence: object
 
     @classmethod
-    def prepare(cls, rows, weights, fitted, faces, girdle=None):
+    def prepare(cls, rows, weights, fitted, faces, girdle=None, anchors=None):
         """Separate rigid carrier motion from local attachment displacement."""
         from scipy.sparse import csr_matrix
 
@@ -494,7 +563,12 @@ class _ShoulderMotion:
             weights[part, carrier] += influence
             weights[part, target] = 0.
             active[part] = True
-            bindings.append((part, carrier, target, np.append(fitted[anchor], np.float32(1)), influence[:, None]))
+            patch = (anchors or {}).get((part.start, target))
+            if patch is None and girdle is not None:
+                patch = girdle.anchors.get((part.start, target))
+            origin = (np.append(fitted[anchor], np.float32(1)) if patch is None else
+                      np.column_stack((patch, np.ones(len(patch), np.float32))).astype("f4", copy=False))
+            bindings.append((part, carrier, target, origin, influence[:, None]))
 
         # Rebuild the normals on the deformed triangles, even for a separately
         # hidden muscle. Neighbouring but distinct structures do not share them.
@@ -507,7 +581,8 @@ class _ShoulderMotion:
 
     def apply(self, moves, points, normals):
         for part, carrier, target, anchor, influence in self.bindings:
-            shift = (moves[target] - moves[carrier]) @ anchor
+            delta = moves[target] - moves[carrier]
+            shift = delta @ anchor if anchor.ndim == 1 else anchor @ delta.T
             points[part] += influence * shift
         # Gather one scalar component at a time to avoid a large strided
         # (faces, 3, 3) temporary for the triangle cross products.
@@ -916,6 +991,7 @@ def register(tracks, stop, path=ATLAS):
     directions /= np.maximum(np.linalg.norm(directions, axis=1, keepdims=True), 1e-8)
     transforms = _quaternions(tracks["rig_moves"], bones)
     girdle = _Girdle.prepare(tracks, atlas, ids, xyz, fitted, weights, rows)
-    shoulders = _ShoulderMotion.prepare(rows, weights, fitted, faces, girdle)
+    anchors = _knee_anchors(rows, bones, fitted)
+    shoulders = _ShoulderMotion.prepare(rows, weights, fitted, faces, girdle, anchors=anchors)
     return Skin(atlas, tracks, _operators(weights), transforms, directions, fitted, owners, faces,
                 atlas["face_tendon"][face_ids], shoulders, girdle)

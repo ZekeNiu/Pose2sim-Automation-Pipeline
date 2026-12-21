@@ -426,11 +426,19 @@ class ModelView(Orbit, QOpenGLWidget):
         self._geometry = self._bone_atlas.display(shoulder) if enabled else self.model
         self._runs = self._mesh_runs(self._geometry)
         self._cached_index = -1
-        self._skin_index = -1
-        self._posed = None
+        self._clear_skin_frame()
         self.update()
 
+    def _clear_skin_frame(self):
+        self._skin_index = -1
+        self._posed = self._pigment = self._pigment_key = None
+
     def layers(self, skin, picker=None, paths=(), colors=None):
+        changed = skin is None or skin is not self.skin
+        if changed:
+            self._clear_skin_frame()
+        elif colors is not self.color_source:
+            self._pigment = self._pigment_key = None
         self.skin, self.path_keys = skin, paths
         self.color_source, self.color_mode = colors, picker.color_mode if picker else "natural"
         self.draw_bones = picker is None or picker.bones
@@ -438,17 +446,23 @@ class ModelView(Orbit, QOpenGLWidget):
         self.draw_joints = self._all_joints
         self.hits = {}
         self.highlight = picker.focus if picker else ""
-        self.subsets = (skin.indices(picker.selected, picker.bellies, picker.tendons, self.highlight)
-                        if skin and picker.muscles else ())
-        self._posed = None
-        self._skin_index = -1
+        # Visibility changes affect draw indices only. Keep a single selection
+        # snapshot even when the picker mutates its checked set in place.
+        selection = ((frozenset(picker.selected), picker.bellies, picker.tendons, self.highlight)
+                     if skin is not None and picker.muscles else None)
+        if changed or selection != self._subset_key:
+            self.subsets = skin.indices(*selection) if selection else ()
+            self._subset_key = selection
         self.update()
 
     def _skin_frame(self):
         if self._skin_index != self.index:
             self._posed = self.skin.pose(self.index, shoulder=self.shoulder_active)
-            self._pigment = self.color_source.colors(self.index, self.color_mode) if self.color_source else None
             self._skin_index = self.index
+        key = self.index, self.color_mode, getattr(self.color_source, "shoulder_active", False)
+        if self._pigment_key != key:
+            self._pigment = self.color_source.colors(self.index, self.color_mode) if self.color_source else None
+            self._pigment_key = key
         return self._posed
 
     def _pick_skin(self, cursor):

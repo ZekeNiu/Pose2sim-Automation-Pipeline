@@ -172,7 +172,7 @@ class ForcePlot(QWidget):
         self.legend = CurveLegend()
         self.zoom = zoom_buttons(self.trace)
         self.header = box(self.caption, self.axis, self.detail, self.unit, (self.legend, 1),
-                          self.clock, self.zoom, gap=7)
+                          self.clock, self.zoom, gap=6)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)

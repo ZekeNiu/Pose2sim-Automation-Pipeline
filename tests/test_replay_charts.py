@@ -127,6 +127,57 @@ def test_leaving_model_removes_unavailable_overlay_and_blocks_stale_actions(gui)
         s.deleteLater()
 
 
+def test_replay_header_keeps_zoom_before_the_two_metric_actions(gui):
+    s = Studio(SimpleNamespace())
+    try:
+        s.model = {}
+        s.anatomy.curves = group_units("臀中肌", "r")
+        s.force_plot.data = SimpleNamespace()
+        s.muscle_toggle.setChecked(True)
+        selectors = (s.compare_btn, s.anatomy.choose, s.force_choose)
+        for primary, secondary in ((KIN, LENGTH), (LENGTH, FORCE), (FORCE, KIN)):
+            s.set_overlay(primary, secondary)
+            for i, header in enumerate(s.headers):
+                row = header.layout()
+                zoom = row.indexOf(s.zoomers[i])
+                assert zoom >= 0 and row.indexOf(selectors[i]) == zoom + 1
+                assert row.indexOf(s.overlay_buttons[i]) == zoom + 2
+                assert s.zoomers[i].isHidden() == (i != primary)
+                assert s.overlay_buttons[i].isHidden() == (i == secondary)
+            s.toggle_overlay(primary)
+    finally:
+        s.shutdown()
+        s.deleteLater()
+
+
+@pytest.mark.parametrize("detailed,moving", [(True, True), (True, False), (False, False)])
+def test_layer_visibility_preserves_available_bone_and_shoulder_detail(gui, detailed, moving):
+    from pose2sim_pipeline_gui.lab_bone_atlas import BoneAtlas
+
+    s = Studio(SimpleNamespace())
+    try:
+        poses = np.eye(3, 4, dtype="f4")[None, None]
+        model = dict(vertices=np.eye(3, dtype="f4")[None], group=np.array([0]), poses=poses)
+        registered = {**model, "vertices": model["vertices"] * 1.1}
+        shoulder = poses.copy() if moving else None
+        model["_bone_display"] = BoneAtlas(registered, shoulder, {}) if detailed else None
+        s.bones.load(model)
+        a = s.anatomy
+        a.skin = SimpleNamespace(indices=lambda *args: ("muscle",))
+        a.colors = SimpleNamespace()
+        a.configure()
+        for key, visible in (("bones", False), ("muscles", False), ("bones", True), ("muscles", True)):
+            a.picker.switches[key].setChecked(visible)
+            assert s.bones.draw_bones == a.picker.bones
+            assert bool(s.bones.subsets) == a.picker.muscles
+            assert s.bones._geometry["vertices"] is (registered if detailed else model)["vertices"]
+            assert s.bones._geometry["poses"] is (shoulder if moving else poses)
+            assert a.colors.shoulder_active is s.bones.shoulder_active is moving
+    finally:
+        s.shutdown()
+        s.deleteLater()
+
+
 def test_three_independent_rows_close_restore_and_sync_zoom(gui):
     s = Studio(SimpleNamespace())
     try:

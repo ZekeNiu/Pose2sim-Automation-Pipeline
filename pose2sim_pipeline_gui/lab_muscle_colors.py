@@ -6,8 +6,10 @@ import numpy as np
 from .lab_anatomy import TRACK_GROUPS, available, group_units
 
 
-SHORT = "#ED3C23"
-LONG = "#236DD7"
+SHORT = "#DA1C0E"
+LONG = "#1253CD"
+LIGHT_SHORT = "#FF7756"
+LIGHT_LONG = "#78B9FC"
 NATURAL = "#B67D76"
 NATURAL_RGB = tuple(channel / 255 for channel in bytes.fromhex(NATURAL[1:]))
 LIMIT = 10.0  # fixed colour saturation, percent. Measurements are never clipped.
@@ -20,23 +22,24 @@ def _rgb(hex_code):
 
 
 _SHORT, _LONG, _NATURAL = map(_rgb, (SHORT, LONG, NATURAL))
-_LIGHT_SHORT, _LIGHT_LONG = map(_rgb, ("#EA7961", "#86AFE6"))
+_LIGHT_SHORT, _LIGHT_LONG = map(_rgb, (LIGHT_SHORT, LIGHT_LONG))
 
 
 def _palette(values):
     """Use the same natural material for neutral, unavailable and mixed paths.
 
-    From the display floor to 1% move towards a light directional tint.
-    Larger changes deepen that tint up to the fixed colour scale limit.
+    Fade in the hue near zero, then deepen it on a fixed logarithmic
+    scale. Small changes remain visible without adapting to each trial.
     """
     magnitude = np.abs(values)
     rgb = np.broadcast_to(_NATURAL, (len(values), 3)).copy()
     for direction, light, deep in ((-1, _LIGHT_SHORT, _SHORT), (1, _LIGHT_LONG, _LONG)):
         mask = np.isfinite(values) & (direction * values > _HALF_STEP)
-        amount = magnitude[mask, None]
-        ramp = np.minimum((amount - _HALF_STEP) / (1 - _HALF_STEP), 1)
-        strength = np.clip((amount - 1) / (LIMIT - 1), 0, 1)
-        rgb[mask] = _NATURAL + ramp * (light - _NATURAL) + strength * (deep - light)
+        amount = np.minimum(magnitude[mask, None], LIMIT) - _HALF_STEP
+        ramp = np.minimum(amount / .2, 1)
+        strength = np.log1p(4 * amount) / np.log1p(4 * (LIMIT - _HALF_STEP))
+        tint = light + strength * (deep - light)
+        rgb[mask] = (1 - ramp) * _NATURAL + ramp * tint
     return rgb
 
 
@@ -219,4 +222,4 @@ class MuscleColors:
         for row, (shoulder, change, rate) in enumerate(self._display, n + 1 + len(self._groups)):
             if not shoulder or self.shoulder_active:
                 values[row] = (rate if mode == "rate" else change)[index]
-        return _palette(values)[self._vertex]
+        return np.take(_palette(values), self._vertex, axis=0)

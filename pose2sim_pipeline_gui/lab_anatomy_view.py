@@ -155,8 +155,6 @@ class AnatomyView:
         self.skin, self.colors = skin, colors
         self.studio.study.bind(skin.atlas)
         self.quiet_load = self.background
-        bones = self.studio.bones
-        self.picker.set_bone_options(bones.bone_atlas_available, bones.shoulder_available)
         self.units = available(skin.tracks)
         groups = {(u.group, u.side) for u in self.units}
         tracked = {k for k, name, side in zip(*(skin.atlas[c] for c in ("keys", "names_en", "sides")))
@@ -218,7 +216,6 @@ class AnatomyView:
         s, p = self.studio, self.picker
         key = p.focus if p.focus in p.selected else ""
         tracks = tracks_for(self.skin.tracks, key) if key else ()
-        s.bones.set_bone_atlas(p.high_res.isChecked(), p.shoulder.isChecked())
         self.colors.shoulder_active = s.bones.shoulder_active
         s.bones.layers(self.skin, p, tuple(t.key for t in tracks) if p.paths else (), self.colors)
         if self.overlay.learn.isChecked():

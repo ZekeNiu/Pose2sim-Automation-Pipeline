@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, QSignalBlocker, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsDropShadowEffect, QListWidget, QListWidgetItem,
@@ -69,21 +69,16 @@ class LayerPicker(QWidget):
             self.switches[attr] = switch
             setattr(self, attr, on)
 
-        self.high_res = btn("精细骨骼", None)
-        self.shoulder = btn("肩带随动", None)
-        self.shoulder.setToolTip("让肩胛骨和锁骨随手臂运动")
-        for switch in (self.high_res, self.shoulder):
-            switch.setStyleSheet(_LAYER_BUTTON)
-            switch.setCheckable(True)
-            switch.toggled.connect(self._bone_changed)
-        self.bone_row = box((self.high_res, 1), (self.shoulder, 1), gap=4)
-        self.set_bone_options(False, False)
         self.color_mode = "neutral"
         self.colors = {}
         for key, title in (("natural", "自然色"), ("neutral", "相对中立位"), ("rate", "伸缩方向")):
             switch = btn(title, lambda mode=key: self._color(mode))
             switch.setCheckable(True)
             switch.setAutoExclusive(True)
+            if key == "rate":
+                switch.setToolTip("红色正在缩短，蓝色正在伸长。相对当前长度的变化越快，颜色越深。")
+            elif key == "neutral":
+                switch.setToolTip("红色比中立位短，蓝色比中立位长。相对中立位的变化比例越大，颜色越深。")
             switch.setStyleSheet(_LAYER_BUTTON)
             switch.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             self.colors[key] = switch
@@ -135,7 +130,6 @@ class LayerPicker(QWidget):
         layout.setContentsMargins(5, 4, 5, 2)
         layout.setSpacing(5)
         layout.addWidget(box(*[(self.switches[k], 1) for k in ("bones", "joints", "muscles", "bellies", "tendons")], gap=4))
-        layout.addWidget(self.bone_row)
         layout.addWidget(box((self.colors["natural"], 3), (self.colors["neutral"], 5), (self.colors["rate"], 4), gap=3))
         layout.addWidget(box((self.region, 6), (self.side, 5), (self.layer, 5), gap=4))
         layout.addWidget(self.search)
@@ -182,18 +176,6 @@ class LayerPicker(QWidget):
         self.color_mode = "neutral" if self._tracks else "natural"
         self.colors[self.color_mode].setChecked(True)
         self._all()
-
-    def set_bone_options(self, available, moving):
-        self.bone_row.setVisible(available)
-        self.shoulder.setVisible(moving)
-        with QSignalBlocker(self.high_res), QSignalBlocker(self.shoulder):
-            self.high_res.setChecked(available)
-            self.shoulder.setChecked(moving)
-            self.shoulder.setEnabled(available and moving)
-
-    def _bone_changed(self):
-        self.shoulder.setEnabled(self.high_res.isChecked())
-        self.changed.emit()
 
     def _set_switch(self, field, on):
         with QSignalBlocker(self.switches[field]):
@@ -395,7 +377,7 @@ class _LengthLegend(QWidget):
         moving = mode == "rate"
         self.setAccessibleName("肌肉正在伸长或缩短" if moving else "相对中立位的肌肉长度")
         items = ((LONG, "正在伸长"), (SHORT, "正在缩短")) if moving else ((LONG, "较长"), (SHORT, "较短"))
-        sizes = [metrics.horizontalAdvance(text) + 15 for _, text in items]
+        sizes = [metrics.horizontalAdvance(text) + 29 for _, text in items]
         step = max(19, metrics.height() + 3)
         self.entries.clear()
         x, y, span = 9, 4, 0
@@ -415,17 +397,22 @@ class _LengthLegend(QWidget):
         self.update()
 
     def paintEvent(self, event):
+        from .lab_muscle_colors import LIGHT_LONG, LIGHT_SHORT, LONG
+
         with QPainter(self) as p:
             p.setRenderHint(QPainter.Antialiasing)
             p.setBrush(QColor(255, 255, 255, 231))
             p.setPen(QColor(38, 38, 33, 24))
             p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 8, 8)
             for x, y, size, height, color, text in self.entries:
-                p.setBrush(QColor(color))
+                gradient = QLinearGradient(x, 0, x + 23, 0)
+                gradient.setColorAt(0, QColor(LIGHT_LONG if color == LONG else LIGHT_SHORT))
+                gradient.setColorAt(1, QColor(color))
+                p.setBrush(gradient)
                 p.setPen(QColor(20, 20, 15, 38))
-                p.drawEllipse(x, y + (height - 9) // 2, 9, 9)
+                p.drawRoundedRect(x, y + (height - 9) // 2, 23, 9, 3, 3)
                 p.setPen(QColor("#494943"))
-                p.drawText(x + 14, y, size - 13, height, Qt.AlignLeft | Qt.AlignVCenter, text)
+                p.drawText(x + 28, y, size - 27, height, Qt.AlignLeft | Qt.AlignVCenter, text)
 
 
 class LayerOverlay(QWidget):

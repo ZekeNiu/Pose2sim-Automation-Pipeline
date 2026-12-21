@@ -190,10 +190,10 @@ class Studio(QWidget):
         self.compare_btn.setToolTip("选择一条或多条同一单位的曲线")
         self.compare_btn.setEnabled(False)
         a = self.anatomy
-        self.headers = (box(self.chart_title, (self.legend, 1), self.compare_btn, gap=6),
-                        box(a.title, a.unit, (a.legend, 1), a.choose, gap=6), self.force_plot.header)
+        self.headers = (box(self.chart_title, (self.legend, 1), gap=6),
+                        box(a.title, a.unit, (a.legend, 1), gap=6), self.force_plot.header)
         self.force_choose = btn("选择指标", lambda: self.select_metrics(chart=2), "tune", kind="flat")
-        self.force_plot.header.layout().insertWidget(6, self.force_choose)
+        selectors = (self.compare_btn, a.choose, self.force_choose)
         for control in (self.force_plot.axis, self.force_plot.detail, self.force_plot.unit):
             control.hide()
         self.force_changed()
@@ -219,6 +219,7 @@ class Studio(QWidget):
                 header.layout().addWidget(self.zoomers[i])
                 self.traces[i].installEventFilter(self)
                 self.traces[i].setCursor(Qt.CrossCursor)
+            header.layout().addWidget(selectors[i])
             header.layout().addWidget(self.overlay_buttons[i])
             header.layout().addWidget(close)
         self.viewer = split(self.deck, self.sidebar, sizes=[760, 282])
