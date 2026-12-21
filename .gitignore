@@ -54,6 +54,7 @@ opensim.log
 
 # Keep source-controlled templates/config examples if added later
 !pyproject.toml
+!pose2sim_pipeline_gui/motion_report.html
 !pose2sim_pipeline_gui/**/*.py
 !tests/**/*.py
 !README.md

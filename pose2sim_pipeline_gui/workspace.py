@@ -168,6 +168,16 @@ class ProjectWorkspace:
     def import_trial_videos(self, files: list[Path]) -> list[VideoInfo]:
         if not files:
             return []
+        # Re-selecting this trial's complete working set would replace the
+        # originals with normalized copies and encode each video a second time.
+        current = self.project_dir / "videos"
+        expected = [current / f"cam{i:02d}.mp4" for i in range(1, len(files) + 1)]
+        if current.is_dir() and all(
+            path.absolute() == target.absolute() for path, target in zip(files, expected)
+        ):
+            active = {p for p in current.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS}
+            if active == set(expected):
+                return [inspect_video(path) for path in expected]
         self.create()
         infos: list[VideoInfo] = []
         with tempfile.TemporaryDirectory(dir=self.project_dir) as tmp:
@@ -316,7 +326,7 @@ class ProjectWorkspace:
             config_backup_path=config_result.backup_path,
         )
 
-    def analysis_inputs_newer_than_outputs(self) -> bool:
+    def analysis_inputs_newer_than_outputs(self, *, ignore_video_times: bool = False) -> bool:
         status = self.status()
         if not status.mot_files:
             return False
@@ -324,9 +334,10 @@ class ProjectWorkspace:
         input_paths = [self.project_dir / "Config.toml"]
         for trial in {path.parent.parent for path in status.mot_files}:
             video_dir = trial / "videos"
-            if video_dir.is_dir():
+            if not ignore_video_times and video_dir.is_dir():
                 input_paths.extend(p for p in video_dir.iterdir() if p.suffix.lower() in VIDEO_EXTENSIONS)
-            input_paths.append(trial / "source" / "videos" / ".imported")
+            if not ignore_video_times:
+                input_paths.append(trial / "source" / "videos" / ".imported")
         if status.calibration_type != "convert":
             input_paths.extend((self.project_dir / "source").glob("calibration_*/.imported"))
         calibration_dir = self.project_dir / "calibration"
@@ -334,7 +345,19 @@ class ProjectWorkspace:
             input_paths.extend(path for path in calibration_dir.glob("*.toml") if path.is_file())
         return any(path.exists() and path.stat().st_mtime > newest_result_time for path in input_paths)
 
+    def require_unreviewed_analysis(self) -> None:
+        """Only revision-aware runs may process edited 2D inputs."""
+        # Pose2Sim can recurse below the immediate trial children. Check for
+        # both editor markers without importing the Qt editor in the Tk app.
+        for source in self.project_dir.rglob("source"):
+            if any((source / marker).is_file() for marker in ("pose_editor.json", "pose_editor.pending")):
+                raise ValueError(
+                    f"试次「{source.parent.name}」含手工校对记录。已停止重新识别，以保留手工点。"
+                    "请在 MotionLab 中单独打开该校对版，从「分析」继续。"
+                )
+
     def clear_analysis_results(self) -> list[Path]:
+        self.require_unreviewed_analysis()
         removed: list[Path] = []
         for dirname in ANALYSIS_RESULT_DIRS:
             target = assert_under_workspace(self.project_dir / dirname)

@@ -43,6 +43,7 @@ def summarize_error(lines: list[str], return_code: int) -> str | None:
 class PipelineRunner:
     def __init__(self, python_path: Path = SPORTS3D_PYTHON):
         self.python_path = python_path
+        self.workspace_root: Path | None = None
         self._process = None
         self.cancelled = False
 
@@ -64,6 +65,10 @@ class PipelineRunner:
             return RunResult(-1, [], "任务已取消。")
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
+        if self.workspace_root is not None:
+            # The CLI resolves its output path from the workspace and project
+            # name, independently of --project-dir. Isolate both in this child.
+            env["POSE2SIM_WORKSPACE"] = str(self.workspace_root)
         process = subprocess.Popen(
             [str(self.python_path), "-m", "pose2sim_pipeline_gui.pipeline_cli", *args],
             cwd=str(CODE_ROOT),

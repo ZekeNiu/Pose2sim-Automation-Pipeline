@@ -57,7 +57,7 @@ DISTANCE_HELP = """**用卷尺测量 cam01 和 cam02 所用镜头中心之间的
 
 CHECK_HELP = """1. 先计算候选标定。计算阶段保留当前配置和校准文件。
 2. 表中每个误差单元格依次显示中位数和第 95 百分位，单位为像素。有可用对照时，两列只统计同一批共同有效观测。个别机位明显偏大时检查遮挡、方向和同步。小误差也不能验证真实三维精度，仍需独立测量镜头高度及其他长度。
-3. 核对无误后点击「应用到项目」，再到「运行」重新分析。检查足部是否贴地、骨段长度是否合理以及 OpenSim 拟合误差。
+3. 核对无误后点击「应用到项目」，再到「分析」重新分析。检查足部是否贴地、骨段长度是否合理以及 OpenSim 拟合误差。
 4. 如需恢复，回到此页点击「撤销上次应用」。之后若又改动了配置，程序会停止自动恢复以保护后续修改。"""
 
 
@@ -413,7 +413,7 @@ class KineoPanel(QWidget):
             self.status.setText(self._error)
         elif self._changed:
             self.applied.emit()
-            self.status.setText("已应用 Calib_kineo.toml。请在「运行」勾选「重新计算全部步骤」再分析。")
+            self.status.setText("已应用 Calib_kineo.toml。请在「分析」勾选「重新计算全部步骤」再分析。")
 
     def start(self):
         try:
@@ -433,7 +433,7 @@ class KineoPanel(QWidget):
         if self._candidate is None or not confirm(
             self,
             "应用候选标定",
-            "将启用 Calib_kineo.toml 和去畸变。新坐标系可能改变原点、地面和轴向。请核对机位、实测间距和同步，先保存其他修改。应用后请在「运行」勾选「重新计算全部步骤」。",
+            "将启用 Calib_kineo.toml 和去畸变。新坐标系可能改变原点、地面和轴向。请核对机位、实测间距和同步，先保存其他修改。应用后请在「分析」勾选「重新计算全部步骤」。",
         ):
             return
 

@@ -16,9 +16,13 @@ import numpy as np
 
 from .lab_projects import videos
 from .lab_metrics import paired_model
-from .live_sources import read_trc, _matched_offset
+from .live_sources import FrameCheck, _READ_ERROR, check_frame_mapping, read_trc
 from .mot import read_mot
 from .paths import SPORTS3D_PYTHON, CODE_ROOT
+from .video_provenance import file_version
+
+
+_BEFORE_VIDEO = FrameCheck("早于录像起点", "按已核对的同步偏移，这台相机在当前时刻还未开始录像。请向后播放。")
 
 
 @dataclass
@@ -33,7 +37,7 @@ class Recording:
     catalog: object = None
 
 
-def _export_model(path, stop):
+def _export_model(path, stop, *, anatomy=False):
     model = paired_model(path)
     if model is None:
         raise ValueError("缺少配对模型，请把同名 .osim 和 .mot 文件放入 kinematics。")
@@ -41,6 +45,8 @@ def _export_model(path, stop):
         target = Path(work) / "motion.npz"
         env = dict(os.environ, PYTHONPATH=str(CODE_ROOT), PYTHONIOENCODING="utf-8")
         cmd = [str(SPORTS3D_PYTHON), "-m", "pose2sim_pipeline_gui.lab_osim", str(model), str(path), str(target)]
+        if anatomy:
+            cmd.append("--anatomy")
         with subprocess.Popen(
             cmd,
             cwd=work,
@@ -68,6 +74,27 @@ def _export_model(path, stop):
             return dict(saved)
 
 
+def anatomy_tracks(path, stop, source, times):
+    """An optional, isolated pass. Never pair a new muscle path with a previously loaded pose."""
+    if not source or source != model_identity(path):
+        raise ValueError("模型或运动文件有更新，请重新载入运动。")
+    data = _export_model(path, stop, anatomy=True)
+    if stop.is_set() or data is None:
+        return None
+    if (not np.array_equal(data["times"], times) or source != model_identity(path)
+            or ("anatomy_source" in data and tuple(data["anatomy_source"][1:]) != source)):
+        raise ValueError("模型或运动文件有更新，请重新载入运动。")
+    return data
+
+
+def model_identity(path):
+    from hashlib import sha256
+    model = paired_model(path)
+    if model is None:
+        return None
+    return tuple(sha256(p.read_bytes()).hexdigest() for p in (model, path))
+
+
 def matching_indices(times, track, stop):
     """Only pair an IK timestamp with its own source TRC, never the nearest unrelated trial."""
     if not track or not track.is_file():
@@ -93,10 +120,14 @@ def recording(path, stop):
     if path.suffix.lower() == ".mot":
         from .lab_metrics import mot_series
 
+        source = model_identity(path)
         data = _export_model(path, stop)
         if stop.is_set() or data is None:
             return
         mot = read_mot(path)
+        if model_identity(path) != source or not np.array_equal(data["times"], mot.frame["time"].to_numpy(float)):
+            raise ValueError("运动文件已变化，请重新载入。")
+        data["source"] = source
         catalog, history = mot_series(mot, data)
         track = path.parent.parent / "pose-3d" / (path.stem + ".trc")
         try:
@@ -151,7 +182,8 @@ class Decoder:
         self.stop = threading.Event()
         self.caps = {}
         self.lru = OrderedDict()
-        self.mapping = {}
+        self.checks: dict[int, FrameCheck] = {}
+        self.versions = {}
         self.pending = None
         self.future = None
         self.last_key = None
@@ -171,6 +203,25 @@ class Decoder:
             key, self.pending = self.pending, None
             self.future = self.worker.submit(self._read, *key)
         return result
+
+    def issue(self, camera, raw_id):
+        check = self.checks.get(camera)
+        if check is None or check.reason:
+            return check
+        if raw_id is None:
+            return FrameCheck("时间不一致", "当前时刻无法和轨迹帧号精确对应。请核对运动文件、轨迹和帧率。")
+        if raw_id + check.mapping.offset < 0:
+            return _BEFORE_VIDEO
+        if raw_id not in check.mapping.verified:
+            return FrameCheck("本帧缺少对应", "本帧的检测缺失或重复。请切换到相邻帧核对。")
+
+    def guidance(self, camera, raw_id):
+        issue = self.issue(camera, raw_id)
+        if not issue:
+            return ""
+        if issue is _BEFORE_VIDEO:
+            return issue.detail
+        return issue.detail + "\n「画面」中可选择按时间估看。估看不适合逐帧比较。"
 
     def _grab(self, path, target):
         import cv2
@@ -210,26 +261,46 @@ class Decoder:
             if i >= len(self.paths):
                 continue
             path = self.paths[i]
-            if i not in self.mapping:
+            try:
+                current = file_version(path)
+            except OSError:
+                current = None
+            if self.versions.get(i) != current:
+                self.checks.pop(i, None)
+                cap = self.caps.pop(path, None)
+                if cap is not None:
+                    cap.release()
+                for key in list(self.lru):
+                    if key[0] == path:
+                        del self.lru[key]
+                self.versions[i] = current
+            if i not in self.checks:
                 try:
-                    self.mapping[i] = _matched_offset(path, self.track, self.stop) if self.track else None
+                    self.checks[i] = (
+                        check_frame_mapping(path, self.track, self.stop)
+                        if self.track else FrameCheck("缺配套轨迹", "请找回与运动文件同名的 TRC 轨迹。")
+                    )
                 except (KeyError, ValueError, OSError, IndexError, TypeError, AttributeError):
-                    self.mapping[i] = None
-            mapped = self.mapping[i]
+                    self.checks[i] = _READ_ERROR
+            issue = self.issue(i, raw_id)
+            if issue is _BEFORE_VIDEO:
+                images[i] = (f"{issue.reason}\n请向后播放", None)
+                continue
+            if issue and not allow_unsynced:
+                images[i] = (f"帧号未核对\n{issue.reason}\n悬停查看说明", None)
+                continue
             if path not in self.caps:
                 self.caps[path] = cv2.VideoCapture(str(path))
-            if mapped and raw_id in mapped.verified:
-                target = raw_id + mapped.offset
+            if not issue:
+                target = raw_id + self.checks[i].mapping.offset
                 title = f"{path.stem}  ·  #{target}"
-            elif allow_unsynced:
+            else:
                 fps = self.caps[path].get(cv2.CAP_PROP_FPS)
                 if not math.isfinite(fps) or fps <= 0:
+                    images[i] = ("录像帧率未知", None)
                     continue
                 target = round(stamp * fps)
-                title = f"{path.stem} · 未核对"
-            else:
-                images[i] = ("未核对帧号", None)
-                continue
+                title = f"{path.stem} · 估看（未核对）"
             image = self._grab(path, target)
             images[i] = (title if image is not None else "无对应画面", image)
         return (frame, stamp, raw_id, indices, allow_unsynced), images

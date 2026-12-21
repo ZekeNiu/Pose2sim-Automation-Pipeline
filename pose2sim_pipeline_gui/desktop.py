@@ -45,6 +45,7 @@ from .lab_ui import (
 )
 from .lab_forms import Setup, numbers
 from .lab_metrics import paired_model
+from .analysis_run import recover_analysis, run_analysis
 from .lab_projects import (
     fresh,
     new_trial,
@@ -52,12 +53,9 @@ from .lab_projects import (
     demo_project,
     trial_dirs,
     videos,
-    inputs_changed,
-    remember_inputs,
-    archive_results,
 )
 from .lab_canvas import CameraView
-from .lab_results import Results, ForceControls
+from .lab_results import Results, ForceControls, ForceInputs
 from .lab_studio import Studio
 from .paths import WORKSPACE_ROOT, CODE_ROOT, PROJECTS_DIR, SPORTS3D_PYTHON, ensure_workspace
 from .workspace import ProjectWorkspace, list_projects
@@ -97,13 +95,13 @@ def text_dialog(parent, title, text):
 
 
 class LabWindow(QMainWindow):
-    titles = ["环境", "项目", "校准", "视频", "参数", "运行"]
-    headings = ["环境管理", "项目", "相机校准", "视频与设备", "分析参数", "动作分析"]
+    titles = ["环境", "项目", "校准", "视频", "参数", "分析", "结果"]
+    headings = ["环境管理", "项目", "相机校准", "视频与设备", "分析参数", "动作分析", "分析结果"]
 
     def __init__(self):
         super().__init__()
         ensure_workspace()
-        self.setWindowTitle("MotionLab　·　动衡家庭生物力学实验室")
+        self.setWindowTitle("MotionLab")
         self.setWindowIcon(icon("mark", size=32))
         self.resize(1400, 900)
         self.setMinimumSize(1060, 705)
@@ -119,7 +117,7 @@ class LabWindow(QMainWindow):
         self.prefs = QSettings(str(WORKSPACE_ROOT / ".lab/settings.ini"), QSettings.IniFormat)
         self.nav = []
         for i, (title, sym) in enumerate(
-            zip(self.titles, ("machine", "folder", "cal", "cam", "tune", "pulse"))
+            zip(self.titles, ("machine", "folder", "cal", "cam", "tune", "pulse", "bars"))
         ):
             n = btn("   " + title, lambda index=i: self.go(index), sym, kind="nav")
             n.setCheckable(True)
@@ -179,9 +177,14 @@ class LabWindow(QMainWindow):
         self.studio = Studio(self)
         self.reports = Results(self)
         self.force = ForceControls(self)
-        self.actions, self.sections = tabs(["离线分析", "骨架与速度", "分析报告", "受力估算"], self.section)
-        for widget in (self.offline_page(), self.studio, self.reports, self.force.widget):
-            self.analysis.addWidget(widget)
+        self.result_views = QStackedWidget()
+        self.actions, analysis = tabs(["处理录像", "估算受力"], lambda i: self.section(i * 2))
+        self.result_actions, results = tabs(["查看运动", "查看报告"], lambda i: self.section(i * 2 + 1))
+        self.sections = [analysis[0], results[0], analysis[1], results[1]]
+        self.analysis.addWidget(self.offline_page())
+        self.analysis.addWidget(self.force.widget)
+        self.result_views.addWidget(self.studio)
+        self.result_views.addWidget(self.reports)
         for page in (
             self.environment_page(),
             self.project_page(),
@@ -189,11 +192,12 @@ class LabWindow(QMainWindow):
             self.video_page(),
             self.setup.params,
             self.analysis,
+            self.result_views,
         ):
             self.pages.addWidget(page)
         self.edit_top = btn("关键点校对", self.edit_points, "edit", kind="flat")
         sheet = col(
-            box(self.title, None, self.edit_top, self.actions),
+            box(self.title, None, self.edit_top, self.actions, self.result_actions),
             (self.pages, 1),
             self.console,
             margins=(28, 21, 28, 21),
@@ -226,7 +230,7 @@ class LabWindow(QMainWindow):
         self.readiness.update_gpu()
 
     def go(self, i):
-        if not 0 <= i < 6:
+        if not 0 <= i < len(self.nav):
             return
         if self.busy or (i >= 2 and not self.nav[i].isEnabled()):
             self.nav[self.pages.currentIndex()].setChecked(True)
@@ -235,11 +239,10 @@ class LabWindow(QMainWindow):
         self.nav[i].setChecked(True)
         self.title.setText(self.headings[i])
         self.actions.setVisible(i == 5)
+        self.result_actions.setVisible(i == 6)
         self.edit_top.setVisible(i == 5)
         self.update_controls()
-        if i == 0:
-            self.readiness.refresh()
-        elif i == 2 and self.setup.cal_pages.currentIndex() == 2 and self.setup.kineo is not None:
+        if i == 2 and self.setup.cal_pages.currentIndex() == 2 and self.setup.kineo is not None:
             self.setup.kineo.set_project(self.workspace.project_dir)
 
     def required(self, w, enabled, hint):
@@ -248,7 +251,7 @@ class LabWindow(QMainWindow):
         w.setCursor(Qt.PointingHandCursor if w.isEnabled() else Qt.ArrowCursor)
 
     def update_controls(self):
-        if not hasattr(self, "pages") or self.pages.count() != 6:
+        if not hasattr(self, "pages") or self.pages.count() != len(self.nav):
             return
         i = self.pages.currentIndex()
         selected = bool(self.workspace and self.trial)
@@ -281,24 +284,37 @@ class LabWindow(QMainWindow):
                 "请先选择项目" if not selected else "请先导入录像、选择设备或打开已有分析",
             )
         self.prev.setEnabled(not self.busy and i > 0)
-        self.next.setEnabled(not self.busy and i < 5 and self.nav[i + 1].isEnabled())
+        self.next.setEnabled(not self.busy and i + 1 < len(self.nav) and self.nav[i + 1].isEnabled())
         self.required(self.save_button, selected and not self.batch, "请先选单个项目")
         self.required(self.setup.cal_choices[2], selected and not self.batch, "请先选择单次项目")
         self.required(self.open_folder, selected, "请先选择项目")
         self.required(self.project_play, replayable, "请先生成轨迹或配套的运动文件和模型")
         reports = bool(selected and next(self.workspace.output_dir.rglob("*关节活动度.html"), None))
-        self.required(self.project_report, reports, "请先生成分析报告")
+        self.required(self.project_report, mot or reports, "请先生成运动文件或分析报告")
         for item in [self.edit_top, self.edit_video, self.review_video, self.open_video]:
             self.required(item, paths, "请先导入录像")
         self.required(self.preview_camera, has_capture, "请先添加设备或填写地址")
-        for j, valid in enumerate([True, replayable or has_project_video, mot, paths]):
+        for j, valid in enumerate([True, replayable or has_project_video, paths, mot]):
             self.required(
                 self.sections[j],
                 valid,
-                ["", "请先添加视频或设备", "请先完成逆运动学分析", "请先导入单人录像"][j],
+                ["", "请先添加视频或设备", "请先导入单人录像", "请先完成逆运动学分析"][j],
             )
-        if not self.busy and not self.sections[self.analysis.currentIndex()].isEnabled():
-            self.section(0)
+        for button, hint in zip(self.sections, (
+            "分析多机位录像，或根据已有运动文件生成报告",
+            "实时预览设备、查看录像或回放关键点与 OpenSim 运动",
+            "根据单人录像和实测体重估算受力",
+            "查看运动学、肌长、受力和双侧对照，导出报告",
+        )):
+            button.setAccessibleDescription(hint)
+            if button.isEnabled():
+                button.setToolTip(hint)
+        if not self.busy:
+            for group, stack in enumerate((self.analysis, self.result_views)):
+                if not self.sections[2 * stack.currentIndex() + group].isEnabled():
+                    index = int(not self.sections[group].isEnabled() and self.sections[2 + group].isEnabled())
+                    stack.setCurrentIndex(index)
+                    self.sections[2 * index + group].setChecked(True)
         has_config = selected and (self.workspace.project_dir / "Config.toml").is_file()
         ready = selected and (len(paths) >= 2 or mot)
         reason = "请至少导入两路录像，或使用已有运动文件"
@@ -324,15 +340,6 @@ class LabWindow(QMainWindow):
             has_extrinsics and not self.batch,
             "批处理使用原配置" if self.batch else "请先导入外参照片或录像",
         )
-        for button in self.reports.findChildren(type(self.project_play)):
-            if button.text() in ("Excel", "完整报告"):
-                ext = ".xlsx" if button.text() == "Excel" else ".html"
-                self.required(
-                    button,
-                    selected
-                    and any(p.parent.name == "reports" for p in self.workspace.output_dir.rglob("*" + ext)),
-                    "请先生成报告",
-                )
 
     def edit_points(self):
         from .pose_editor_ui import open_editor
@@ -343,13 +350,16 @@ class LabWindow(QMainWindow):
             open_editor(self)
 
     def section(self, n):
+        index, group = divmod(n, 2)
+        stack = (self.analysis, self.result_views)[group]
         if self.busy or not self.sections[n].isEnabled():
-            self.sections[self.analysis.currentIndex()].setChecked(True)
+            self.sections[2 * stack.currentIndex() + group].setChecked(True)
             return
         self.sections[n].setChecked(True)
-        self.analysis.setCurrentIndex(n)
-        if n == 3 and WEIGHTS_PATH_PRESENT() and not self.force.ready:
-            self.force.probe()
+        stack.setCurrentIndex(index)
+        self.go(5 + group)
+        if n == 2:
+            self.force.read_result()
 
     def preview(self, mode="trc"):
         path = stamp = coordinate = None
@@ -357,9 +367,12 @@ class LabWindow(QMainWindow):
             path = self.reports.motion.currentData()
             if self.reports.data is not None and len(self.reports.data.frame):
                 stamp = float(self.reports.data.frame.time.iloc[self.reports.slider.value()])
-                coordinate = (self.reports.joint.currentData(), self.reports.measure.currentData() == "speed")
+                if self.reports.panels.currentIndex() == 1:
+                    field = self.reports.spatial_field.currentData()
+                    coordinate = ("origin_speed_m_s" if field == "speed" else "origin_displacement_m", False)
+                else:
+                    coordinate = (self.reports.joint.currentData(), self.reports.measure.currentData() == "speed")
         self.studio.open_mode(mode, path, stamp, coordinate)
-        self.go(5)
         self.section(1)
 
     def message(self, text):
@@ -373,7 +386,7 @@ class LabWindow(QMainWindow):
 
     def alert(self, text):
         self.message(text)
-        error = QMessageBox(QMessageBox.Warning, "动衡", str(text)[:1800], parent=self)
+        error = QMessageBox(QMessageBox.Warning, "MotionLab", str(text)[:1800], parent=self)
         error.setTextFormat(Qt.PlainText)
         error.addButton("知道了", QMessageBox.AcceptRole)
         error.exec()
@@ -403,6 +416,7 @@ class LabWindow(QMainWindow):
         for page in [
             self.analysis.widget(0),
             self.force.widget,
+            self.reports,
             self.pages.widget(1),
             self.pages.widget(3),
             self.pages.widget(0),
@@ -462,6 +476,8 @@ class LabWindow(QMainWindow):
             event.ignore()
             return
         self.studio.shutdown()
+        self.force.reader.clear()
+        self.reports.muscle_panel.cancel()
         super().closeEvent(event)
 
     def environment_page(self):
@@ -529,8 +545,8 @@ class LabWindow(QMainWindow):
         compatibility = (
             "将重新安装相机校准界面依赖。"
             if caliscope
-            else f"本版已验证 Pose2Sim {VERIFIED_POSE2SIM_VERSION}。更新可能改变标定和分析结果，"
-            "需要复现已有实验时请保留原版。更新后建议先用示例复核。"
+            else f"本版已验证 Pose2Sim {VERIFIED_POSE2SIM_VERSION}。更新可能连带改变依赖、标定和分析结果，"
+            "请保留原安装包和工作区备份。更新后请重启并用示例复核。"
         )
         if not confirm(
             self, purpose, f"{compatibility}\n\n将修改这个解释器的依赖版本\n{SPORTS3D_PYTHON}\n\n是否继续？"
@@ -558,7 +574,7 @@ class LabWindow(QMainWindow):
         self.thumbs = [CameraView(), CameraView()]
         self.summary = note("")
         self.project_play = btn("回放", self.preview, "play")
-        self.project_report = btn("查看报告", lambda: self.open_report(".html"), "open")
+        self.project_report = btn("查看报告", self.view_report, "open")
         self.project_detail = col(
             self.project_title,
             self.description,
@@ -606,6 +622,7 @@ class LabWindow(QMainWindow):
         incoming = ProjectWorkspace(name)
         if not incoming.project_dir.is_dir():
             raise FileNotFoundError("项目目录不存在。")
+        recover_analysis(incoming)
         previous = self.workspace
         self.workspace = incoming
         try:
@@ -696,6 +713,9 @@ class LabWindow(QMainWindow):
             "\n".join(f"{i + 1:02d}　 {p.name}" for i, p in enumerate(files)) or "还没有正式录像"
         )
         self.force.refresh(self.trial)
+        self.estimate_force.setChecked(False)
+        self.estimate_force.setEnabled(bool(files))
+        self.optional_force.refresh(self.trial)
         self.reports.refresh(self.trial)
         self.studio.trial = self.trial
         self.studio.cache.clear()
@@ -970,6 +990,10 @@ class LabWindow(QMainWindow):
         self.analysis_status = label("", "status", True)
         self.analysis_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.full_run = self.reload_all = check("重新计算全部步骤")
+        self.estimate_force = check("同时估算地面反作用力")
+        self.optional_force = ForceInputs()
+        self.optional_force.fields.hide()
+        self.estimate_force.toggled.connect(self.optional_force.fields.setVisible)
         self.original_btn = btn("按原配置运行", lambda: self.analyze(existing=True))
         self.compute_btn = btn("开始分析", self.analyze, "play", True)
         self.config_btn = btn("检查配置", self.diff)
@@ -981,13 +1005,14 @@ class LabWindow(QMainWindow):
                     help_btn(
                         self,
                         "选择分析方式",
-                        "「开始分析」使用当前表单。保存前可核对差异。\n\n「按原配置运行」沿用项目配置。两种方式都会检查已有结果。\n\n重新计算会把旧结果移到历史目录。手工标点的修订版请从「关键点校对」继续分析，避免重做识别。",
+                        "「开始分析」使用当前表单。保存前可核对差异。\n\n「按原配置运行」沿用项目配置。两种方式都会检查已有结果。\n\n分析完成后才替换原结果并保留历史。中断或取消时原结果不变。校对版沿用手工点，只重算后续步骤。",
                     ),
                     None,
                 ),
                 self.analysis_status,
                 line(),
-                self.full_run,
+                box(self.full_run, 12, self.estimate_force, None),
+                self.optional_force.fields,
                 box(self.original_btn, self.config_btn, self.history_btn, None, self.compute_btn),
                 None,
                 gap=17,
@@ -1045,8 +1070,13 @@ class LabWindow(QMainWindow):
         self.analyze(calibration_only=True)
 
     def analyze(self, existing=False, calibration_only=False):
+        from .pose_editor import is_revision
+
         w = self.need()
         status = w.status()
+        reviewed = not calibration_only and is_revision(w.project_dir)
+        if not calibration_only and (not reviewed or status.is_batch):
+            w.require_unreviewed_analysis()
         existing = existing or status.is_batch
         if existing and not status.has_config:
             raise ValueError("请先保存此项目的设置。")
@@ -1056,17 +1086,24 @@ class LabWindow(QMainWindow):
             and not status.has_kinematics
             and len(videos(w.project_dir)) < 2
         ):
-            raise ValueError("离线三维分析至少需要两个机位。单机预览请使用骨架与速度。")
+            raise ValueError("离线三维分析至少需要两个机位。单机预览请打开「查看运动」。")
+        preview = None
         if not existing:
-            s = self.setup.read()
+            s, preview, diff = self.preview_text()
             if (
                 not calibration_only
                 and s.sync_times_seconds
                 and len(s.sync_times_seconds) not in (1, len(videos(w.project_dir)))
             ):
                 raise ValueError("同步事件时间应填一个通用时间，或每个机位各填一个。")
-            if not self.save_settings():
-                return
+            if preview and not preview.changed:
+                preview = None
+            if preview and preview.backup_required:
+                text_dialog(self, "核对分析参数", diff)
+                if not confirm(self, "分析参数", "本次使用新参数。完成后备份原配置并保存更改，是否继续？"):
+                    return
+        if reviewed and not status.has_calibration_toml:
+            raise ValueError("校对版缺少相机标定，请先在校准页完成标定。")
         if calibration_only or (not status.has_calibration_toml and self.setup.cal_pages.currentIndex() == 0):
             if not confirm(
                 self, "校准确认", "官方窗口可能需要确认角点。Y 接受，N 跳过，C 手动点选，H 表示不可见。"
@@ -1075,58 +1112,60 @@ class LabWindow(QMainWindow):
         skip = self.setup.skip.isChecked()
         full = self.full_run.isChecked()
         previous = status.has_kinematics or status.has_pose or status.has_pose_3d
-        if not calibration_only and previous:
-            from .pose_editor import is_revision
-
-            if is_revision(w.project_dir) and not confirm(
+        if reviewed:
+            if not confirm(
                 self,
-                "手工校对过的试次",
-                "重新识别会忽略手工校对。保留校对并继续分析，请取消后使用「关键点校对」中的另存并分析。仍按常规流程运行？",
+                "使用手工校对结果",
+                "保留校对点，跳过二维识别。仅在分析完成后更新后续结果。是否继续？",
             ):
                 return
+        elif not calibration_only and previous:
             if not confirm(
                 self,
                 "已有计算结果",
-                "如需重新分析，当前姿态、运动文件和报告将移到历史结果中，录像和校准资料保留。是否继续？",
+                "分析完成后将更新结果并保留历史。取消或中断时，原有结果保持不变。是否继续？",
             ):
                 return
+        force = force_trial = None
+        option = getattr(self, "estimate_force", None)
+        if not calibration_only and option is not None and option.isChecked():
+            force = self.optional_force.settings()
+            force_trial = self.trial
         run = PipelineRunner()
         self.console.show()
 
         def work(log):
-            if calibration_only:
-                result = run.run_steps(w.project_dir, ["calibration"], False, log)
-            elif not full and status.has_kinematics and not inputs_changed(w, skip):
-                log("核对现有输入后复用运动结果，仅重新生成报告。")
-                result = run.generate_reports(w.project_dir, log)
-            else:
-                for trial in trial_dirs(w.project_dir):
-                    if len(videos(trial)) < 2:
-                        raise ValueError(f"试次 {trial.name} 不足两个机位，已保留上次分析结果。")
-                if run.cancelled:
-                    return
-                if previous or full:
-                    saved = archive_results(w)
-                    log(f"已归档上次结果　{saved}")
-                result = run.run_all(w.project_dir, skip, log)
-                if result.ok:
-                    remember_inputs(w, skip)
-            if not result.ok and not run.cancelled:
-                raise ValueError(result.error_summary or "分析未完成，请查看运行日志。")
+            return run_analysis(
+                w, run, log, skip=skip, full=full, calibration_only=calibration_only, preview=preview
+            )
 
-        def done(_):
-            if run.cancelled:
-                self.message("已停止计算，可在历史结果中查找此前的分析。")
+        def done(committed):
+            if not committed:
+                self.message("已停止计算，原有结果保持不变。")
                 return
             self.console.hide()
             self.reload_project()
             self.message(
                 "校准流程结束，请查看重投影和检测质量。" if calibration_only else "分析完成，已更新报告。"
             )
-            if not calibration_only:
+            if force:
+                self.trials.setCurrentIndex(self.trials.findData(str(force_trial)))
+                if self.trial != force_trial or self.force.camera.findData(force.camera) < 0:
+                    self.message("运动学已保存，请在「估算受力」重新选择机位。")
+                    return
                 self.section(2)
+                self.force.fill(force)
+                self.force.run(after_motion=True)
+            elif not calibration_only:
+                self.section(3)
 
         self.run_task(work, done, cancel=run.cancel)
+
+    def view_report(self):
+        if self.trial and next((self.trial / "kinematics").glob("*.mot"), None):
+            self.section(3)
+        else:
+            self.open_report(".html")
 
     def open_report(self, suffix):
         w = self.need()
@@ -1137,7 +1176,7 @@ class LabWindow(QMainWindow):
             p for p in root.rglob("*" + suffix) if p.parent.name == "reports" and "forcepose" not in p.parts
         ]
         if not paths:
-            raise ValueError("尚未生成报告。请先在运行页完成离线分析。")
+            raise ValueError("尚未生成报告。请先到「分析 → 处理录像」生成报告。")
         if len(paths) > 1:
             names = {p.relative_to(root).as_posix(): p for p in paths}
             name, ok = QInputDialog.getItem(self, "选择报告", "试次", list(names), 0, False)
@@ -1148,7 +1187,7 @@ class LabWindow(QMainWindow):
 
     def guide(self):
         dialog = QDialog(self)
-        dialog.setWindowTitle("动衡 · 使用指南")
+        dialog.setWindowTitle("MotionLab · 使用指南")
         dialog.resize(860, 680)
         layout = QVBoxLayout(dialog)
         view = QTextBrowser()
@@ -1160,7 +1199,7 @@ class LabWindow(QMainWindow):
             if path.is_file():
                 view.setMarkdown(path.read_text(encoding="utf-8"))
             else:
-                view.setPlainText("项目 → 载入示例 → 运行 → 按原配置运行。")
+                view.setPlainText("项目 → 载入示例 → 分析 → 按原配置运行。")
             view.verticalScrollBar().setValue(0)
 
         def navigate(url):
@@ -1171,7 +1210,7 @@ class LabWindow(QMainWindow):
                 QDesktopServices.openUrl(url)
 
         topics = [
-            "动衡使用说明",
+            "MotionLab使用说明",
             "安装与迁移",
             "实时分析",
             "Kineo说明",
@@ -1190,14 +1229,9 @@ class LabWindow(QMainWindow):
         dialog.exec()
 
 
-def WEIGHTS_PATH_PRESENT():
-    from .forcepose_runtime import WEIGHTS_PATH
-
-    return WEIGHTS_PATH.is_file()
-
-
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("MotionLab")
     style(app)
     window = LabWindow()
 

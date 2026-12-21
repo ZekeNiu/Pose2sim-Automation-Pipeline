@@ -17,8 +17,11 @@ from .lab_ui import btn, box, col, combo, label, check, help_btn, icon
 from .lab_projects import videos
 from .lab_metrics import paired_model
 from .lab_canvas import Trace, CurveLegend
+from .lab_force_view import ForcePlot, ForceReader, zoom_buttons
+from .lab_anatomy_view import AnatomyView
 from .lab_deck import ViewDeck, split
 from .lab_observer import Observer
+from .lab_watch import Watch
 from .lab_replay import Decoder, nearest_index, recording, version
 from .lab_metrics import angular_velocity as angular_velocity
 
@@ -120,7 +123,7 @@ class Studio(QWidget):
         self.last = None
         self.times = deque(maxlen=40)
         self.mode = combo(
-            [("关键点骨架", "trc"), ("OpenSim 骨骼", "osim"), ("视频重算", "video"), ("现场采集", "camera")]
+            [("关键点骨架", "trc"), ("OpenSim 模型", "osim"), ("视频重算", "video"), ("现场采集", "camera")]
         )
         self.mode.setFixedWidth(171)
         self.source = combo([])
@@ -149,36 +152,88 @@ class Studio(QWidget):
         self.bones, self.sticks = self.deck.bones, self.deck.sticks
         self.observer = Observer()
         self.observer.setMinimumWidth(240)
+        self.anatomy = AnatomyView(self)
+        self.watch = Watch(self)
+        self.muscle_request = None
         self.graph = Trace()
+        self.muscle_graph = Trace()
+        self.kin_toggle = check("运动学", True)
+        self.muscle_toggle = check("肌长")
+        self.muscle_toggle.hide()
+        self.kin_toggle.toggled.connect(self.toggle_kin)
+        self.muscle_toggle.toggled.connect(self.toggle_muscle)
+        self.dual = check("双轴叠加")
+        self.dual.setToolTip("两类曲线叠加，分别读取左右纵轴")
+        self.dual.setEnabled(False)
+        self.pair = combo([("运动学 + 受力", (0, 2)), ("运动学 + 肌长", (0, 1)), ("肌长 + 受力", (1, 2))])
+        self.pair.setFixedWidth(155)
+        self.pair.setAccessibleName("左轴和右轴")
+        self.pair.setToolTip("前者使用左轴，后者使用右轴")
+        self.pair.currentIndexChanged.connect(self.arrange)
+        self.pair.hide()
+        self.dual.toggled.connect(self.arrange)
+        self.manual_range = None
+        self.want_force = True
+        self.force_focus = None
+        self.force_toggle = check("受力", True)
+        self.force_toggle.hide()
+        self.force_toggle.toggled.connect(self.toggle_force)
+        self.force_plot = ForcePlot()
+        self.force_plot.hide()
+        self.force_plot.trace.selected.connect(self.seek_force)
+        self.traces = (self.graph, self.muscle_graph, self.force_plot.trace)
+        for trace in self.traces:
+            trace.rangeChanged.connect(self.zoom_time)
+        self.force_plot.changed.connect(self.force_changed)
+        self.force_reader = ForceReader(self, self.set_force)
         self.chart_title = label("", "status")
         self.chart_title.setMaximumWidth(350)
         self.legend = CurveLegend()
         self.compare_btn = btn("比较曲线", self.observer.choose_comparison, "tune", kind="flat")
-        self.compare_btn.setToolTip("独立选择 2 至 4 条同一单位的曲线")
+        self.compare_btn.setToolTip("选择一条或多条同一单位的曲线")
         self.compare_btn.setEnabled(False)
-        self.follow_btn = btn("跟随读数", lambda: self.observer.set_comparison(()), kind="flat")
-        self.follow_btn.setToolTip("结束比较，恢复点击读数切换单条曲线")
-        self.follow_btn.hide()
-        self.chart = col(
-            box(self.chart_title, (self.legend, 1), self.follow_btn, self.compare_btn, gap=6), self.graph, gap=2
-        )
-        self.graph.installEventFilter(self)
-        self.graph.setCursor(Qt.PointingHandCursor)
+        a = self.anatomy
+        self.headers = (box(self.chart_title, (self.legend, 1), self.compare_btn, gap=6),
+                        box(a.title, a.unit, (a.legend, 1), a.choose, gap=6), self.force_plot.header)
+        self.toggles = (self.kin_toggle, self.muscle_toggle, self.force_toggle)
+        self.axes = tuple(label("", "muted") for _ in self.traces)
+        self.zoomers = (zoom_buttons(self.graph), zoom_buttons(self.muscle_graph), self.force_plot.zoom)
+        self.rows = (col(self.headers[0], (self.graph, 1), gap=1),
+                     col(self.headers[1], (self.muscle_graph, 1), gap=1), self.force_plot)
+        self.chart = col(*[(row, 1) for row in self.rows], gap=3)
+        self.rows[1].hide()
+        self.arrangement = None
+        self.chart.installEventFilter(self)
+        for i, (header, toggle, axis) in enumerate(zip(self.headers, self.toggles, self.axes)):
+            axis.hide()
+            header.layout().insertWidget(0, axis)
+            close = btn("", toggle.click, "close", kind="help")
+            close.setFixedSize(22, 22)
+            close.setToolTip(f"关闭{toggle.text()}图")
+            close.setAccessibleName(close.toolTip())
+            if i < 2:
+                header.layout().addWidget(self.zoomers[i])
+                self.traces[i].installEventFilter(self)
+                self.traces[i].setCursor(Qt.CrossCursor)
+            header.layout().addWidget(close)
         self.viewer = split(self.deck, self.observer, sizes=[760, 282])
         self.viewer.setStretchFactor(0, 1)
         self.viewer.setStretchFactor(1, 0)
         self.transport = box(
             self.play_btn, self.end_btn, self.prev, (self.slider, 1), self.next, self.clock, gap=6
         )
+        self.chart_tools = box(label("曲线", "muted"), *self.toggles, None, self.dual, self.pair, gap=14)
         self.splitter = split(
-            col((self.viewer, 1), self.transport, gap=5), self.chart, vertical=True, sizes=[490, 148]
+            col((self.viewer, 1), self.transport, self.chart_tools, gap=4), self.chart, vertical=True, sizes=[490, 148]
         )
         self.help = help_btn(
             self,
             "回放和画面布局",
             "选择已有的轨迹或模型会自动显示第一帧。拖动时间轴、点击下方曲线或按左右方向键逐帧检查，空格播放或暂停。\n\n"
             "按住骨架拖动可旋转，滚轮缩放，双击复位。旋转时暂停动作，便于观察同一姿势。\n\n"
-            "默认点击读数切换下方曲线。点「比较曲线」独立选择 2 至 4 条同一单位的曲线。点「跟随读数」恢复单条显示。\n\n"
+            "默认点击读数切换下方曲线。点「比较曲线」选择一条或多条同一单位的曲线。在「编辑曲线」中保留一条即可恢复单条显示。\n\n"
+            "在 OpenSim 画面右上角打开图层。选中肌肉后可查看各束长度，或用「肌长」跨部位比较。\n\n"
+            "勾选两类以上曲线时可用「双轴叠加」，三类同时开启时可选择组合。滚轮缩放时间，右键拖动平移，双击复位。按住 Ctrl 点击方向可比较多组受力。\n\n"
             "拖动画面标题可以交换位置，拖动分隔线调整大小。用「画面」菜单添加或关闭机位、三维视图和曲线。\n\n"
             "原片优先按轨迹、同步和人物匹配记录核对。无法确认帧号时默认留空。可在「画面」里选择按时间估看，未核对的画面不能用于逐帧比较。\n\n"
             "视频重算会重新识别每帧人体。现场采集需要先在视频页添加设备。切换模式或离开页面会结束采集并关闭录像。",
@@ -187,7 +242,8 @@ class Studio(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         layout.addWidget(
-            box(self.mode, (self.source, 1), self.export_btn, self.save_csv, self.layout_btn, self.help, gap=7)
+            box(self.mode, (self.source, 1), self.export_btn, self.save_csv,
+                self.layout_btn, self.help, gap=7)
         )
         layout.addWidget(self.status_row)
         layout.addWidget(self.splitter, 1)
@@ -217,15 +273,148 @@ class Studio(QWidget):
         self.status.setToolTip(text)
         self.status_row.setVisible(bool(text or self.stats.text()))
 
+    def seek_force(self, stamp):
+        if self.record and self.force_plot.data:
+            data = self.force_plot.data
+            sample = data.index_at(stamp, linked=True)
+            if sample is None:
+                return
+            stamp = float(data.times[sample])
+            i = data.motion_index(self.record.times, stamp)
+            if i is None:
+                return
+            self.pause_playback()
+            self.seek(i)
+            self.focus_sample(stamp, data)
+
+    def zoom_time(self, window):
+        self.manual_range = window
+        for graph in self.traces:
+            graph.set_range(window)
+        self.replot()
+
+    def focus_sample(self, stamp, data):
+        self.force_focus = (data.result.output_dir, float(stamp))
+        if self.record and self.force_plot.data:
+            self.replot()
+
+    def refresh_force(self, data, motion):
+        self.force_reader.clear()
+        self.set_force(None)
+        if self.closed or not self.record or not self.source.currentData() or not data or not data.current:
+            return
+        source = Path(self.source.currentData())
+        if motion == source:
+            self.set_force(data)
+        else:
+            self.force_reader.request(self.trial, data.settings, source)
+
+    def set_force(self, data):
+        valid = bool(data and data.linked and self.record)
+        if not valid:
+            self.watch.reset(force_only=True)
+        self.force_plot.bind(data if valid else None)
+        self.force_toggle.setVisible(valid)
+        if valid:
+            self.force_toggle.setToolTip(f"地面反作用力估算 · {data.settings.camera}")
+            with QSignalBlocker(self.force_toggle):
+                self.force_toggle.setChecked(self.want_force)
+        self.arrange(reopen=valid and self.want_force and not self.kin_toggle.isChecked()
+                     and not self.muscle_toggle.isChecked())
+        if valid:
+            self.replot()
+
+    def toggle_force(self, value):
+        self.want_force = value
+        self.arrange(reopen=value)
+        self.replot()
+
+    def toggle_kin(self, value):
+        self.arrange(reopen=value)
+        self.replot()
+
+    def toggle_muscle(self, value):
+        if value and not self.anatomy.curves:
+            self.pause_playback()
+            self.anatomy.load(compare=True)
+        else:
+            if not value:
+                self.anatomy.want_compare = False
+                self.anatomy.follow(False)
+            self.show_muscles(value)
+
+    def show_muscles(self, visible):
+        with QSignalBlocker(self.muscle_toggle):
+            self.muscle_toggle.setChecked(visible)
+        self.arrange(reopen=visible)
+        self.replot()
+
+    def force_changed(self):
+        for trace in self.traces[:2]:
+            if trace.secondary is self.force_plot.trace:
+                trace.update()
+
+    def arrange(self, *_args, reopen=False):
+        shown = [i for i, flag in enumerate(self.toggles) if flag.isChecked() and
+                 (i == 0 or (i == 1 and self.anatomy.curves) or (i == 2 and self.force_plot.data))]
+        self.dual.setEnabled(len(shown) >= 2)
+        dual = self.dual.isChecked() and len(shown) >= 2
+        self.pair.setVisible(dual and len(shown) == 3)
+        if dual and len(shown) == 3:
+            pair = tuple(self.pair.currentData())
+            shown = [*pair, *(i for i in shown if i not in pair)]
+        layout = (tuple(shown), dual) if shown else None
+        old = self.arrangement
+        self.arrangement = layout
+        if reopen and shown:
+            self.chart.show()
+        if layout == old and shown:
+            return
+        primary, secondary = shown[:2] if dual else (-1, -1)
+        visible = [i for i in shown if i != secondary]
+        # Keep both axis controls directly above the shared plot.
+        for i, (header, row) in enumerate(zip(self.headers, self.rows)):
+            if header.parentWidget() != row:
+                row.layout().insertWidget(0, header)
+                header.show()
+            row.setVisible(i in visible)
+        if dual:
+            self.rows[primary].layout().insertWidget(1, self.headers[secondary])
+            self.headers[secondary].show()
+        for pos, i in enumerate(visible):
+            self.chart.layout().insertWidget(pos, self.rows[i], 1)
+        for i, (trace, axis) in enumerate(zip(self.traces, self.axes)):
+            trace.setVisible(i != secondary)
+            trace.show_time = bool(visible) and i == visible[-1]
+            trace.secondary = self.traces[secondary] if i == primary else None
+            trace.reserve_right = dual
+            trace.setMinimumHeight(82 if trace.show_time else 57)
+            trace.update()
+            axis.setVisible(i in (primary, secondary))
+            axis.setText("右轴" if i == secondary else "左轴")
+            self.zoomers[i].setVisible(bool(shown) and i == shown[0])
+        if not shown:
+            self.chart.hide()
+            return
+        if old and len(old[0]) == len(shown) and old[1] == dual:
+            return
+        a, b = self.splitter.sizes()
+        target = (208 if len(shown) == 2 else 295) if dual else (155, 266, 324)[len(shown)-1]
+        if a + b > 0:
+            self.splitter.setSizes([max(160, a+b-target), target])
+
     def eventFilter(self, obj, e):
+        if obj is self.chart and e.type() == QEvent.Show and self.arrangement is None:
+            if not self.kin_toggle.isChecked():
+                self.kin_toggle.setChecked(True)
+            else:
+                self.arrange()
         if hasattr(self, "bones") and obj in (self.bones, self.sticks) and e.type() == QEvent.MouseButtonPress:
             self.pause_playback()
-        if obj is getattr(self, "graph", None) and e.type() in (QEvent.MouseButtonPress, QEvent.MouseMove):
-            if self.record and e.buttons() & Qt.LeftButton and self.graph.samples:
+        if obj in (self.graph, self.muscle_graph) and e.type() in (QEvent.MouseButtonPress, QEvent.MouseMove):
+            if self.record and e.buttons() & Qt.LeftButton and obj.samples:
                 self.pause_playback()
-                k = max(0, min(1, (e.position().x() - 56) / max(1, self.graph.width() - 80)))
-                a, b = self.graph.samples[0][0], self.graph.samples[-1][0]
-                self.seek(nearest_index(self.record.times, a + k * (b - a)))
+                self.seek(nearest_index(self.record.times, obj.time_at(e.position().x())))
         return super().eventFilter(obj, e)
 
     def show_menu(self):
@@ -258,6 +447,21 @@ class Studio(QWidget):
         self.pool.shutdown(wait=False, cancel_futures=True)
 
     def release_file(self):
+        self.manual_range = None
+        for graph in self.traces:
+            graph.set_range(None)
+            graph.domain = None
+        self.force_focus = None
+        self.muscle_request = None
+        self.watch.reset()
+        self.anatomy.clear()
+        self.muscle_toggle.hide()
+        with QSignalBlocker(self.muscle_toggle), QSignalBlocker(self.kin_toggle):
+            self.muscle_toggle.setChecked(False)
+            self.kin_toggle.setChecked(True)
+        self.muscle_graph.samples, self.muscle_graph.overlays = [], []
+        self.force_reader.clear()
+        self.set_force(None)
         if self.pending:
             self.pending[1].set()
             self.pending[0].cancel()
@@ -335,7 +539,6 @@ class Studio(QWidget):
         self.graph.update()
         self.chart_title.clear()
         self.legend.set_entries([])
-        self.follow_btn.hide()
         self.compare_btn.setEnabled(False)
         self.stats.clear()
         self.clock.clear()
@@ -354,7 +557,7 @@ class Studio(QWidget):
         self.layout_btn.setEnabled(True)
         self.source.setToolTip(self.source.currentText())
         self.observer.update_values({})
-        self.caption = "OpenSim 骨骼" if mode == "osim" else "关键点骨架"
+        self.caption = "OpenSim 模型" if mode == "osim" else "关键点骨架"
         self.deck.main.header.text.setText(self.caption)
         self.set_play_label("播放" if file_mode else "连接设备" if mode == "camera" else "重算")
         self.status_text()
@@ -378,6 +581,7 @@ class Studio(QWidget):
         if not self.source.currentData():
             self.empty("未找到可用运动数据")
             return
+        self.clear_camera_views()
         path = Path(self.source.currentData())
         try:
             key = version(path)
@@ -396,18 +600,37 @@ class Studio(QWidget):
         self.sticks.message = message
         self.sticks.update()
         self.deck.canvas.setCurrentWidget(self.sticks)
+        self.clear_camera_views()
+
+    def clear_camera_views(self):
         self.deck.show_images({})
         for i, tile in enumerate(self.deck.tiles):
             tile.header.text.setText(self.deck.names[i])
+            tile.view.setToolTip("")
+            tile.view.setAccessibleDescription("")
+
+    def focus_muscle(self, key, mode, source, tracks):
+        if self.pending:
+            self.muscle_request = key, mode, source, tracks
+            return
+        if (not self.record or not self.model or self.model["source"] != source
+                or not np.array_equal(self.record.times, tracks["times"])):
+            self.host.message("运动文件或模型有变化，请重新打开肌长报告。")
+            return
+        self.anatomy.load(on_ready=lambda: self.anatomy.show_track(key, mode), tracks=tracks)
 
     def ready(self, data):
         if data is None:
             return
         self.record = data
+        for graph in self.traces:
+            graph.domain = (data.times[0], data.times[-1])
         self.model = data.model
         self.history = data.history
         if data.model is not None:
             self.bones.load(data.model)
+            self.anatomy.overlay.show()
+            self.muscle_toggle.show()
             self.deck.canvas.setCurrentWidget(self.bones)
             self.observer.use_mot(data.mot, prepared=(data.catalog, data.history))
             if self.pending_coordinate:
@@ -426,11 +649,20 @@ class Studio(QWidget):
             self.slider.setRange(0, len(data.times) - 1)
         i = nearest_index(data.times, self.seek_time) if self.seek_time is not None else 0
         self.seek_time = None
+        self.index = i
         self.seek(i)
+        if self.muscle_request:
+            request, self.muscle_request = self.muscle_request, None
+            self.focus_muscle(*request)
+        force = getattr(self.host, "force", None)
+        if force and force.trial == self.trial and force.data and force.data.current:
+            # The same filename may have been replaced by a new reconstruction.
+            self.force_reader.request(self.trial, force.data.settings, Path(self.source.currentData()))
 
     def locating(self):
         for i in self.deck.visible:
-            self.deck.tiles[i].header.text.setText(self.deck.names[i] + " · 定位中")
+            checking = self.decoder and self.decoder.track and i not in self.decoder.checks
+            self.deck.tiles[i].header.text.setText(self.deck.names[i] + (" · 正在核对录像" if checking else " · 定位中"))
 
     def request_images(self):
         if self.record and self.decoder and self.index < len(self.record.times):
@@ -451,7 +683,15 @@ class Studio(QWidget):
     def seek(self, i):
         if self.record is None:
             return
+        if self.index != i:
+            self.force_focus = None
         i = self.index = max(0, min(len(self.history) - 1, int(i)))
+        if self.manual_range:
+            a, b = self.manual_range
+            t = self.record.times[i]
+            if not a <= t <= b:
+                left = max(self.record.times[0], min(t-(b-a)*.5, self.record.times[-1]-(b-a)))
+                self.manual_range = (left, left + b-a)
         with QSignalBlocker(self.slider):
             self.slider.setValue(i)
         self.prev.setEnabled(i > 0)
@@ -591,6 +831,7 @@ class Studio(QWidget):
     def tick(self):
         if self.closed:
             return
+        self.anatomy.poll()
         while self.logs:
             self.host.message(self.logs.popleft())
         if self.export and self.export[0].done():
@@ -628,15 +869,16 @@ class Studio(QWidget):
                         self.deck.show_images(images)
                         for i, tile in enumerate(self.deck.tiles):
                             name, image = images.get(i, ("", None))
+                            explanation = self.decoder.guidance(i, key[2]) if self.record else ""
+                            tile.view.setToolTip(explanation)
+                            tile.view.setAccessibleDescription(explanation)
                             if self.mode.currentData() == "video" and image is not None:
                                 name = self.deck.names[i] + " · 首帧"
                             tile.header.text.setText(name if image is not None else self.deck.names[i])
             except Exception as exc:
                 self.decoder.close()
                 self.decoder = None
-                self.deck.show_images({})
-                for i, tile in enumerate(self.deck.tiles):
-                    tile.header.text.setText(self.deck.names[i])
+                self.clear_camera_views()
                 self.status_text("原片解码失败，仍可查看骨架。")
                 self.host.message(str(exc))
         if self.playing and self.record:
@@ -662,27 +904,49 @@ class Studio(QWidget):
             times = self.record.times
             start = min(max(times[0], now - 5), max(times[0], times[-1] - 10))
             a, b = np.searchsorted(times, [start, start + 10 + 1e-6])
+            if self.manual_range:
+                a = max(0, int(times.searchsorted(self.manual_range[0]))-1)
+                b = min(len(times), int(times.searchsorted(self.manual_range[1], side="right"))+1)
+                for trace in self.traces:
+                    trace.set_range(self.manual_range)
             points = self.history[a:b]
             current = self.history[self.index][1]
-            self.graph.cursor = now
+            self.graph.cursor = self.muscle_graph.cursor = now
+            if self.force_plot.data is not None and points:
+                force_stamp = now
+                if self.force_focus:
+                    run, stamp = self.force_focus
+                    data = self.force_plot.data
+                    if run == data.result.output_dir and data.motion_index(times, stamp) == self.index:
+                        force_stamp = stamp
+                self.force_plot.move_cursor(now, (points[0][0], points[-1][0]), sample_time=force_stamp)
         else:
             recent = list(self.history)
             points = [p for p in recent if p[0] >= recent[-1][0] - 10]
             current = recent[-1][1]
             self.graph.cursor = None
         self.observer.update_values(current)
+        self.watch.update()
+        if self.anatomy.curves and self.record and self.history and self.muscle_toggle.isChecked():
+            self.anatomy.plot(a, b)
         comparing = bool(self.observer.comparison)
-        self.follow_btn.setVisible(comparing)
         self.compare_btn.setEnabled(self.observer.can_compare)
         self.compare_btn.setText("编辑曲线" if comparing else "比较曲线")
         if comparing:
             title, entries = self.observer.comparison_labels(current)
         else:
-            title = f"{self.observer.title}   {self.observer.unit}" if self.observer.field else ""
+            unit = self.observer.unit
+            value = number(current.get(self.observer.field), ".1f" if unit.startswith("°") else ".2f")
+            title = f"{self.observer.title}   {value} {unit}" if self.observer.field else ""
             entries = []
         self.chart_title.setText(title)
         self.chart_title.setToolTip(title)
-        self.legend.set_entries(entries)
+        self.graph.styles = self.observer.plot_styles
+        tone = self.graph.styles[0].color if not comparing and self.graph.styles else ""
+        if tone != getattr(self, "_chart_tone", ""):
+            self._chart_tone = tone
+            self.chart_title.setStyleSheet(f"color:{tone};font-weight:600" if tone else "")
+        self.legend.set_entries(entries, self.graph.styles if entries else ())
         series = trend_samples(points, self.observer.plot_fields)
         self.graph.samples = series[0] if series else []
         self.graph.overlays = series[1:]

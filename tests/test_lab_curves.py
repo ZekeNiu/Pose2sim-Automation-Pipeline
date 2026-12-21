@@ -5,10 +5,10 @@ import math
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import QObject, Qt, QEvent, QCoreApplication
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt
 from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton
 
-from pose2sim_pipeline_gui.lab_canvas import CURVE_COLORS, trace_path
+from pose2sim_pipeline_gui.lab_canvas import curve_style, trace_path
 from pose2sim_pipeline_gui.lab_metrics import Metric, point_catalog
 from pose2sim_pipeline_gui.lab_observer import Observer, SelectionDialog
 from pose2sim_pipeline_gui.lab_studio import Studio, trend_samples
@@ -92,7 +92,6 @@ def test_single_follow_and_comparison_are_independent(observer):
         [KNEES[0], HIPS[0] + "_s"],
         [KNEES[0], "pelvis_speed_m_s"],
         [KNEES[0], "missing"],
-        [*KNEES, *HIPS, "neck_deg"],
     ],
 )
 def test_invalid_comparison_preserves_plot(observer, fields):
@@ -110,7 +109,9 @@ def test_comparison_draft_units_search_order_and_cancel(observer):
     for k in KNEES:
         dialog.buttons[k].click()
     assert dialog.selected_fields() == [*HIPS, *KNEES]
-    assert not dialog.buttons["right_elbow_deg"].isEnabled()
+    dialog.buttons["right_elbow_deg"].click()
+    assert len(dialog.selected_fields()) == 5 and dialog.confirm.isEnabled()
+    dialog.buttons["right_elbow_deg"].click()
     dialog.tags[0].click()
     assert dialog.buttons["right_elbow_deg"].isEnabled()
     dialog.groups.setCurrentIndex(dialog.groups.findData("°/s"))
@@ -178,7 +179,11 @@ def test_four_colors_and_follow_button_with_live_missing_channel(gui):
     try:
         fields = (*KNEES, *HIPS)
         s.history = [
-            (i / 30, {field: 10 * j + i if i != 4 or j != 2 else None for j, field in enumerate(fields)}, True)
+            (
+                i / 30,
+                {field: 10 * j + i if i != 4 or j != 2 else None for j, field in enumerate(fields)},
+                True,
+            )
             for i in range(5)
         ]
         s.observer.set_comparison(fields)
@@ -189,10 +194,62 @@ def test_four_colors_and_follow_button_with_live_missing_channel(gui):
         assert not s.legend.grab().isNull()
         image = s.graph.grab().toImage()
         colors = {image.pixelColor(x, y).name() for y in range(image.height()) for x in range(image.width())}
-        assert set(CURVE_COLORS) <= colors
-        assert not s.follow_btn.isHidden()
-        s.follow_btn.click()
-        assert not s.graph.overlays and s.follow_btn.isHidden() and not s.legend.entries
+        expected = [curve_style(m) for key in fields for m in point_catalog() if m.field == key]
+        assert len({s.color for s in expected}) == 4
+        assert {s.color for s in expected} <= colors
+        assert tuple(expected) == s.graph.styles == s.legend.styles
+        s.observer.set_comparison(fields[::-1])
+        assert s.legend.styles == s.graph.styles == tuple(reversed(expected))
+        s.observer.set_comparison(fields[1:])
+        assert s.legend.styles == tuple(expected[1:])
+        assert not hasattr(s, "follow_btn")
+        s.observer.set_comparison(())
+        assert not s.graph.overlays and not s.legend.entries
     finally:
         s.shutdown()
         s.deleteLater()
+
+
+def test_styles_encode_joint_side_and_motion(gui):
+    from pose2sim_pipeline_gui.lab_metrics import _axis
+
+    def style_of(name):
+        group, joint, title = _axis(name)
+        return curve_style(Metric(group, joint, title, "", name + "_deg", coordinate=name))
+
+    hips = [style_of("hip_" + axis + "_l") for axis in ("flexion", "adduction", "rotation")]
+    assert len(set(hips)) == 3 and len({x.dash for x in hips}) == 3
+    assert hips[0] == curve_style(next(m for m in point_catalog() if m.field == "left_hip_deg"))
+    assert hips[0].color != style_of("hip_flexion_r").color
+    assert hips[0].shape == style_of("hip_flexion_r").shape == 0
+    fields = [m for m in point_catalog() if m.field.startswith("pelvis_") and m.unit == "m/s"]
+    assert len({curve_style(m) for m in fields}) == 4
+    assert len({curve_style(m) for m in point_catalog() if m.unit == "m/s"}) == sum(
+        m.unit == "m/s" for m in point_catalog()
+    )
+
+
+def test_selector_symbols_survive_removal_and_unit_change(observer):
+    dialog = SelectionDialog(observer, point_catalog(), [*HIPS, *KNEES], HIPS[0], compare_unit="°")
+    try:
+        tag = dialog.tags[1]
+        original = tag.styleSheet(), tag.text()
+        assert not tag.icon().isNull()
+        dialog.tags[0].click()
+        dialog.groups.setCurrentIndex(dialog.groups.findData("°/s"))
+        assert (dialog.tags[0].styleSheet(), dialog.tags[0].text()) == original
+    finally:
+        dialog.deleteLater()
+
+
+def test_four_curves_keep_joint_side_and_direction_when_narrow(gui):
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    from pose2sim_pipeline_gui.lab_canvas import fit_curve_name
+
+    font = QFont()
+    font.setPixelSize(13)
+    metrics = QFontMetrics(font)
+    width = metrics.horizontalAdvance("左髋屈伸")
+    assert fit_curve_name("左髋 · 内收 / 外展", metrics, width) == "左髋收展"
+    assert fit_curve_name("右髋 · 内旋 / 外旋", metrics, width) == "右髋旋转"

@@ -1,18 +1,20 @@
 """Exercise checklist and device UI without opening cameras or downloading any models."""
 
-from pathlib import Path
-from types import SimpleNamespace
 import json
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import Qt, QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QApplication, QPlainTextEdit, QPushButton, QWidget
-from pose2sim_pipeline_gui import lab_readiness as readiness, lab_devices as devices
-from pose2sim_pipeline_gui.models import EnvironmentStatus
+
+from pose2sim_pipeline_gui import lab_devices as devices
+from pose2sim_pipeline_gui import lab_readiness as readiness
 from pose2sim_pipeline_gui.kineo_ui import KineoPanel, runtime
+from pose2sim_pipeline_gui.models import EnvironmentStatus
 
 
 @pytest.fixture
@@ -153,7 +155,7 @@ def test_environment_actions_track_status_without_global_task(status, ui, monkey
         "cuda.check",
         "cuda.remove",
     } <= pane.actions.keys()
-    pane.prepare.click()
+    pane.prepare.trigger()
     assert actions == ["download"] and host.busy is False
     pane.more.click()
     assert host.environment_log.isVisible()
@@ -163,13 +165,15 @@ def test_environment_actions_track_status_without_global_task(status, ui, monkey
     host.trial = None
     pane.refresh()
     wait(lambda: pane._job is None)
-    assert pane.prepare.isHidden() and pane.cuda.isEnabled() and pane.kineo.isEnabled()
+    assert not pane.prepare.isVisible() and pane.cuda.isEnabled() and pane.kineo.isEnabled()
     assert pane.force.isEnabled()
     assert "4 / 4" in pane.total.text()
 
 
-def test_gpu_preference_distinguishes_pending_switch_from_loaded_backend(ui, host):
+def test_gpu_preference_distinguishes_pending_switch_from_loaded_backend(ui, host, monkeypatch):
     register, _ = ui
+    # A verified setup must have installed the extension, even on CPU-only test machines.
+    monkeypatch.setattr(readiness.components, "installed", lambda key: key == "cuda")
     pane = register(readiness.ReadinessPage(host))
     pane.update_gpu()
     assert "CUDA 已加载" in host.cuda_label.text()
@@ -324,6 +328,112 @@ def immediate_job(work, done, finally_=None, cancel=None):
             finally_()
 
 
+def test_environment_navigation_probes_once_per_window(ui, status, monkeypatch, tmp_path):
+    from pose2sim_pipeline_gui import desktop
+
+    register, wait = ui
+    calls = []
+    monkeypatch.setattr(desktop, "ensure_workspace", lambda: None)
+    monkeypatch.setattr(desktop, "PROJECTS_DIR", tmp_path)
+    monkeypatch.setattr(desktop, "list_projects", lambda: [])
+    monkeypatch.setattr(desktop.LabWindow, "accelerator", lambda self: None)
+    monkeypatch.setattr(readiness, "inspect_local", lambda: calls.append("base") or readiness.assess(status))
+    monkeypatch.setattr(readiness.components, "installed", lambda key: True)
+    monkeypatch.setattr(
+        readiness.components, "diagnose", lambda *_: pytest.fail("automatic optional component probe")
+    )
+    for i in (1, 2):
+        root = tmp_path / str(i)
+        monkeypatch.setattr(desktop, "WORKSPACE_ROOT", root)
+        monkeypatch.setattr(readiness, "WORKSPACE_ROOT", root)
+        window = register(desktop.LabWindow())
+        window.show()
+        window.environment_log.setPlainText("不以详情内容判断是否检查过")
+        assert len(calls) == i - 1
+        window.nav[0].click()
+        wait(lambda: window.readiness._job is None)
+        assert len(calls) == i and str(root) in window.environment_log.toPlainText()
+        window.environment_log.clear()
+        for section in (1, 0, 0, 1, 0):
+            window.nav[section].click()
+            assert window.readiness._job is None
+        assert len(calls) == i and window.readiness.states["engine"].text() == "可用"
+        window.close()
+
+
+def test_base_change_invalidates_without_silent_rescan(ui, host, status, monkeypatch):
+    register, wait = ui
+    stamp = [0]
+    checks = []
+    monkeypatch.setattr(readiness, "inspect_local", lambda: checks.append(1) or readiness.assess(status))
+    p = register(readiness.ReadinessPage(host))
+    monkeypatch.setattr(p, "_base_files", lambda: stamp[0])
+    p.show()
+    wait(lambda: p._job is None)
+    assert p.states["engine"].text() == "可用"
+    host.workspace = object()  # selecting a trial within the same workspace
+    p.hide()
+    p.show()
+    assert p._job is None and p.states["engine"].text() == "可用"
+    p.hide()
+    stamp[0] += 1
+    p.show()
+    assert p.states["engine"].text() == "未核验" and not p.cuda.isEnabled()
+    assert "已变化" in p.summary.text() and "已变化" in host.environment_log.toPlainText()
+    p.poll_changes()
+    assert p._job is None and len(checks) == 1
+    p.actions["engine.check"].trigger()
+    wait(lambda: p._job is None)
+    assert len(checks) == 2 and p.states["engine"].text() == "可用"
+    stamp[0] += 1
+    p.poll_changes()
+    assert p._job is None and p.states["engine"].text() == "未核验"
+
+
+@pytest.mark.parametrize("failure", [True, False])
+def test_failed_or_obsolete_base_check_does_not_loop_or_keep_green(ui, host, status, monkeypatch, failure):
+    register, wait = ui
+    attempts = []
+    stamp = [1]
+
+    def inspect():
+        attempts.append(1)
+        if len(attempts) == 1:
+            if failure:
+                raise OSError("broken")
+            stamp[0] = 2
+        return readiness.assess(status)
+
+    monkeypatch.setattr(readiness, "inspect_local", inspect)
+    p = register(readiness.ReadinessPage(host))
+    monkeypatch.setattr(p, "_base_files", lambda: stamp[0])
+    p.show()
+    wait(lambda: p._job is None)
+    assert p.states["engine"].text() == ("异常" if failure else "未核验")
+    p.hide()
+    p.show()
+    assert p._job is None and len(attempts) == 1
+    p.refresh()  # maintenance calls this explicitly even after a prior probe
+    wait(lambda: p._job is None)
+    assert p.states["engine"].text() == "可用" and len(attempts) == 2
+
+
+def test_cpu_session_does_not_test_cuda_until_restart(ui, host, status, monkeypatch):
+    register, _ = ui
+    host.run_task = immediate_job
+    (readiness.HOME / "cpu-only").touch()
+    monkeypatch.setattr(readiness.components, "installed", lambda key: key == "cuda")
+    monkeypatch.setattr(readiness, "inspect_local", lambda: readiness.assess(status))
+    monkeypatch.setattr(readiness.components, "diagnose", lambda *_: pytest.fail("unexpected GPU check"))
+    p = register(readiness.ReadinessPage(host))
+    p._display(readiness.assess(status), "")
+    host.cpu_only.setChecked(False)
+    p.check_one("cuda")
+    p.full_check()
+    assert not p.actions["cuda.check"].isEnabled()
+    assert p.states["cuda"].text() == "待重启"
+
+
 def test_component_check_in_place_without_project(ui, host, status, monkeypatch):
     register, _ = ui
     host.run_task = immediate_job
@@ -341,7 +451,7 @@ def test_component_check_in_place_without_project(ui, host, status, monkeypatch)
     pane._display(readiness.assess(status), "")
     pane.retry.click()
     assert seen == ["kineo", "force", "cuda"]
-    assert pane.labels["kineo"].text() == "kineo OK"
+    assert pane.labels["kineo"].text().startswith("kineo OK")
     host.cpu_only.setChecked(True)
     seen.clear()
     pane.retry.click()
@@ -395,3 +505,80 @@ def test_force_uses_external_guard_from_menu_and_feature(ui, host, monkeypatch):
     pane.actions["force.install"].trigger()
     pane.install_force(False)
     assert captured == [{"allow_install_components": False}] * 2
+
+
+def test_unverified_missing_running_and_changed_are_distinct(host, ui, status, monkeypatch, tmp_path):
+    register, _ = ui
+    c = readiness.components
+    weight = tmp_path / "weight.bin"
+    monkeypatch.setattr(c.force, "WEIGHTS_PATH", weight)
+    monkeypatch.setattr(c, "installed", lambda key: key != "kineo")
+    panel = register(readiness.ReadinessPage(host))
+    panel._display(readiness.assess(status), "")
+    assert panel.icons["force"].accessibleName() == "缺失"
+    assert panel.icons["kineo"].accessibleName() == "缺失"
+    assert panel.icons["cuda"].accessibleName() == "未核验"
+    assert all(k + ".check" in panel.actions for k in panel.icons)
+    weight.write_bytes(b"model")
+    panel._optional()
+    assert panel.icons["force"].accessibleName() == "未核验"
+    host.run_task = lambda *args, **kwargs: None
+    panel.check_one("force")
+    assert panel.icons["force"].accessibleName() == "检查中"
+    panel._record(c.Diagnostic("force", True, "ok"))
+    assert panel.icons["force"].accessibleName() == "可用"
+    weight.write_bytes(b"changed")
+    panel._optional()
+    assert panel.icons["force"].accessibleName() == "未核验"
+    assert "ok" not in host.environment_log.toPlainText().splitlines()[-1]
+    panel._record(c.Diagnostic("force", False, "failed"))
+    assert panel.icons["force"].accessibleName() == "异常"
+    assert panel.icons["force"].toolTip() == panel.labels["force"].toolTip()
+
+
+def test_full_check_interruption_drops_prior_results(host, ui, status, monkeypatch):
+    register, _ = ui
+    c = readiness.components
+    monkeypatch.setattr(c, "installed", lambda key: True)
+    panel = register(readiness.ReadinessPage(host))
+    panel._display(readiness.assess(status), "")
+    panel._record(c.Diagnostic("kineo", True, "verified"))
+
+    def abort(work, done, finally_, cancel):
+        assert panel.icons["kineo"].accessibleName() == "检查中"
+        cancel()
+        finally_()
+
+    host.run_task = abort
+    panel.full_check()
+    assert panel.icons["kineo"].accessibleName() == "未核验"
+    assert panel.icons["engine"].accessibleName() != "可用"
+    assert "verified" not in host.environment_log.toPlainText()
+
+
+def test_broken_component_is_not_treated_as_missing(status):
+    status.opensim_version = None
+    status.opensim_error = "ImportError: DLL load failed"
+    status.report_error = "ImportError: cannot load pandas"
+    report = readiness.assess(status, video_error="ffprobe failed")
+    assert {x.key for x in report.steps if x.abnormal} == {"engine", "video", "report"}
+    assert "DLL load failed" in report.detail and "ffprobe failed" in report.detail
+
+
+def test_changed_during_probe_and_cpu_fallback_are_not_verified(ui, host, status, monkeypatch, tmp_path):
+    register, _ = ui
+    c = readiness.components
+    weight = tmp_path / "weight.bin"
+    weight.write_bytes(b"old")
+    monkeypatch.setattr(c.force, "WEIGHTS_PATH", weight)
+    monkeypatch.setattr(c, "installed", lambda key: True)
+    p = register(readiness.ReadinessPage(host))
+    p._display(readiness.assess(status), "")
+    assert "验证推理" in p.labels["cuda"].text()
+    p._begin(("force",))
+    weight.write_bytes(b"updated")
+    p._record(c.Diagnostic("force", True, "ok"))
+    assert p.states["force"].text() == "未核验"
+    host.gpu_status = "CUDA 加载失败 · test"
+    p.update_gpu()
+    assert p.states["cuda"].text() == "异常"

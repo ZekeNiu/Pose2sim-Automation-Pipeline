@@ -66,6 +66,9 @@ def main() -> None:
     print("OK", desktop.__name__, status.gpu_hint)
     print("Python", sys.version.split()[0], "Pose2Sim", metadata.version("pose2sim"),
           "OpenSim", opensim.__version__, "PySide6", metadata.version("PySide6"))
+    from pose2sim_pipeline_gui.lab_atlas import ATLAS
+    if not ATLAS.is_file():
+        raise FileNotFoundError(ATLAS)
     print("MotionLab install check passed", flush=True)
 
 

@@ -108,12 +108,43 @@ def new_trial(src: ProjectWorkspace, name: str, reuse: bool) -> ProjectWorkspace
     return out
 
 
+def included_trials(project: Path):
+    """Respect the effective Pose2Sim skip list in processing and input signatures."""
+    from .project_state import inspect_project
+
+    status = inspect_project(project)
+    if not status.is_batch:
+        return [Path(".")]
+    base = toml.load(project / "Config.toml").get("project", {})
+    trials = []
+    for name in status.trial_names:
+        config = project / name / "Config.toml"
+        if not config.is_file():
+            raise ValueError(f"批处理试次 {name} 缺少 Config.toml，未修改已有分析。")
+        settings = toml.load(config).get("project", {})
+        if name not in settings.get("exclude_from_batch", base.get("exclude_from_batch", [])):
+            trials.append(Path(name))
+    if not trials:
+        raise ValueError("没有可运行的批处理试次。")
+    return trials
+
+
 def signature(project: Path) -> dict:
     paths = set()
-    for trial in [project, *trial_dirs(project)]:
+    for trial in {project, *(project / t for t in included_trials(project))}:
         paths.update(videos(trial))
         paths.update((trial / "calibration").glob("*.toml"))
         paths.add(trial / "Config.toml")
+        # In a reviewed trial the 2D files are inputs, including their
+        # camera/frame correspondence, not disposable detection results.
+        review = trial / "source/pose_editor.json"
+        if review.is_file():
+            paths.add(review)
+            # Synchronization and association are generated during a raw
+            # review run. Only the original detections are inputs there.
+            raw = json.loads(review.read_text(encoding="utf-8")).get("input_layer") == "pose"
+            for layer in (("pose",) if raw else ("pose", "pose-sync", "pose-associated")):
+                paths.update((trial / layer).glob("*/*.json"))
     record = {}
     for p in sorted(paths):
         if p.is_file():
@@ -127,35 +158,41 @@ def signature(project: Path) -> dict:
 
 def inputs_changed(w: ProjectWorkspace, skip_sync: bool = False) -> bool:
     path = w.project_dir / "source/motionlab_inputs.json"
-    if w.analysis_inputs_newer_than_outputs() or w.status().calibration_pending:
+    if w.analysis_inputs_newer_than_outputs(ignore_video_times=path.is_file()) or w.status().calibration_pending:
         return True
     if path.exists():
         saved = json.loads(path.read_text(encoding="utf-8"))
         return saved.pop("@skip_sync", False) != skip_sync or saved != signature(w.project_dir)
-    return skip_sync
+    return skip_sync or (w.project_dir / "source/pose_editor.json").is_file()
 
 
-def remember_inputs(w: ProjectWorkspace, skip_sync: bool = False):
+def remember_inputs(w: ProjectWorkspace, skip_sync: bool = False, *, verified=None):
     path = w.project_dir / "source/motionlab_inputs.json"
     path.parent.mkdir(exist_ok=True)
     tmp = path.with_suffix(".tmp")
+    inputs = signature(w.project_dir) if verified is None else verified
     tmp.write_text(
-        json.dumps({**signature(w.project_dir), "@skip_sync": skip_sync}, indent=2, ensure_ascii=False),
+        json.dumps({**inputs, "@skip_sync": skip_sync}, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
     tmp.replace(path)
 
 
-def archive_results(w: ProjectWorkspace) -> Path:
+def archive_results(w: ProjectWorkspace, *, preserve=(), before_move=None) -> Path:
     """Move previous results out of Pose2Sim's recursive trial search, leaving source intact."""
     root = assert_under_workspace(
         WORKSPACE_ROOT / ".lab/history" / w.name / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     )
     paths = [
-        trial / n for trial in trial_dirs(w.project_dir) for n in ANALYSIS_RESULT_DIRS + ANALYSIS_RESULT_FILES
+        trial / n
+        for trial in trial_dirs(w.project_dir)
+        for n in ANALYSIS_RESULT_DIRS + ANALYSIS_RESULT_FILES
+        if n not in preserve
     ]
     paths.extend(p for p in w.output_dir.glob("*") if p.name not in {"forcepose", "captures", "metrics"})
     paths.append(w.project_dir / "source/motionlab_inputs.json")
+    if before_move:
+        before_move(root)
     moves = []
     try:
         for src in paths:

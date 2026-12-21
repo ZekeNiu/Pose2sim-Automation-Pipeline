@@ -59,7 +59,7 @@ def main() -> None:
 
 
 def verify_setup(args, root: Path) -> None:
-    install = OUT / args.portable_name if args.portable else root / "动衡 桌面"
+    install = OUT / args.portable_name if args.portable else root / "MotionLab 桌面"
     if install.exists():
         raise FileExistsError(f"Please preserve the existing portable copy: {install}")
     env = isolated_env(root, install)
@@ -69,8 +69,15 @@ def verify_setup(args, root: Path) -> None:
     subprocess.run(command, env=env, check=True, timeout=480)
     if not (install / ".portable").is_file():
         raise RuntimeError("The non-registering install mode was not applied")
+    from build import app_files
+    files = app_files(preview=False)
+    for name, source in files.items():
+        target = install / name
+        if not target.is_file() or target.read_bytes() != source.read_bytes():
+            raise RuntimeError(f"Installed file missing or changed: {name}")
+    print(f"Verified {len(files)} application files including the anatomical atlas", flush=True)
     for topic in (
-        "动衡使用说明",
+        "MotionLab使用说明",
         "安装与迁移",
         "实时分析",
         "Kineo说明",
@@ -83,7 +90,7 @@ def verify_setup(args, root: Path) -> None:
             raise RuntimeError(f"Missing help topic: {topic}")
     if subprocess.run(command, env=env, timeout=60).returncode == 0:
         raise RuntimeError("Setup accepted a nonempty destination")
-    result = subprocess.run([install / "Pose2Sim.exe", "--check"], cwd=root, env=env, timeout=240)
+    result = subprocess.run([install / "MotionLab.exe", "--check"], cwd=root, env=env, timeout=240)
     print((root / "LOCALAPPDATA/MotionLab/launch.log").read_text(encoding="utf-8"), flush=True)
     result.check_returncode()
     python = install / "runtime/python.exe"
@@ -107,14 +114,15 @@ def verify_setup(args, root: Path) -> None:
         env.update(TORCH_HOME=str(args.model_home.resolve()), MPLBACKEND="Agg")
         subprocess.run([python, "-Bs", "-c", DEMO_CHECK], env=env, cwd=install, check=True, timeout=1200)
     if args.keep or args.portable:
-        print("Portable copy verified:", install / "Pose2Sim.exe")
+        print("Portable copy verified:", install / "MotionLab.exe")
         return
     extra = install / "保留文件.txt"
     extra.write_text("untouched", encoding="utf-8")
     subprocess.run(f'"{install / "Uninstall.exe"}" /S _?={install}', env=env, cwd=root, timeout=360, check=True)
     if (
-        (install / "Pose2Sim.exe").exists()
+        (install / "MotionLab.exe").exists()
         or (install / "runtime").exists()
+        or any((install / name).exists() for name in files)
         or extra.read_text() != "untouched"
     ):
         raise RuntimeError("Uninstall did not preserve the expected files")
@@ -140,7 +148,8 @@ assert not any(page.isEnabled() for page in window.nav[2:])
 window.go(0)
 app.processEvents()
 assert window.save_button.isHidden() and window.open_folder.isHidden()
-assert window.readiness.kineo.menu() and window.readiness.force.menu()
+assert all(b.menu() for b in window.readiness.managers.values())
+assert [b.text() for b in window.sections] == ["处理录像", "查看运动", "估算受力", "查看报告"]
 assert window.pages.currentIndex() == 0
 import time
 start = time.monotonic()
@@ -148,9 +157,13 @@ while window.readiness._job is not None and time.monotonic() - start < 60:
     app.processEvents()
     time.sleep(.016)
 assert window.readiness._job is None
+for key in ("engine", "report", "video", "caliscope"):
+    assert window.readiness.states[key].text() == "可用", window.environment_log.toPlainText()
+assert window.readiness.states["models"].text() == "缺失"
+assert window.readiness.actions["models.install"].isVisible()
 project = demo_project()
 window.choose_name(project.name)
-for i in (1, 2, 3, 4, 5):
+for i in (1, 2, 3, 4, 5, 6):
     window.go(i)
     app.processEvents()
     assert window.pages.currentIndex() == i
@@ -158,7 +171,7 @@ for i in (1, 2, 3, 4, 5):
         window.setup.cal_choices[2].click()
         assert window.setup.kineo.intrinsics.findData("board") >= 0
         window.setup.cal_choices[0].click()
-assert window.pages.count() == 6
+assert window.pages.count() == 7
 assert len(list((project.project_dir / 'videos').glob('*.mp4'))) == 4
 window.close()
 app.processEvents()

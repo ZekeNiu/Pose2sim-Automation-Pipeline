@@ -295,11 +295,12 @@ def _samples(root: Path, cameras: list[dict], stop: threading.Event) -> tuple[np
             frames[int(match[1])] = file
         if not frames:
             raise ValueError(f"{cam['name']} 没有同步姿态，请选择从视频重新识别并同步。")
-        if (
-            root.name == "pose-sync"
-            and max(p.stat().st_mtime_ns for p in frames.values()) < Path(cam["video"]).stat().st_mtime_ns
-        ):
-            raise ValueError(f"{cam['name']} 同步姿态早于视频，请重新识别。")
+        if root.name == "pose-sync":
+            from .live_sources import recorded_video_issue
+
+            issue = recorded_video_issue(Path(cam["video"]), frames.values(), stop)
+            if issue:
+                raise ValueError(f"{cam['name']} {issue}，请核对视频或重新识别。")
         series.append(frames)
     common = sorted(set.intersection(*(set(s) for s in series)))
     if len(common) < 25:

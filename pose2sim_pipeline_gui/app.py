@@ -4,12 +4,14 @@ import os
 import queue
 import threading
 import difflib
+from functools import partialmethod
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
+from .analysis_run import recover_analysis, run_analysis
 from .caliscope_bridge import ensure_caliscope_workspace, launch_caliscope_for_project
 from .checkerboard import generate_checkerboard
 from .config_adapter import load_config, settings_from_config
@@ -28,12 +30,13 @@ from .environment import (
     summarize_pose2sim_update,
     update_pose2sim,
 )
+from .lab_projects import inputs_changed
 from .models import PipelineSettings
 from .forcepose_ui import ForcePosePanel
 from .paths import OUTPUTS_DIR, SPORTS3D_PYTHON, ensure_workspace
 from .project_state import ProjectStatus
 from .report import diagnostic_issue_lines, find_report_outputs, quality_diagnostics_for_project
-from .runner import PipelineRunner, RunResult
+from .runner import PipelineRunner
 from .workspace import ConfigPreviewResult, ProjectWorkspace, list_projects
 
 ctk.set_appearance_mode("light")
@@ -120,6 +123,14 @@ def parse_float_list(value: str) -> list[float]:
         raise ValueError("请输入数字，并用逗号或分号分隔，例如 1.2，1.4。") from exc
 
 
+def _open_workspace(name: str) -> ProjectWorkspace:
+    workspace = ProjectWorkspace(name)
+    # Creating empty result directories first could obstruct a pending rollback.
+    recover_analysis(workspace)
+    workspace.create()
+    return workspace
+
+
 class Pose2SimChineseApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
@@ -130,8 +141,10 @@ class Pose2SimChineseApp(ctk.CTk):
         self.log_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self.workspace: ProjectWorkspace | None = None
         self.project_status_info: ProjectStatus | None = None
-        self.runner = PipelineRunner(SPORTS3D_PYTHON)
+        self.runner: PipelineRunner | None = None
         self.analysis_running = False
+        self._closing = False
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
         self.update_button: ctk.CTkButton | None = None
         self.caliscope_repair_button: ctk.CTkButton | None = None
         self._build_ui()
@@ -866,8 +879,7 @@ class Pose2SimChineseApp(ctk.CTk):
             name = self.project_name_entry.get().strip()
             if not name:
                 raise ValueError("请先创建或打开项目。")
-            self.workspace = ProjectWorkspace(name)
-            self.workspace.create()
+            self.workspace = _open_workspace(name)
         return self.workspace
 
     @staticmethod
@@ -1295,14 +1307,6 @@ class Pose2SimChineseApp(ctk.CTk):
             return False
         return True
 
-    @staticmethod
-    def _will_run_step(status: ProjectStatus, config_changed: bool, report_only: bool, step: str) -> bool:
-        if report_only:
-            return False
-        if config_changed:
-            return True
-        return step in status.missing_steps
-
     def _confirm_calibration_window_guide(self) -> bool:
         return messagebox.askokcancel(
             "校准图片确认说明",
@@ -1347,7 +1351,7 @@ class Pose2SimChineseApp(ctk.CTk):
         dialog.grid_rowconfigure(1, weight=1)
         ctk.CTkLabel(
             dialog,
-            text="检测到当前 GUI 参数会修改已有 Config.toml。确认后会先自动备份，再写入新配置并继续运行。",
+            text="本次分析将使用新参数。分析成功后备份原配置并保存更改，取消或失败时保留原配置。",
             anchor="w",
             justify="left",
             wraplength=920,
@@ -1365,46 +1369,36 @@ class Pose2SimChineseApp(ctk.CTk):
         footer = ctk.CTkFrame(dialog, fg_color="transparent")
         footer.grid(row=2, column=0, sticky="ew", padx=16, pady=(8, 16))
         ctk.CTkButton(footer, text="取消运行", fg_color="#64748b", command=dialog.destroy).pack(side="right", padx=(8, 0))
-        ctk.CTkButton(footer, text="备份并继续", command=confirm).pack(side="right")
+        ctk.CTkButton(footer, text="使用新参数", command=confirm).pack(side="right")
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         self.wait_window(dialog)
         return result
 
-    def _show_run_result(self, result: RunResult, project_dir: Path, output_dir: Path) -> None:
+    def _show_run_result(self, project_dir: Path, output_dir: Path) -> None:
         self._refresh_project_status()
-        if result.ok:
-            try:
-                diagnostics = quality_diagnostics_for_project(project_dir)
-                html_path, excel_path = find_report_outputs(project_dir, output_dir)
-                issue_lines = diagnostic_issue_lines(diagnostics)
-                lines = [
-                    "运行成功。",
-                    diagnostics.summary,
-                    "",
-                    f"HTML 报告：{html_path or '未找到'}",
-                    f"Excel 报告：{excel_path or '未找到'}",
-                    "",
-                    "主要风险：",
-                ]
-                if issue_lines:
-                    lines.extend(f"- {line}" for line in issue_lines)
-                else:
-                    lines.append("- 未发现明显质量风险。")
-                messagebox.showinfo("运行成功", "\n".join(lines))
-            except Exception as exc:
-                messagebox.showinfo(
-                    "运行成功",
-                    f"运行成功，但读取置信度报告时遇到问题：{exc}\n\n请打开输出目录查看 HTML/Excel 报告。",
-                )
-            return
-
-        tail = [line for line in result.tail_lines[-10:] if line.strip()]
-        tail_text = "\n".join(tail) if tail else "没有捕获到日志末尾。"
-        reason = result.error_summary or f"子进程退出码 {result.return_code}。"
-        messagebox.showerror(
-            "运行失败",
-            f"运行失败。\n\n最可能原因：{reason}\n\n最近日志：\n{tail_text}\n\n请查看运行页完整日志和项目 logs.txt。",
-        )
+        try:
+            diagnostics = quality_diagnostics_for_project(project_dir)
+            html_path, excel_path = find_report_outputs(project_dir, output_dir)
+            issue_lines = diagnostic_issue_lines(diagnostics)
+            lines = [
+                "运行成功。",
+                diagnostics.summary,
+                "",
+                f"HTML 报告　{html_path or '未找到'}",
+                f"Excel 报告　{excel_path or '未找到'}",
+                "",
+                "主要风险",
+            ]
+            if issue_lines:
+                lines.extend(f"- {line}" for line in issue_lines)
+            else:
+                lines.append("- 未发现明显质量风险。")
+            messagebox.showinfo("运行成功", "\n".join(lines))
+        except Exception as exc:
+            messagebox.showinfo(
+                "运行成功",
+                f"分析已完成。读取质量诊断时发生错误。{exc}\n\n请打开输出目录查看 HTML 和 Excel 报告。",
+            )
 
     def _on_calibration_mode_change(self, _choice: str | None = None) -> None:
         if not hasattr(self, "scene_points_frame"):
@@ -1585,7 +1579,7 @@ class Pose2SimChineseApp(ctk.CTk):
             "",
             *self.project_status_info.summary_lines(),
             "",
-            "已有 Config.toml 时，GUI 会先把参数填回界面；不改参数运行不会重写 Config，改参数运行会先自动备份。",
+            "本次分析更改的参数仅在成功后保存，原配置将自动备份。",
             "批处理项目会交给 Pose2Sim 官方层级配置读取逻辑，不会被强行转换成单项目配置。",
         ]
         self.project_status.delete("1.0", "end")
@@ -1604,8 +1598,7 @@ class Pose2SimChineseApp(ctk.CTk):
     def create_or_open_project(self) -> None:
         try:
             name = self.project_name_entry.get()
-            self.workspace = ProjectWorkspace(name)
-            self.workspace.create()
+            self.workspace = _open_workspace(name)
             self._apply_existing_config_to_gui()
             self._refresh_project_status()
             self.refresh_projects()
@@ -1870,137 +1863,95 @@ class Pose2SimChineseApp(ctk.CTk):
             return
         try:
             workspace = self._current_workspace()
-            self._prepare_intrinsics_frames_for_pose2sim(workspace)
+            workspace.require_unreviewed_analysis()
             settings = self._settings()
-            status_before = workspace.status()
-            config_preview = workspace.preview_settings_to_config(settings)
-            inputs_are_newer = workspace.analysis_inputs_newer_than_outputs()
-            report_only = status_before.has_kinematics and not config_preview.changed and not inputs_are_newer
-            if report_only:
-                config_result = None
-            else:
-                if not self._validate_before_run(workspace, settings, status_before):
+            status = workspace.status()
+            preview = workspace.preview_settings_to_config(settings)
+            skip = settings.skip_synchronization
+            if not (status.has_kinematics and not preview.changed and not inputs_changed(workspace, skip)):
+                if not self._validate_before_run(workspace, settings, status):
                     return
-                will_calibrate = (
-                    settings.calibration_mode != "convert"
-                    and (not status_before.has_calibration_toml or status_before.calibration_pending)
-                    and self._will_run_step(status_before, config_preview.changed, report_only, "calibration")
-                )
-                will_manual_sync = (
-                    settings.manual_sync_selection
-                    and not settings.skip_synchronization
-                    and self._will_run_step(status_before, config_preview.changed, report_only, "synchronization")
-                )
-                if will_calibrate and not self._confirm_calibration_window_guide():
-                    self._append(self.run_text, "已取消运行，校准图片确认说明未确认。")
+                if (settings.calibration_mode != "convert"
+                        and (not status.has_calibration_toml or status.calibration_pending)
+                        and not self._confirm_calibration_window_guide()):
                     return
-                if will_manual_sync and not self._confirm_manual_sync_guide():
-                    self._append(self.run_text, "已取消运行，官方手动选人/同步说明未确认。")
+                if settings.manual_sync_selection and not skip and not self._confirm_manual_sync_guide():
                     return
-                if config_preview.changed and config_preview.backup_required:
-                    if not self._confirm_config_changes(config_preview):
-                        self._append(self.run_text, "已取消运行，Config.toml 未修改。")
-                        return
-                config_result = workspace.apply_settings_to_config(settings)
-            if config_result is None:
-                self._append(self.run_text, "Config 未变化，将仅重新生成报告和输出目录。")
-            elif config_result.changed:
-                if config_result.backup_path:
-                    self._append(self.run_text, f"Config 已变化，已备份旧配置：{config_result.backup_path}")
-                else:
-                    self._append(self.run_text, f"已生成配置：{config_result.path}")
-            else:
-                self._append(self.run_text, "Config 未变化，将按现有配置运行输出。")
-            self._refresh_project_status()
+                if preview.changed and preview.backup_required and not self._confirm_config_changes(preview):
+                    return
         except Exception as exc:
             messagebox.showerror("运行前检查失败", str(exc))
             return
 
+        self._launch_analysis_task(
+            workspace, "正在检查分析输入…", skip=skip, preview=preview if preview.changed else None
+        )
+
+    def _launch_analysis_task(self, workspace: ProjectWorkspace, message: str, **options) -> None:
+        runner = PipelineRunner(SPORTS3D_PYTHON)
+
         def task() -> None:
-            if config_result is None:
-                self._log("检测到已有 .mot，Config 未变化：仅重新生成报告和输出目录。")
-                result = self.runner.generate_reports(workspace.project_dir, self._log)
-            elif config_result.changed:
-                removed = workspace.clear_analysis_results()
-                if removed:
-                    self._log(f"已清理上次分析中间结果 {len(removed)} 项，重新运行完整 Pose2Sim 流程。")
-                self._log("Config 已更新：重新运行完整 Pose2Sim 流程。")
-                result = self.runner.run_all(workspace.project_dir, settings.skip_synchronization, self._log)
-            else:
-                removed = workspace.clear_analysis_results()
-                if removed:
-                    self._log(f"已清理上次分析中间结果 {len(removed)} 项。")
-                self._log("Config 未变化但项目没有完整 .mot：默认重新运行完整 Pose2Sim 流程。")
-                result = self.runner.run_all(workspace.project_dir, settings.skip_synchronization, self._log)
-            self._log(f"运行输出结束，退出码 {result.return_code}。")
-            self.after(0, lambda: self._show_run_result(result, workspace.project_dir, workspace.output_dir))
-
-        self._launch_analysis_task(task, "开始运行输出...")
-
-    def _launch_analysis_task(self, task, message: str) -> None:
-        def guarded_task() -> None:
+            committed = False
+            error = None
             try:
-                task()
+                committed = run_analysis(workspace, runner, self._log, **options)
             except Exception as exc:
-                self._log(f"运行失败：{exc}")
+                error = str(exc) or type(exc).__name__
+                self._log(f"运行失败。{error}")
             finally:
-                self.after(0, self._finish_analysis)
+                self.after(0, self._finish_analysis, workspace, committed, error)
 
+        self.runner = runner
         self.analysis_running = True
         self.analysis_button.configure(state="disabled")
-        self._thread(guarded_task, message)
+        self._thread(task, message)
 
-    def _finish_analysis(self) -> None:
+    def _request_close(self) -> None:
+        if not self.analysis_running:
+            self.destroy()
+        elif not self._closing:
+            # Let the worker finish cancellation or an already-started commit
+            # before Tk tears down the thread that receives its final callback.
+            self._closing = True
+            self.runner.cancel()
+            self._log("正在结束分析，完成后将关闭窗口。")
+
+    def _finish_analysis(self, workspace: ProjectWorkspace, committed: bool, error: str | None) -> None:
+        self.runner = None
         self.analysis_running = False
+        if self._closing:
+            self.destroy()
+            return
         self.analysis_button.configure(state="normal")
+        if error:
+            messagebox.showerror("运行失败", error)
+        elif committed:
+            self._show_run_result(workspace.project_dir, workspace.output_dir)
+        else:
+            self._log("已取消分析，原有结果保持不变。")
 
-    def run_existing_config(self) -> None:
+    def run_existing_config(self, *, missing_only: bool = False) -> None:
         if self.analysis_running or self.forcepose_panel.busy:
             messagebox.showinfo("正在处理", "请等待当前任务完成后再运行。")
             return
         try:
             workspace = self._current_workspace()
-            if not (workspace.project_dir / "Config.toml").exists():
-                messagebox.showwarning("缺少配置", "当前项目没有 Config.toml。请先保存 GUI 配置，或打开已有 Pose2Sim 项目。")
-                return
-            self._prepare_intrinsics_frames_for_pose2sim(workspace)
-            skip_synchronization = self.skip_sync_var.get()
-            self._refresh_project_status()
-        except Exception as exc:
-            messagebox.showerror("运行前检查失败", str(exc))
-            return
-
-        def task() -> None:
-            result = self.runner.run_all(workspace.project_dir, skip_synchronization, self._log)
-            self._log(f"按现有 Config 运行结束，退出码 {result.return_code}。")
-            self.after(0, lambda: self._show_run_result(result, workspace.project_dir, workspace.output_dir))
-
-        self._launch_analysis_task(task, "开始按现有 Config.toml 运行 Pose2Sim...")
-
-    def run_missing_steps(self) -> None:
-        if self.analysis_running or self.forcepose_panel.busy:
-            messagebox.showinfo("正在处理", "请等待当前任务完成后再运行。")
-            return
-        try:
-            workspace = self._current_workspace()
-            if not (workspace.project_dir / "Config.toml").exists():
-                messagebox.showwarning("缺少配置", "当前项目没有 Config.toml。请先保存配置，才能从缺失阶段继续。")
-                return
-            self._prepare_intrinsics_frames_for_pose2sim(workspace)
+            workspace.require_unreviewed_analysis()
             status = workspace.status()
-            skip_synchronization = self.skip_sync_var.get()
-            steps = status.missing_steps
-            self._append(self.run_text, "准备运行缺失阶段：" + " → ".join(steps))
+            if not status.has_config:
+                messagebox.showwarning("缺少配置", "请先保存配置，或打开已有 Config.toml 的项目。")
+                return
+            skip = self.skip_sync_var.get()
+            steps = status.missing_steps if missing_only else None
         except Exception as exc:
             messagebox.showerror("运行前检查失败", str(exc))
             return
+        if missing_only:
+            self._launch_analysis_task(workspace, "正在补齐缺失步骤…", skip=skip, steps=steps)
+        else:
+            self._launch_analysis_task(workspace, "正在按原配置分析…", skip=skip, full=True)
 
-        def task() -> None:
-            result = self.runner.run_steps(workspace.project_dir, steps, skip_synchronization, self._log)
-            self._log(f"缺失阶段运行结束，退出码 {result.return_code}。")
-            self.after(0, lambda: self._show_run_result(result, workspace.project_dir, workspace.output_dir))
-
-        self._launch_analysis_task(task, "开始从缺失阶段继续运行 Pose2Sim...")
+    run_missing_steps = partialmethod(run_existing_config, missing_only=True)
 
     def generate_reports(self) -> None:
         if self.analysis_running or self.forcepose_panel.busy:
@@ -2011,13 +1962,7 @@ class Pose2SimChineseApp(ctk.CTk):
         except Exception as exc:
             messagebox.showerror("项目错误", str(exc))
             return
-
-        def task() -> None:
-            result = self.runner.generate_reports(workspace.project_dir, self._log)
-            self._log(f"报告生成结束，退出码 {result.return_code}。")
-            self.after(0, lambda: self._show_run_result(result, workspace.project_dir, workspace.output_dir))
-
-        self._launch_analysis_task(task, "开始生成报告...")
+        self._launch_analysis_task(workspace, "正在生成报告…", steps=["reports"])
 
     def open_output_dir(self) -> None:
         try:

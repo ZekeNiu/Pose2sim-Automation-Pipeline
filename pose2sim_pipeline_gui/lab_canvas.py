@@ -4,13 +4,27 @@ from __future__ import annotations
 
 import ctypes as ct
 import math
-import numpy as np
+from dataclasses import dataclass
+from functools import lru_cache
+from hashlib import blake2s
+from itertools import pairwise
 
-from PySide6.QtCore import QPointF, Qt, QRectF, Signal
-from PySide6.QtGui import QPainter, QPen, QColor, QImage, QPainterPath, QFont, QSurfaceFormat, QPolygonF
+import numpy as np
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QSurfaceFormat,
+)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QWidget, QSizePolicy
-from .lab_osim import world_vertices
+from PySide6.QtWidgets import QSizePolicy, QWidget
+
+from .lab_muscle_colors import NATURAL_RGB
+from .lab_osim import world_normals, world_vertices
 
 LINKS = [("Head", "Neck"), ("Neck", "Hip"), ("RShoulder", "LShoulder"), ("LHip", "RHip")]
 for side in "RL":
@@ -20,7 +34,7 @@ for side in "RL":
         ("Shoulder", "Hip"),
     ]:
         pts = [side + k if k != "Neck" else k for k in chain]
-        LINKS += list(zip(pts, pts[1:]))
+        LINKS.extend(pairwise(pts))
 SELECTABLE = {
     side + key: prefix + "_" + key.lower()
     for side, prefix in (("R", "right"), ("L", "left"))
@@ -90,7 +104,7 @@ class CameraView(QWidget):
 
 class Orbit:
     def start_view(self):
-        self.setMinimumSize(180, 180)
+        self.setMinimumSize(160, 92)
         self.press = None
         self.setCursor(Qt.OpenHandCursor)
         self.reset_view()
@@ -208,10 +222,128 @@ class StickView(Orbit, QWidget):
                 p.drawEllipse(pt, r, r)
 
 
+_BONE_VERTEX = """#version 120
+varying vec3 viewNormal;
+varying vec3 pigment;
+void main() {
+    gl_Position = gl_ProjectionMatrix * (gl_ModelViewMatrix * gl_Vertex);
+    viewNormal = mat3(gl_ModelViewMatrix) * gl_Normal;
+    pigment = gl_Color.rgb;
+}
+"""
+
+_BONE_FRAGMENT = """#version 120
+varying vec3 viewNormal;
+varying vec3 pigment;
+void main() {
+    vec3 n = viewNormal * inversesqrt(max(dot(viewNormal, viewNormal), 1.0e-10));
+    if (!gl_FrontFacing) n = -n;
+    float key = max(0.0, dot(n, normalize(vec3(-0.42, 0.61, 0.69))));
+    float fill = max(0.0, dot(n, normalize(vec3(0.72, -0.12, 0.66))));
+    float highlight = pow(max(0.0, dot(n, normalize(vec3(-0.42, 0.61, 1.69)))), 20.0);
+    // Approximate display encoding after diffuse lighting. Do not darken
+    // the silhouette a second time as the surface turns away from the key.
+    float diffuse = sqrt(0.17 + 0.55 * key + 0.18 * fill + 0.04 * max(n.z, 0.0));
+    gl_FragColor = vec4(diffuse * pigment + 0.065 * highlight, 1.0);
+}
+"""
+
+
+def _bone_shader():
+    """Use the compatibility context when available. Older drivers retain vertex lighting."""
+    try:
+        from PySide6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
+
+        program = QOpenGLShaderProgram()
+        if (
+            program.addShaderFromSourceCode(QOpenGLShader.Vertex, _BONE_VERTEX)
+            and program.addShaderFromSourceCode(QOpenGLShader.Fragment, _BONE_FRAGMENT)
+            and program.link()
+        ):
+            return program
+    except (ImportError, RuntimeError):
+        return None
+    return None
+
+
+def _view_matrices(poses, rotation, center):
+    """Compose each rigid frame with the orbit once, in OpenGL column-major order."""
+    result = np.zeros((len(poses), 4, 4), dtype=np.float32)
+    result[:, :3, :3] = rotation @ poses[:, :, :3]
+    result[:, :3, 3] = (poses[:, :, 3] - center) @ rotation.T
+    result[:, 3, 3] = 1
+    return np.ascontiguousarray(result.transpose(0, 2, 1))
+
+
+def _surface_depth(vertices, rotation, center, offset, *, pick=False):
+    """Frontmost triangle under an orthographic cursor. Used only on a zoomed drag start."""
+    view = vertices.reshape(-1, 3) @ rotation.T
+    view -= rotation @ center + offset
+    a, b, c = view.reshape(-1, 3, 3).transpose(1, 0, 2)
+
+    def area(u, v):
+        return u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
+
+    weights = np.stack([area(b, c), area(c, a), area(a, b)], axis=1)
+    total = weights.sum(axis=1)
+    inside = (np.all(weights >= 0, axis=1) | np.all(weights <= 0, axis=1)) & (np.abs(total) > 1e-12)
+    if not inside.any():
+        return None
+    depths = view[:, 2].reshape(-1, 3)[inside]
+    z = np.sum(weights[inside] * depths, axis=1) / total[inside]
+    return (float(z.max()), np.flatnonzero(inside)[z.argmax()]) if pick else float(z.max())
+
+
+def motion_bounds(model, runs):
+    """One stable camera envelope for the trial, following the root horizontally."""
+    bounds = np.array([[np.inf]*3, [-np.inf]*3])
+    poses = model["poses"]
+    root = poses[:, 0, :, 3]
+    offset = (root - root[0]) * np.array([1, 0, 1], np.float32)
+    vertices = model["vertices"].reshape(-1, 3)
+    for group, first, count in runs:
+        points = vertices[first:first+count]
+        low, high = points.min(axis=0), points.max(axis=0)
+        pose = poses[:, group]
+        rot = pose[:, :, :3]
+        centers = rot @ ((low+high)*.5) + pose[:, :, 3] - offset
+        half = np.abs(rot) @ ((high-low)*.5)
+        bounds[0] = np.minimum(bounds[0], np.min(centers-half, axis=0))
+        bounds[1] = np.maximum(bounds[1], np.max(centers+half, axis=0))
+    w, h, d = bounds[1]-bounds[0]
+    return bounds.mean(axis=0), max(1.45, h*1.10), max(.5, math.hypot(w, d)*1.03)
+
+
+def _vertex_light(normals, rotation):
+    """Fallback for contexts without GLSL, using the same key and fill."""
+    n = normals.reshape(-1, 3) @ rotation.T
+    n[n[:, 2] < 0] *= -1
+
+    def light(vector):
+        axis = np.asarray(vector, dtype=np.float32)
+        return np.maximum(0, n @ (axis / np.linalg.norm(axis)))
+
+    return np.sqrt(.17 + .55 * light((-.42, .61, .69)) + .18 * light((.72, -.12, .66)) + .04 * n[:, 2])
+
+
+_MODEL_JOINTS = {
+    **SELECTABLE, "RPatella": "right_knee", "LPatella": "left_knee",
+    **{level: "lumbar" for level in ("L4_L5", "L3_L4", "L2_L3", "L1_L2", "L1_T12")},
+}
+
+
+@lru_cache(maxsize=1)
+def _joint_disc():
+    angles = np.linspace(0, math.tau, 25, dtype=np.float32)
+    rim = np.column_stack((np.cos(angles), np.sin(angles)))
+    return np.stack((np.zeros_like(rim[:-1]), rim[:-1], rim[1:]), axis=1).reshape(-1, 2)
+
+
 class ModelView(Orbit, QOpenGLWidget):
-    """Use the Windows OpenGL 1.1 compatibility API with a real depth buffer."""
+    """Draw native OpenSim meshes with per-fragment lighting and a CPU fallback."""
 
     picked = Signal(str)
+    muscle_picked = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -223,23 +355,341 @@ class ModelView(Orbit, QOpenGLWidget):
         self.start_view()
         self.model = None
         self.joints = {"right_knee"}
+        self._picked_joint = {}
         self.hits = {}
         self.index = 0
+        self.insets = (0, 0)
+        self.layers(None)
+        self.setToolTip("滚轮在鼠标处缩放，左键拖动旋转，右键拖动平移，双击复位")
 
     def load(self, data):
+        self.layers(None)
+        self._picked_joint.clear()
         self.model, self.index = data, 0
-        self._cached_index = 0
-        self._vertices = verts = world_vertices(data, 0)
-        self.center = (verts.min((0, 1)) + verts.max((0, 1))) * 0.5
-        self.span = max(1.45, float(np.ptp(verts[:, :, 1])) * 1.16)
+        groups = data["group"]
+        boundaries = np.r_[0, np.flatnonzero(np.diff(groups)) + 1, len(groups)]
+        self._runs = [(int(groups[a]), int(3 * a), int(3 * (b - a))) for a, b in pairwise(boundaries)]
+        self._cache_frame()
+        self.center, self.span, self.breadth = motion_bounds(data, self._runs)
         self.reset_view()
+
+    def layers(self, skin, picker=None, paths=(), colors=None):
+        self.skin, self.path_keys = skin, paths
+        self.color_source, self.color_mode = colors, picker.color_mode if picker else "natural"
+        self.draw_bones = picker is None or picker.bones
+        # Opening the atlas preserves an existing joint selection. The first
+        # explicit switch shows all centres, and switching it off hides all.
+        self._all_joints = bool(picker and picker.joints)
+        self.draw_joints = picker is None or self._all_joints or not getattr(picker, "joints_touched", True)
+        self.hits = {}
+        self.highlight = picker.focus if picker else ""
+        self.subsets = (skin.indices(picker.selected, picker.bellies, picker.tendons, self.highlight)
+                        if skin and picker.muscles else ())
+        self._posed = None
+        self._skin_index = -1
+        self.update()
+
+    def _skin_frame(self):
+        if self._skin_index != self.index:
+            self._posed = self.skin.pose(self.index)
+            self._pigment = self.color_source.colors(self.index, self.color_mode) if self.color_source else None
+            self._skin_index = self.index
+        return self._posed
+
+    def _pick_skin(self, cursor):
+        offset = self._offset(cursor) / self._scale()
+        rotation, center = self.rotation(), self._view_center()
+        vertices = self._skin_frame()[0]
+        best = -np.inf
+        key = None
+        for _, _, faces, owner in self.subsets:
+            match = _surface_depth(vertices[faces], rotation, center, offset, pick=True)
+            if match is not None and match[0] > best:
+                best = match[0]
+                key = self.skin.atlas["keys"][owner[match[1]]]
+        if key and self.draw_bones:
+            if self._cached_index != self.index:
+                self._cache_frame()
+            bone = _surface_depth(self._vertices, rotation, center, offset)
+            if bone is not None and bone > best:
+                return
+        return key
+
+    def reset_view(self):
+        self.press = self._pan = self._pivot = None
+        self.setCursor(Qt.OpenHandCursor)
+        self._focus = np.zeros(3)
+        super().reset_view()
+
+    def set_insets(self, right, bottom):
+        if self.insets != (right, bottom):
+            self.insets = right, bottom
+            self.update()
+
+    def _viewport(self):
+        return max(1, self.width()-self.insets[0]), max(1, self.height()-self.insets[1])
+
+    def _scale(self):
+        width, height = self._viewport()
+        return self.zoom * min(height / self.span, width / self.breadth)
+
+    def _view_center(self):
+        root = self.model["poses"][:, 0, :, 3]
+        return self.center + self._focus + (root[self.index] - root[0]) * [1, 0, 1]
+
+    def _offset(self, cursor):
+        width, height = self._viewport()
+        return np.array([cursor.x() - width / 2, height / 2 - cursor.y(), 0.0])
+
+    def wheelEvent(self, event):
+        if self.model is None or self.press is not None or self._pan is not None:
+            return
+        before = self._scale()
+        self.zoom = max(0.4, min(12.0, self.zoom * math.exp(event.angleDelta().y() / 1200)))
+        delta = self._offset(event.position())
+        self._focus += self.rotation().T @ delta * (1 / before - 1 / self._scale())
+        self.update()
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if self.model is None or self.press is not None or self._pan is not None:
+            return
+        if event.button() == Qt.RightButton:
+            self._pan = event.position()
+            self.setCursor(Qt.SizeAllCursor)
+            return
+        super().mousePressEvent(event)
+        if self.press is not None and self.zoom > 1:
+            if self._cached_index != self.index:
+                self._cache_frame()
+            rotation = self.rotation()
+            offset = self._offset(self.press) / self._scale()
+            depth = _surface_depth(self._vertices, rotation, self._view_center(), offset)
+            if depth is not None:
+                offset[2] = depth
+                self._pivot = self._focus + rotation.T @ offset, offset
+
+    def mouseMoveEvent(self, event):
+        if self._pan is not None:
+            change = self._offset(event.position()) - self._offset(self._pan)
+            self._focus -= self.rotation().T @ change / self._scale()
+            self._pan = event.position()
+            self.update()
+            return
+        super().mouseMoveEvent(event)
+        if self._pivot is not None:
+            anchor, offset = self._pivot
+            self._focus = anchor - self.rotation().T @ offset
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.RightButton and self._pan is not None:
+            self._pan = None
+            self.setCursor(Qt.OpenHandCursor)
+        elif event.button() == Qt.LeftButton:
+            self._pivot = None
+            click = self.press is not None and (self.press - event.position()).manhattanLength() < 5
+            self.press = None
+            self.setCursor(Qt.OpenHandCursor)
+            if not click:
+                return
+            if self.draw_joints and self.hits:
+                distances = {key: math.hypot(p.x() - event.position().x(), p.y() - event.position().y())
+                             for key, p in self.hits.items()}
+                nearest = min(distances, key=distances.get)
+                if distances[nearest] <= (9 if self.subsets else 14):
+                    group = _MODEL_JOINTS[nearest]
+                    self._picked_joint[group] = nearest
+                    self.picked.emit(group)
+                    self.update()
+                    return
+            if self.subsets:
+                key = self._pick_skin(event.position())
+                if key:
+                    self.muscle_picked.emit(str(key))
+
+    def _cache_frame(self):
+        self._vertices = world_vertices(self.model, self.index)
+        self._normals = world_normals(self.model, self.index, self._vertices)
+        self._cached_index = self.index
 
     def initializeGL(self):
         self.gl = ct.WinDLL("opengl32.dll")
         self.gl.glEnable(0x0B71)  # depth test
+        self.gl.glShadeModel(0x1D01)  # GL_SMOOTH interpolates vertex colors, never positions.
+        self._program = _bone_shader()
+
+    def _draw_lit(self, rotation, center, factor):
+        gl = self.gl
+        v = self.model["vertices"]
+        n = self.model.get("normals")
+        if (
+            self._program is None
+            or n is None
+            or n.shape != v.shape
+            or not all(a.dtype == np.float32 and a.flags.c_contiguous for a in (v, n))
+            or not self._program.bind()
+        ):
+            return False
+        transforms = _view_matrices(self.model["poses"][self.index], rotation, center)
+        gl.glMatrixMode(0x1701)  # projection
+        gl.glPushMatrix()
+        gl.glLoadIdentity()
+        gl.glScalef(*map(ct.c_float, factor))
+        gl.glMatrixMode(0x1700)  # modelview
+        gl.glPushMatrix()
+        gl.glEnableClientState(0x8074)  # vertex
+        gl.glEnableClientState(0x8075)  # normal
+        try:
+            gl.glColor3f(*map(ct.c_float, (1., .963, .889)))
+            gl.glVertexPointer(3, 0x1406, 0, ct.c_void_p(v.ctypes.data))
+            gl.glNormalPointer(0x1406, 0, ct.c_void_p(n.ctypes.data))
+            for body, first, count in self._runs:
+                gl.glLoadMatrixf(ct.c_void_p(transforms[body].ctypes.data))
+                gl.glDrawArrays(4, first, count)
+        finally:
+            gl.glDisableClientState(0x8075)
+            gl.glDisableClientState(0x8074)
+            gl.glPopMatrix()
+            gl.glMatrixMode(0x1701)
+            gl.glPopMatrix()
+            gl.glMatrixMode(0x1700)
+            self._program.release()
+        return True
+
+    def _draw_skin(self, rotation, center, factor):
+        """One indexed mesh per visible material. Keep the same depth buffer as the native bones."""
+        if not self.subsets:
+            return
+        gl = self.gl
+        vertices, normals = self._skin_frame()
+        lit = self._program is not None and self._program.bind()
+        matrix = np.eye(4, dtype=np.float32)
+        matrix[:3, :3] = rotation
+        matrix[:3, 3] = -rotation @ center
+        matrix = np.ascontiguousarray(matrix.T)
+        gl.glMatrixMode(0x1701)
+        gl.glPushMatrix()
+        gl.glLoadIdentity()
+        gl.glScalef(*map(ct.c_float, factor))
+        gl.glMatrixMode(0x1700)
+        gl.glPushMatrix()
+        gl.glLoadMatrixf(ct.c_void_p(matrix.ctypes.data))
+        gl.glEnableClientState(0x8074)
+        gl.glEnableClientState(0x8075 if lit else 0x8076)
+        try:
+            gl.glVertexPointer(3, 0x1406, 0, ct.c_void_p(vertices.ctypes.data))
+            if lit:
+                gl.glNormalPointer(0x1406, 0, ct.c_void_p(normals.ctypes.data))
+            else:
+                shade = _vertex_light(normals, rotation)
+            for tendon, active, faces, _ in self.subsets:
+                rgb = (.925, .92, .94) if tendon else NATURAL_RGB
+                if active:
+                    rgb = (1., .88, .51) if tendon else (1., .46, .16)
+                elif self.highlight:
+                    rgb = (.83, .82, .8) if tendon else (.73, .59, .54)
+                tint = None if tendon else self._pigment
+                if tint is not None and self.highlight and not active:
+                    tint = tint * .60 + .32
+                if lit and tint is not None:
+                    gl.glEnableClientState(0x8076)
+                    gl.glColorPointer(3, 0x1406, 0, ct.c_void_p(tint.ctypes.data))
+                elif lit:
+                    gl.glDisableClientState(0x8076)
+                    gl.glColor3f(*map(ct.c_float, rgb))
+                else:
+                    color = np.ascontiguousarray(shade[:, None] * (rgb if tint is None else tint), dtype=np.float32)
+                    gl.glColorPointer(3, 0x1406, 0, ct.c_void_p(color.ctypes.data))
+                gl.glDrawElements(4, faces.size, 0x1405, ct.c_void_p(faces.ctypes.data))
+        finally:
+            gl.glDisableClientState(0x8076)
+            if lit:
+                gl.glDisableClientState(0x8075)
+            gl.glDisableClientState(0x8074)
+            gl.glPopMatrix()
+            gl.glMatrixMode(0x1701)
+            gl.glPopMatrix()
+            gl.glMatrixMode(0x1700)
+            if lit:
+                self._program.release()
+
+    def _draw_paths(self, rotation, center, factor):
+        from .lab_anatomy import path_points
+        gl = self.gl
+        gl.glLineWidth(ct.c_float(2.0))
+        gl.glPointSize(ct.c_float(7.0))
+        for i, key in enumerate(self.path_keys):
+            xyz = path_points(self.skin.tracks, key, self.index)
+            if len(xyz) < 2:
+                continue
+            points = ((xyz - center) @ rotation.T) * factor
+            gl.glColor3f(*map(ct.c_float, ((.08,.25,.29), (.04,.58,.61), (.45,.30,.65))[i % 3]))
+            for kind, part in ((3, points), (0, points[[0, -1]])):
+                gl.glBegin(kind)
+                for point in part:
+                    gl.glVertex3f(*map(ct.c_float, point))
+                gl.glEnd()
+        gl.glLineWidth(ct.c_float(1.0))
+        gl.glPointSize(ct.c_float(1.0))
+
+    def _draw_fallback(self, rotation, center, factor):
+        gl = self.gl
+        if self._cached_index != self.index:
+            self._cache_frame()
+        v = (self._vertices - center.astype(np.float32)) @ rotation.T
+        shade = _vertex_light(self._normals, rotation)
+        color = shade[:, None] * np.array([[0.99, 0.96, 0.89]], np.float32)
+        v = np.ascontiguousarray(v * factor.astype(np.float32), dtype=np.float32)
+        color = np.ascontiguousarray(color, dtype=np.float32)
+        gl.glEnableClientState(0x8074)
+        gl.glEnableClientState(0x8076)
+        gl.glVertexPointer(3, 0x1406, 0, ct.c_void_p(v.ctypes.data))
+        gl.glColorPointer(3, 0x1406, 0, ct.c_void_p(color.ctypes.data))
+        gl.glDrawArrays(4, 0, v.size // 3)
+        gl.glDisableClientState(0x8076)
+        gl.glDisableClientState(0x8074)
+
+    def _draw_joint_markers(self, rotation, center, factor, width, height):
+        """Batch circular overlays in logical pixels, with selected markers on top."""
+        gl = self.gl
+        regular, active = [], []
+        for name, joint in _MODEL_JOINTS.items():
+            if name not in self.model:
+                continue
+            x, y, _ = (rotation @ (self.model[name][self.index] - center)) * factor
+            if not (-1 <= x <= 1 and -1 <= y <= 1):
+                continue
+            chosen = joint in self.joints and self._picked_joint.get(joint, name if name in SELECTABLE else "") == name
+            if self._all_joints or chosen or (not self.subsets and name in SELECTABLE):
+                self.hits[name] = QPointF((1 + x) * width / 2, (1 - y) * height / 2)
+            if chosen:
+                active.append((x, y))
+            elif self._all_joints:
+                regular.append((x, y))
+
+        disc = _joint_disc() * np.array([2 / width, 2 / height], np.float32)
+        gl.glEnableClientState(0x8074)
+        try:
+            for points, layers in (
+                (regular, ((4.5, (.18, .19, .20)), (3., (1., 1., 1.)))),
+                (active, ((8., (1., 1., 1.)), (6.7, (.73, .47, .10)), (4., (.16, .14, .10)))),
+            ):
+                if not points:
+                    continue
+                centers = np.asarray(points, np.float32)[:, None, :]
+                for radius, rgb in layers:
+                    vertices = np.ascontiguousarray(centers + radius * disc)
+                    gl.glColor3f(*map(ct.c_float, rgb))
+                    gl.glVertexPointer(2, 0x1406, 0, ct.c_void_p(vertices.ctypes.data))
+                    gl.glDrawArrays(4, 0, vertices.size // 2)
+        finally:
+            gl.glDisableClientState(0x8074)
 
     def paintGL(self):
         gl = self.gl
+        width, height = self._viewport()
+        dpr = self.devicePixelRatioF()
+        gl.glViewport(0, round(self.insets[1]*dpr), round(width*dpr), round(height*dpr))
         gl.glClearColor(*[ct.c_float(1) for _ in range(4)])
         gl.glEnable(0x0B71)
         gl.glDepthMask(1)
@@ -249,62 +699,27 @@ class ModelView(Orbit, QOpenGLWidget):
             return
         # Rotate every triangle and overlay from one immutable frame. Never
         # accumulate vertex transforms across drag events.
-        if self._cached_index != self.index:
-            self._vertices = world_vertices(self.model, self.index)
-            self._cached_index = self.index
-        verts = self._vertices
         rotation = self.rotation()
-        root = self.model["poses"][:, 0, :, 3]
-        center = self.center + (root[self.index] - root[0]) * [1, 0, 1]
-        v = (verts - center.astype(np.float32)) @ rotation.T
-        normals = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
-        normals /= np.maximum(np.linalg.norm(normals, axis=1)[:, None], 1.0e-10)
-        light = np.abs(normals @ np.array([-0.34, 0.64, 0.69], np.float32))
-        shade = 0.22 + 0.68 * light + 0.07 * np.abs(normals[:, 2])
-        color = np.repeat(shade[:, None] * np.array([[0.99, 0.96, 0.89]], np.float32), 3, axis=0)
-        height = max(1, self.height())
-        scale = 2 * self.zoom / self.span * min(1, self.width() / height * 1.34)
-        aspect = height / max(1, self.width())
+        center = self._view_center()
+        scale = 2 * self._scale() / height
+        aspect = height / width
         factor = np.array([scale * aspect, scale, -0.14])
-        v = v * factor.astype(np.float32)
         gl.glColor3f(*map(ct.c_float, (0.90, 0.90, 0.88)))
         gl.glBegin(1)
         for i in np.arange(-1, 1.01, 0.25):
             for point in ((i, 0, -1), (i, 0, 1), (-1, 0, i), (1, 0, i)):
-                coord = (rotation @ (np.asarray(point) - [0, center[1], 0])) * factor
+                coord = (rotation @ (np.asarray(point) - [0, self.center[1], 0] - self._focus)) * factor
                 gl.glVertex3f(*map(ct.c_float, coord))
         gl.glEnd()
-        v = np.ascontiguousarray(v, dtype=np.float32)
-        color = np.ascontiguousarray(color, dtype=np.float32)
-        gl.glEnableClientState(0x8074)
-        gl.glEnableClientState(0x8076)
-        gl.glVertexPointer(3, 0x1406, 0, ct.c_void_p(v.ctypes.data))
-        gl.glColorPointer(3, 0x1406, 0, ct.c_void_p(color.ctypes.data))
-        gl.glDrawArrays(4, 0, v.size // 3)
-        gl.glDisableClientState(0x8076)
-        gl.glDisableClientState(0x8074)
+        if self.draw_bones and not self._draw_lit(rotation, center, factor):
+            self._draw_fallback(rotation, center, factor)
+        self._draw_skin(rotation, center, factor)
         self.hits = {}
         gl.glDisable(0x0B71)
-        for name, joint in SELECTABLE.items():
-            if name not in self.model:
-                continue
-            x, y, _ = (rotation @ (self.model[name][self.index] - center)) * factor
-            self.hits[name] = QPointF((1 + x) * self.width() / 2, (1 - y) * height / 2)
-            if joint not in self.joints:
-                continue
-            for radius, mode, rgb in (
-                (12, 2, (0.62, 0.46, 0.21)),
-                (5, 9, (1, 1, 1)),
-                (3, 9, (0.14, 0.14, 0.12)),
-            ):
-                gl.glColor3f(*map(ct.c_float, rgb))
-                gl.glBegin(mode)
-                for angle in np.linspace(0, math.tau, 40, endpoint=False):
-                    gl.glVertex2f(
-                        ct.c_float(x + 2 * radius * math.cos(angle) / self.width()),
-                        ct.c_float(y + 2 * radius * math.sin(angle) / height),
-                    )
-                gl.glEnd()
+        if self.path_keys:
+            self._draw_paths(rotation, center, factor)
+        if self.draw_joints:
+            self._draw_joint_markers(rotation, center, factor, width, height)
         gl.glEnable(0x0B71)
 
 
@@ -315,42 +730,200 @@ def scale_ticks(lo, hi, height):
     return lo, middle, hi
 
 
-CURVE_COLORS = ("#14766a", "#bc4921", "#845692", "#947011")
+@dataclass(frozen=True)
+class CurveStyle:
+    color: str
+    shape: int = 0
+    dash: tuple[int, ...] = ()
 
 
-def _symbol(painter, index, x, y, size):
-    """Shapes distinguish the series even when the user cannot separate their colours."""
-    if index == 1:
-        painter.drawRoundedRect(QRectF(x - size, y - size, 2 * size, 2 * size), 1, 1)
-    elif index == 2:
-        r = size * 1.3
-        painter.drawPolygon(
-            QPolygonF([QPointF(x - r, y), QPointF(x, y - r), QPointF(x + r, y), QPointF(x, y + r)])
-        )
-    elif index == 3:
-        r = size * 1.2
-        painter.drawPolygon(QPolygonF([QPointF(x - r, y + size), QPointF(x, y - r), QPointF(x + r, y + size)]))
+# Stable colors by side and joint. Line patterns distinguish motion axes.
+_TONES = {
+    "left": (
+        "#10554d",
+        "#138475",
+        "#275c42",
+        "#43824e",
+        "#007164",
+        "#345f51",
+        "#50803c",
+        "#247d86",
+        "#276c30",
+    ),
+    "right": (
+        "#873815",
+        "#c05220",
+        "#8c2d38",
+        "#b64c55",
+        "#ae360a",
+        "#8b5027",
+        "#a76707",
+        "#c13941",
+        "#794527",
+    ),
+    "": ("#513963", "#806199", "#735173", "#69518a", "#503c53", "#854993", "#754560", "#4e4658", "#775595"),
+}
+_JOINTS = ("hip", "knee", "ankle", "shoulder", "elbow", "wrist", "heel", "bigtoe", "forearm")
+_MIDLINE = (
+    "pelvis",
+    "head",
+    "neck",
+    "hip_marker",
+    "L5_S1",
+    "L4_L5",
+    "L3_L4",
+    "L2_L3",
+    "L1_L2",
+    "L1_T12",
+    "Abs",
+)
+_DASHES = ((), (6, 3), (2, 2), (7, 2, 1, 2))
+
+
+@lru_cache(maxsize=512)
+def curve_style(item):
+    """Use catalogue metadata for both marker and OpenSim coordinates."""
+    side, _, part = item.joint.rpartition("_")
+    if side not in _TONES:
+        side = ""
+    axis = item.coordinate or item.field
+    if side and part in _JOINTS:
+        index = _JOINTS.index(part)
+    elif item.joint == "lumbar" or part in _MIDLINE:
+        key = next((name for name in _MIDLINE if axis.startswith(name + "_")), part)
+        index = _MIDLINE.index(key) if key in _MIDLINE else 0
     else:
-        painter.drawEllipse(QPointF(x, y), size, size)
+        # Unknown native coordinates have no reliable anatomical semantics.
+        h = blake2s(axis.encode(), digest_size=3).digest()
+        return CurveStyle(
+            f"#{64 + h[0] % 72:02x}{48 + h[1] % 50:02x}{80 + h[2] % 72:02x}", 0, _DASHES[h[2] % 4]
+        )
+
+    name = axis.removesuffix("_l").removesuffix("_r")
+    direction = 0
+    if name.endswith(("_adduction", "_add", "_dev", "_bending", "_Bending", "_list", "_r2", "_vx_m_s")):
+        direction = 1
+    elif name.endswith(("_rotation", "_rot", "_r3", "_vy_m_s")):
+        direction = 2
+    elif name.endswith("_vz_m_s"):
+        direction = 3
+    tone = _TONES[side][index % len(_TONES[side])]
+    if direction:
+        color = QColor(tone)
+        tone = QColor.fromHsv((color.hue() + (0, 17, -17, 36)[direction]) % 360,
+                              color.saturation(), min(192, color.value() + 24)).name()
+    return CurveStyle(tone, dash=_DASHES[direction])
+
+
+def curve_key(p, style, x, y):
+    """Shared line and point swatch for legend and selector."""
+    stroke = pen(style.color, 1.6)
+    if style.dash:
+        stroke.setDashPattern(style.dash)
+    p.setPen(stroke)
+    p.drawLine(QPointF(x, y), QPointF(x + 19, y))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(style.color))
+    p.drawEllipse(QPointF(x + 22, y), 2.7, 2.7)
+
+
+@lru_cache(maxsize=512)
+def curve_icon(style):
+    from PySide6.QtGui import QIcon, QPixmap
+
+    pic = QPixmap(56, 30)
+    pic.setDevicePixelRatio(2)
+    pic.fill(Qt.transparent)
+    with QPainter(pic) as p:
+        p.setRenderHint(QPainter.Antialiasing)
+        curve_key(p, style, 1, 7.5)
+    return QIcon(pic)
+
+
+@lru_cache(maxsize=512)
+def muscle_style(index):
+    colors = ("#593d94", "#15858c", "#b34171", "#767534")
+    if index < len(colors):
+        return CurveStyle(colors[index])
+    return CurveStyle(QColor.fromHsv(int(index * 137.508) % 360, 178, 149 + index % 4 * 15).name())
+
+
+def fit_curve_name(title, metrics, width):
+    """Retain side, joint and axis when many curves share a narrow legend."""
+    if metrics.horizontalAdvance(title) <= width:
+        return title
+    compact = title.replace(" · ", "").replace(" / ", "")
+    for long, short in (
+        ("内收外展", "收展"),
+        ("内旋外旋", "旋转"),
+        ("背屈跖屈", "屈伸"),
+        ("内翻外翻", "翻转"),
+        ("屈伸夹角", "夹角"),
+        ("躯干与大腿", "夹角"),
+        ("小腿与足轴", "夹角"),
+        ("前臂与手掌", "夹角"),
+        ("竖直速度", "Y速度"),
+    ):
+        compact = compact.replace(long, short)
+    return metrics.elidedText(compact, Qt.ElideMiddle, max(0, int(width)))
 
 
 class CurveLegend(QWidget):
-    """One stable row. Long labels elide before the current reading does."""
+    """Keep the readings visible when several curves share a narrow chart."""
 
     def __init__(self):
         super().__init__()
         self.entries = []
+        self.styles = ()
+        self.columns = self.capacity = 1
+        self.page = 0
         self.setFixedHeight(27)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
 
-    def set_entries(self, entries):
-        if self.entries == entries:
+    def set_entries(self, entries, styles=()):
+        if self.entries == entries and self.styles == styles:
             return
+        changed = len(entries) != len(self.entries)
         self.entries = entries
+        self.styles = styles
+        if changed:
+            self.page = 0
+            self._fit()
         text = "\n".join(f"{title}   {reading}" for title, reading in entries)
         self.setAccessibleName(text)
-        self.setToolTip(text)
+        self.setToolTip(("点击页码或滚轮翻页\n" if len(entries) > self.capacity else "") + text[:1400])
         self.update()
+
+    def resizeEvent(self, event):
+        self._fit()
+        super().resizeEvent(event)
+
+    def _fit(self):
+        count = max(1, len(self.entries))
+        slots = max(1, self.width() // 130)
+        self.margin = 52 if count > 2 * slots else 0
+        slots = max(1, (self.width() - self.margin) // 130)
+        rows = min(2, math.ceil(count / slots))
+        self.columns = min(slots, math.ceil(count / rows))
+        self.capacity = self.columns * rows
+        self.page = min(self.page, (count - 1) // self.capacity)
+        self.setCursor(Qt.PointingHandCursor if self.margin else Qt.ArrowCursor)
+        self.setFixedHeight(27 + 21*(rows-1))
+
+    def turn_page(self, step):
+        self.page = (self.page + step) % max(1, math.ceil(len(self.entries) / self.capacity))
+        self.update()
+
+    def mousePressEvent(self, event):
+        if self.margin:
+            self.turn_page(-1 if event.button() == Qt.RightButton else 1)
+
+    def wheelEvent(self, event):
+        if self.margin:
+            self.turn_page(-1 if event.angleDelta().y() > 0 else 1)
+            event.accept()
+        else:
+            event.ignore()
 
     def paintEvent(self, event):
         if not self.entries:
@@ -363,27 +936,34 @@ class CurveLegend(QWidget):
             fm = p.fontMetrics()
             # A nominal value width keeps labels still during playback.
             width = min(
-                self.width() / len(self.entries),
-                max(fm.horizontalAdvance(title) for title, _ in self.entries) + 91,
+                (self.width() - self.margin) / self.columns,
+                max(fm.horizontalAdvance(title) for title, _ in self.entries) + 106,
             )
-            for index, (title, reading) in enumerate(self.entries):
-                left = index * width
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(CURVE_COLORS[index]))
-                _symbol(p, index, left + 6, self.height() / 2, 4)
+            if self.margin:
+                p.setPen(QColor("#676761"))
+                p.drawText(QRectF(self.width()-self.margin, 0, self.margin, self.height()), Qt.AlignCenter,
+                           f"{self.page+1}/{math.ceil(len(self.entries)/self.capacity)} ›")
+            offset = self.page * self.capacity
+            for index in range(offset, min(len(self.entries), offset + self.capacity)):
+                title, reading = self.entries[index]
+                row, column = divmod(index - offset, self.columns)
+                left = column * width
+                top = 21 * row
+                style = self.styles[index]
+                curve_key(p, style, left + 1, top + 13.5)
                 value_width = max(fm.horizontalAdvance(reading), fm.horizontalAdvance("−99.9"))
-                space = width - 26
-                show_reading = space > value_width + 55
+                space = width - 36
+                show_reading = space >= value_width + 7 + min(fm.horizontalAdvance(title), fm.horizontalAdvance("左髋屈伸"))
                 max_label = space - value_width - 7 if show_reading else space
-                title = fm.elidedText(title, Qt.ElideMiddle, int(max_label))
+                title = fit_curve_name(title, fm, max_label)
                 p.setPen(QColor("#353531"))
                 p.drawText(
-                    QRectF(left + 17, 0, max_label, self.height()), Qt.AlignLeft | Qt.AlignVCenter, title
+                    QRectF(left + 32, top, max_label, 27), Qt.AlignLeft | Qt.AlignVCenter, title
                 )
                 if show_reading:
-                    p.setPen(QColor(CURVE_COLORS[index]))
+                    p.setPen(QColor(style.color))
                     p.drawText(
-                        QRectF(left + 24 + fm.horizontalAdvance(title), 0, value_width + 3, self.height()),
+                        QRectF(left + 39 + fm.horizontalAdvance(title), top, value_width + 3, 27),
                         Qt.AlignLeft | Qt.AlignVCenter,
                         reading,
                     )
@@ -402,61 +982,155 @@ def trace_path(samples, x, y):
 
 
 class Trace(QWidget):
+    rangeChanged = Signal(object)
+
     def __init__(self):
         super().__init__()
         self.samples = []
         self.overlays = []
+        self.styles = ()
         self.cursor = None
+        self.include_zero = True
+        self.show_time = True
+        self.marker_time = None
+        self.secondary = None
+        self.reserve_right = False
+        self.window = self.domain = self._drag_start = None
+        self.setToolTip("滚轮缩放时间，右键拖动平移，双击还原")
         self.setMinimumHeight(86)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
+    def bounds(self):
+        return self.window or ((self.samples[0][0], self.samples[-1][0]) if self.samples else (0., 10.))
+
+    def time_at(self, x):
+        a, b = self.bounds()
+        return a + (b-a) * np.clip((x-56)/self.span_pixels(), 0., 1.)
+
+    def span_pixels(self):
+        return max(1, self.width() - (112 if self.secondary is not None or self.reserve_right else 80))
+
+    def set_range(self, window):
+        self.window = window
+        self.update()
+
+    def reveal(self, stamp):
+        if self.window and not self.window[0] <= stamp <= self.window[1]:
+            span = self.window[1] - self.window[0]
+            self._adjust(stamp - span*.5, span)
+
+    def _adjust(self, start, length):
+        if not self.samples:
+            return
+        lo, hi = self.domain or (self.samples[0][0], self.samples[-1][0])
+        length = min(hi-lo, max(.05, length))
+        left = max(lo, min(start, hi-length))
+        self.set_range((left, left+length) if length < hi-lo-1e-8 or self.domain else None)
+        self.rangeChanged.emit(self.window)
+
+    def zoom(self, factor, pivot=None):
+        if not self.samples:
+            return
+        a, b = self.bounds()
+        if pivot is None:
+            pivot = self.cursor if self.cursor is not None and a <= self.cursor <= b else (a+b)*.5
+        self._adjust(pivot-(pivot-a)*factor, (b-a)*factor)
+
+    def wheelEvent(self, event):
+        if self.samples and event.angleDelta().y():
+            self.zoom(2. ** (-event.angleDelta().y()/360.), self.time_at(event.position().x()))
+            event.accept()
+        else:
+            event.ignore()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.reset_range()
+
+    def reset_range(self):
+        self.set_range(None)
+        self.rangeChanged.emit(None)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton and self.samples:
+            self._drag_start = event.position().x(), self.bounds()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_start and event.buttons() & Qt.RightButton:
+            x, (a,b) = self._drag_start
+            self._adjust(a + (x-event.position().x()) * (b-a) / self.span_pixels(), b-a)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_start = None
+
+    def limits(self, left, right):
+        values = [v for line in (self.samples, *self.overlays) for t, v in line
+                  if left <= t <= right and v is not None and math.isfinite(v)] or [0.0]
+        lo, hi = min(values), max(values)
+        if self.include_zero and self.window is None:
+            lo, hi = min(0., lo), max(0., hi)
+        else:
+            margin = max(.001, max(abs(hi), abs(lo)) * .0002, (hi-lo)*.08)
+            lo, hi = lo - margin, hi + margin
+        return lo, hi if hi > lo else lo + 1.
+
     def paintEvent(self, event):
+        left, right = self.bounds()
+        bottom = self.height() - (28 if self.show_time else 10)
+        width = self.span_pixels()
+
+        def x(t):
+            return 56 + width * (t-left) / max(1.e-6, right-left)
+
         with QPainter(self) as p:
             p.setRenderHint(QPainter.Antialiasing)
             p.setFont(QFont("Segoe UI", 9))
-            pts = self.samples
-            series = [pts, *self.overlays]
-            values = [v for line in series for _, v in line if v is not None and math.isfinite(v)] or [0.0]
-            lo, hi = min(0.0, min(values)), max(0.0, max(values))
-            if hi - lo < 0.01:
-                hi = lo + 1
-            left, right = (pts[0][0], pts[-1][0]) if pts else (0, 10)
-            x = lambda t: 56 + (self.width() - 80) * (t - left) / max(1.0e-6, right - left)
-            y = lambda v: 10 + (self.height() - 38) * (hi - v) / (hi - lo)
-            ticks = scale_ticks(lo, hi, self.height() - 38)
-            if lo < 0 < hi and 0.0 not in ticks:
-                p.setPen(pen("#deded8", 1))
-                p.drawLine(QPointF(x(left), y(0)), QPointF(x(right), y(0)))
-            for v in ticks:
-                p.setPen(pen("#deded8" if v == 0 else "#edede8", 1))
-                p.drawLine(QPointF(x(left), y(v)), QPointF(x(right), y(v)))
-                p.setPen(QColor("#787870"))
-                places = 1 if hi - lo >= 0.2 else 2 if hi - lo >= 0.02 else 3
-                p.drawText(QRectF(0, y(v) - 10, 51, 20), Qt.AlignRight | Qt.AlignVCenter, f"{v:.{places}f}")
-            precision = 1 if right - left >= 0.5 else 2 if right - left >= 0.05 else 3
+            precision = 1 if right-left >= .5 else 2 if right-left >= .05 else 3
             for t in np.linspace(left, right, 6 if right > left else 1):
                 p.setPen(pen("#f1f1ee", 1))
-                p.drawLine(QPointF(x(t), 10), QPointF(x(t), self.height() - 28))
-                p.setPen(QColor("#787870"))
-                p.drawText(
-                    QRectF(min(self.width() - 68, x(t) - 34), self.height() - 22, 68, 20),
-                    Qt.AlignCenter,
-                    f"{t:.{precision}f} s",
-                )
-            colors = CURVE_COLORS if self.overlays else ("#2d302b",)
-            for samples, color in zip(series, colors):
-                p.setPen(pen(color, 1.9 if self.overlays else 2.15))
-                p.drawPath(trace_path(samples, x, y))
-            if self.cursor is not None:
+                p.drawLine(QPointF(x(t), 10), QPointF(x(t), bottom))
+                if self.show_time:
+                    p.setPen(QColor("#787870"))
+                    p.drawText(QRectF(min(self.width()-68, x(t)-34), bottom+6, 68, 20),
+                               Qt.AlignCenter, f"{t:.{precision}f} s")
+            if self.cursor is not None and left <= self.cursor <= right:
                 p.setPen(pen("#b19564", 1))
-                p.drawLine(QPointF(x(self.cursor), 8), QPointF(x(self.cursor), self.height() - 22))
-            for i, samples in enumerate(series):
-                if not samples:
+                p.drawLine(QPointF(x(self.cursor), 8), QPointF(x(self.cursor), bottom+4))
+            for axis, graph in enumerate((self, self.secondary)):
+                if graph is None:
                     continue
-                t = self.cursor if self.cursor is not None else samples[-1][0]
-                v = next((v for time, v in reversed(samples) if time == t), None)
-                if v is None or not math.isfinite(v):
-                    continue
-                p.setBrush(QColor(colors[i]))
-                p.setPen(pen("#fff", 2))
-                _symbol(p, i, x(t), y(v), 4.8)
+                lo, hi = graph.limits(left, right)
+                def y(v):
+                    return 10 + (bottom-10) * (hi-v)/(hi-lo)
+                ticks = scale_ticks(lo, hi, bottom-10)
+                if not axis and lo < 0 < hi and 0.0 not in ticks:
+                    p.setPen(pen("#deded8", 1))
+                    p.drawLine(QPointF(x(left), y(0)), QPointF(x(right), y(0)))
+                styles = graph.styles or (CurveStyle("#2d302b", 0),)
+                for v in ticks:
+                    if not axis:
+                        p.setPen(pen("#deded8" if v == 0 else "#edede8", 1))
+                        p.drawLine(QPointF(x(left), y(v)), QPointF(x(right), y(v)))
+                    p.setPen(QColor(styles[0].color if self.secondary else "#787870"))
+                    places = 1 if hi-lo >= .2 else 2 if hi-lo >= .02 else 3
+                    p.drawText(QRectF(self.width()-51 if axis else 0, y(v)-10, 51, 20),
+                               (Qt.AlignLeft if axis else Qt.AlignRight) | Qt.AlignVCenter, f"{v:.{places}f}")
+                p.save()
+                p.setClipRect(QRectF(50, 1, width+12, bottom+7))
+                for samples, style in zip((graph.samples, *graph.overlays), styles):
+                    if not samples:
+                        continue
+                    stroke = pen(style.color, 1.9 if graph.overlays else 2.15)
+                    if style.dash:
+                        stroke.setDashPattern(style.dash)
+                    p.setPen(stroke)
+                    p.setBrush(Qt.NoBrush)
+                    p.drawPath(trace_path(samples, x, y))
+                    t = graph.marker_time if graph.marker_time is not None else graph.cursor
+                    t = t if t is not None else samples[-1][0]
+                    v = next((v for stamp, v in reversed(samples) if stamp == t and v is not None), None)
+                    if v is not None and math.isfinite(v) and left <= t <= right:
+                        p.setBrush(QColor(style.color))
+                        p.setPen(pen("#fff", 1))
+                        p.drawEllipse(QPointF(x(t), y(v)), 2.9, 2.9)
+                p.restore()

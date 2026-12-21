@@ -146,7 +146,7 @@ def test_ui_reloads_report_and_separates_device_sources(isolated, monkeypatch):
     monkeypatch.setattr(desktop.LabWindow, "accelerator", lambda self: None)
     app = QApplication.instance() or QApplication([])
     w = desktop.LabWindow()
-    assert [button.isEnabled() for button in w.nav] == [True, True, False, False, False, False]
+    assert [button.isEnabled() for button in w.nav] == [True, True, False, False, False, False, False]
     w.go(2)
     assert w.pages.currentIndex() == 1
     w.choose_name(isolated.name)
@@ -157,7 +157,9 @@ def test_ui_reloads_report_and_separates_device_sources(isolated, monkeypatch):
     (root / "kinematics").mkdir()
     (root / "kinematics/test.mot").write_text("inDegrees=yes\nendheader\ntime knee_angle_r\n0 5\n0.1 15\n")
     w.reload_project()
-    assert w.nav[5].isEnabled() and w.sections[2].isEnabled() and not w.sections[3].isEnabled()
+    assert w.nav[5].isEnabled() and w.sections[3].isEnabled() and not w.sections[2].isEnabled()
+    w.go(6)
+    assert w.result_views.currentWidget() is w.reports
     assert not w.reports.preview_btn.isEnabled()
     assert not w.sections[1].isEnabled()
     (root / "kinematics/test.osim").write_text("<OpenSimDocument/>")
@@ -220,6 +222,8 @@ def test_management_is_independent_and_refreshes_analysis(isolated, monkeypatch)
         assert w.workspace is None
         assert all(widget.isHidden() for widget in (w.save_button, w.open_folder, w.trials))
         assert w.readiness.kineo.menu() and w.readiness.force.menu()
+        assert [button.text() for button in w.sections] == ["处理录像", "查看运动", "估算受力", "查看报告"]
+        assert "实时预览" in w.sections[1].accessibleDescription()
         force_check = SimpleNamespace(ready=True, message="ok")
         w.readiness.component_changed.emit("force", force_check)
         assert w.force.ready

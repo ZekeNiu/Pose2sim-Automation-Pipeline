@@ -79,12 +79,12 @@ def test_generate_reports_from_mot() -> None:
         html = html_path.read_text(encoding="utf-8")
         assert "左膝屈伸" in html
         assert "质量诊断与解释边界" in html
-        assert "合理区间" in html
+        assert "平均重投影误差" in html
         assert "16.5 mm" in html
         assert "16.500 m" not in html
         assert "角度来源：OpenSim 逆运动学 .mot 文件；单位：度。" not in html
-        assert "<title>Pose2sim运动学分析报告</title>" in html
-        assert "<h1>Pose2sim运动学分析报告</h1>" in html
+        assert "<title>MotionLab · 运动学报告" in html
+        assert "<h1>运动学报告</h1>" in html
         assert "OpenSim 查看说明" not in html
         assert "叠加检测视频，已转为浏览器兼容视频" not in html
         assert "当前报告包含 1 个可解析 .mot 文件。" not in html

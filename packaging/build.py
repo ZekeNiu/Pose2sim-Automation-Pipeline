@@ -47,7 +47,7 @@ def compile_launcher(payload: Path, version: str) -> None:
             "/reference:System.Windows.Forms.dll",
             "/reference:System.Drawing.dll",
             "/win32icon:" + str(OUT / "MotionLab.ico"),
-            "/out:" + str(OUT / "Pose2Sim.exe"),
+            "/out:" + str(OUT / "MotionLab.exe"),
             HERE / "Launcher.cs",
             OUT / "Payload.cs",
         ],
@@ -62,11 +62,14 @@ def app_files(preview: bool) -> dict[str, Path]:
     # Keep the allow list narrow. Workspaces, examples made by users and caches
     # must never be packaged, even when their Git ignore rules change.
     result = {p.relative_to(ROOT).as_posix(): p for p in sorted(gui.glob("*.py"))}
+    result["pose2sim_pipeline_gui/motion_report.html"] = gui / "motion_report.html"
+    for name in ("anatomy_atlas.npz", "NOTICE.md", "names.tsv"):
+        result["pose2sim_pipeline_gui/atlas/" + name] = gui / "atlas" / name
     result["verify_install.py"] = HERE / "verify_install.py"
     result["licenses/组件说明.txt"] = HERE / "third-party.txt"
     for name in (
         "docs/安装与迁移.md",
-        "docs/动衡使用说明.md",
+        "docs/MotionLab使用说明.md",
         "docs/实时分析.md",
         "docs/Kineo说明.md",
         "docs/校准集成与维护.md",
@@ -92,6 +95,8 @@ def manifest(payload: Path, files: dict[str, Path]) -> int:
     commands = []
     for name, path in files.items():
         folder, _, filename = name.rpartition("/")
+        # NSIS drops forward slashes in SetOutPath, merging nested directories.
+        folder = folder.replace("/", "\\")
         commands.append(f'SetOutPath "$INSTDIR\\{folder}"')
         commands.append(f'File "/oname={filename}" "{path}"')
         size += path.stat().st_size

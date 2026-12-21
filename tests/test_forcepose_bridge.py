@@ -108,7 +108,7 @@ def test_bundle_does_not_assume_matching_time_origins_or_retain_old_motion(tmp_p
     assert (first / "trial.mot").is_file()
 
 
-def test_bundle_records_confirmed_motion_overlap_without_time_reset(tmp_path, monkeypatch):
+def test_bundle_with_only_a_trc_filename_preserves_geometry_without_claiming_a_shared_clock(tmp_path, monkeypatch):
     trial, video, _, settings, result = result_fixture(tmp_path)
     trc = trial / "pose-3d" / "trial.trc"
     trc.parent.mkdir()
@@ -129,8 +129,8 @@ def test_bundle_records_confirmed_motion_overlap_without_time_reset(tmp_path, mo
     monkeypatch.setattr(results_export, "_copy_opensim_geometry", lambda _: None)
     folder = export_opensim_bundle(trial, result, settings)
     record = json.loads((folder / "bundle.json").read_text(encoding="utf-8"))
-    assert record["motion_timing"][0]["shared_time_reference_confirmed"] is True
-    assert record["motion_timing"][0]["overlap_intervals"] == [[2.0, 3.0]]
+    assert record["motion_timing"][0]["shared_time_reference_confirmed"] is False
+    assert record["motion_timing"][0]["overlap_intervals"] == []
     assert (folder / "Geometry" / "custom.vtp").is_file()
     assert (folder / "model.osim").is_file()
 

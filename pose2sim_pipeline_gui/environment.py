@@ -32,6 +32,9 @@ data = {
     "python_version_info": list(sys.version_info[:3]),
     "pose2sim": version("pose2sim"),
     "opensim": None,
+    "rtmlib": version("rtmlib"),
+    "onnxruntime": version("onnxruntime") or version("onnxruntime-gpu"),
+    "openvino": version("openvino"),
     "customtkinter": version("customtkinter"),
     "plotly": version("plotly"),
     "openpyxl": version("openpyxl"),
@@ -49,7 +52,14 @@ try:
 except Exception as exc:
     data["opensim_error"] = repr(exc)
 try:
-    import caliscope
+    import plotly.graph_objects
+    import openpyxl
+    import pandas
+    from PIL import Image
+except Exception as exc:
+    data["report_error"] = repr(exc)
+try:
+    import caliscope.gui.main_widget
     import PySide6
     data["caliscope_gui_available"] = True
 except Exception as exc:
@@ -165,6 +175,7 @@ def check_environment(python_path: Path = SPORTS3D_PYTHON) -> EnvironmentStatus:
             [str(python_path), "-c", CHECK_SCRIPT],
             creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
             check=True,
+            timeout=40,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -217,6 +228,12 @@ def check_environment(python_path: Path = SPORTS3D_PYTHON) -> EnvironmentStatus:
         python_path=Path(data.get("python") or python_path),
         pose2sim_version=pose2sim_version,
         opensim_version=data.get("opensim"),
+        rtmlib_version=data.get("rtmlib"),
+        onnxruntime_version=data.get("onnxruntime"),
+        openvino_version=data.get("openvino"),
+        opensim_error=data.get("opensim_error"),
+        caliscope_error=data.get("caliscope_gui_error"),
+        report_error=data.get("report_error"),
         customtkinter_version=data.get("customtkinter"),
         plotly_version=data.get("plotly"),
         openpyxl_version=data.get("openpyxl"),

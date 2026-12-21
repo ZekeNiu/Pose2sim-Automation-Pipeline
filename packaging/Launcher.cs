@@ -8,12 +8,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyTitle("动衡 · 家庭生物力学实验室")]
+[assembly: System.Reflection.AssemblyTitle("MotionLab")]
 [assembly: System.Reflection.AssemblyProduct("MotionLab")]
 
 internal static class Launcher
 {
-    private const string Title = "动衡 · 家庭生物力学实验室";
+    private const string Title = "MotionLab";
     private static readonly string Home = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory);
     private static readonly string UserDir = Path.Combine(
         Environment.GetEnvironmentVariable("LOCALAPPDATA") ??
@@ -141,7 +141,7 @@ internal static class Launcher
             "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll" })
         {
             if (!File.Exists(Path.Combine(runtime, component)))
-                throw new FileNotFoundException("应用组件缺失：" + component + "。请关闭程序后重新安装动衡。");
+                throw new FileNotFoundException("应用组件缺失：" + component + "。请关闭程序后重新安装 MotionLab。");
         }
         ProcessStartInfo info = new ProcessStartInfo {
             FileName = check ? python : pythonw,

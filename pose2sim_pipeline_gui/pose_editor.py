@@ -1,27 +1,34 @@
-"""Non-destructive 2D review. A revision is a separate trial, never a write into its source."""
+"""Non-destructive 2D review. Only a saved MotionLab revision may be updated."""
 
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 import toml
 
 from .config_builder import build_config_dict
-from .lab_projects import fresh, videos, remember_inputs
-from .live_sources import _pose_files
+from .lab_projects import archive_results, fresh, inputs_changed, remember_inputs, signature, videos
+from .live_sources import _pose_files, recorded_video_issue
 from .models import PipelineSettings
 from .paths import WORKSPACE_ROOT, assert_under_workspace
 from .project_state import calibration_import_pending
 from .runner import PipelineRunner
+from .workspace import ProjectWorkspace
 
 LOG = "source/pose_editor.json"
+PENDING = "source/pose_editor.pending"
+VERSIONS = "source/pose_versions"
 RAW = "pose"
 ALIGNED = "pose-associated"
 SYNC = "pose-sync"
@@ -44,7 +51,7 @@ MODELS = {
 
 
 def is_revision(project_dir: Path) -> bool:
-    return (Path(project_dir) / LOG).is_file()
+    return any((Path(project_dir) / name).is_file() for name in (LOG, PENDING))
 
 
 def _camera_dir(layer: str, camera: Path):
@@ -84,6 +91,90 @@ def _stamp(path):
 
 def _hash(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _video_hashes(paths):
+    hashes = {}
+    for path in paths:
+        digest = hashlib.sha256()
+        with path.open("rb") as f:
+            for block in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                digest.update(block)
+        hashes[path.name] = digest.hexdigest()
+    return hashes
+
+
+def _snapshot(folder: Path, token: str):
+    """Read only the editor log and frame JSONs, never extract arbitrary paths."""
+    if not re.fullmatch("[0-9a-f]{64}", token):
+        raise ValueError("校对备份编号无效。")
+    blob = assert_under_workspace(folder / VERSIONS / (token + ".zip")).read_bytes()
+    if _hash(blob) != token:
+        raise ValueError("校对备份校验失败，未改动当前数据。")
+    result = {}
+    with ZipFile(io.BytesIO(blob)) as z:
+        for key in z.namelist():
+            path = Path(key)
+            if key != LOG and not (
+                len(path.parts) == 3 and path.parts[0] in (RAW, SYNC, ALIGNED)
+                and path.parent.name.endswith("_json") and path.suffix == ".json"
+            ):
+                raise ValueError("校对备份中存在无效路径。")
+            if ":" in key or (folder / path).resolve() != folder / path:
+                raise ValueError("校对备份中的路径已改变。")
+            result[key] = z.read(key)
+    if LOG not in result:
+        raise ValueError("校对备份缺少修改记录。")
+    return result
+
+
+def _replace_files(folder: Path, files):
+    # Each replace is atomic. The pending marker protects the whole set.
+    with tempfile.TemporaryDirectory(dir=WORKSPACE_ROOT) as temp:
+        staged = Path(temp) / "next"
+        for key in sorted(files, key=lambda name: name == LOG):
+            staged.write_bytes(files[key])
+            staged.replace(folder / key)
+
+
+def _recover(folder: Path):
+    pending = folder / PENDING
+    if not pending.is_file():
+        return
+    state = json.loads(pending.read_text(encoding="utf-8"))
+    old = _snapshot(folder, state["previous"])
+    for key, data in old.items():
+        current = (folder / key).read_bytes()
+        if current != data and _hash(current) != state["writing"][key]:
+            raise ValueError("中断后关键点被其他程序修改，已停止恢复并保留备份。")
+    _replace_files(folder, old)
+    pending.unlink()
+    history = state.get("history")
+    return history if history and Path(history).is_dir() else None
+
+
+@contextmanager
+def _revision_lock(folder: Path):
+    from PySide6.QtCore import QLockFile
+
+    lock = QLockFile(str(folder / "source/pose_editor.lock"))
+    lock.setStaleLockTime(0)  # A long-running analysis must not time out.
+    if not lock.tryLock(0):
+        raise ValueError("该校对版正在保存或分析，请稍后再试。")
+    try:
+        yield _recover(folder)
+    finally:
+        lock.unlock()
+
+
+def _archive_downstream(w, layer, log, before_move=None):
+    # Pose2Sim prefers existing synchronized and associated files. For a
+    # raw edit these are downstream outputs, never authoritative inputs.
+    keep = (RAW,) if layer == RAW else (RAW, SYNC, ALIGNED)
+    history = archive_results(w, preserve=keep, before_move=before_move)
+    if history.exists():
+        log(f"已保留校对输入，旧的下游结果已归档至 {history}")
+    return history
 
 
 def _read(path):
@@ -261,6 +352,15 @@ class Session:
         self.project = assert_under_workspace(project)
         if self.trial != self.project and self.trial.parent != self.project:
             raise ValueError("请选择项目中的一个试次。")
+        self.recovery_note = ""
+        if (self.trial / PENDING).exists():
+            with _revision_lock(self.trial) as history:
+                self.recovery_note = "上次保存中断，已恢复至此前的校对版。"
+                if history:
+                    self.recovery_note += f"下游历史结果位置为 {history}"
+                log(self.recovery_note)
+        self.previous_log = (self.trial / LOG).read_bytes() if is_revision(self.trial) else None
+        self.revision_info = json.loads(self.previous_log) if self.previous_log else {}
         self.clips = [Clip.open(p) for p in videos(self.trial)]
         if not self.clips:
             raise ValueError("先在视频页导入录像，再校对关键点。")
@@ -300,7 +400,7 @@ class Session:
             self.layers[RAW] = [{} for clip in self.clips]
         else:
             self._load(RAW, runner)
-            if mode == "best":
+            if mode == "best" and self.revision_info.get("input_layer") != RAW:
                 self._aligned(runner)
         if not self.width:
             self.width = MODELS.get(self.model.upper(), 0)
@@ -317,6 +417,15 @@ class Session:
         else:
             self.numbers = sorted(set().union(*(b.keys() for b in self.records)))
         self.index = {n: i for i, n in enumerate(self.numbers)}
+        self.can_update = False
+        self.saved_keys = set()
+        if self.previous_log is not None and self.mode in ("best", "raw") and self.trial == self.project:
+            try:
+                self.saved_keys = self._check_revision()
+            except (ValueError, KeyError, TypeError, IndexError):
+                self.notice = "当前来源与保存记录不一致，仅可另存。"
+            else:
+                self.can_update = True
 
     def _load(self, layer, runner):
         groups = []
@@ -325,8 +434,10 @@ class Session:
             files = _pose_files(folder)
             if not files:
                 raise ValueError(f"{clip.video.stem} 缺少 {layer} 文件。")
-            if min(_stamp(p)[1] for p in files.values()) < clip.stamp[1]:
-                raise ValueError(f"{clip.video.stem} 的录像比关键点更新，请先重新识别。")
+            if self.source == self.trial and layer == RAW:
+                issue = recorded_video_issue(clip.video, files.values())
+                if issue:
+                    raise ValueError(f"{clip.video.stem} {issue}。请先在「查看运动」核对原片，或重新识别。")
             records = {}
             for frame, path in sorted(files.items()):
                 _check_cancel(runner)
@@ -361,6 +472,13 @@ class Session:
                         self.clips[camera].offset = offset
                         self.links[name, camera] = links
                 else:
+                    if any(offset != clip.offset for (offset, _), clip in zip(maps, self.clips)):
+                        self.layer = RAW
+                        self.layers.pop(ALIGNED, None)
+                        self.links.clear()
+                        for clip in self.clips:
+                            clip.offset = 0
+                        raise ValueError("同步与人物匹配的帧偏移不同，已改用原始检测。")
                     for camera, (_, links) in enumerate(maps):
                         self.links[name, camera] = {value: key for key, value in links.items()}
             except ValueError as exc:
@@ -394,6 +512,38 @@ class Session:
                 pts[kp] = value
         return pts
 
+    def original_point(self, key: Key) -> Point:
+        camera, frame, person, kp = key
+        entries = self.records[camera].get(frame, [])
+        if not (0 <= person < len(entries) and len(entries[person])):
+            return EMPTY
+        return tuple(map(float, entries[person][kp]))
+
+    def _check_revision(self):
+        info = self.revision_info
+        if (
+            info.get("version") != 1
+            or info["trial"] == self.trial.relative_to(WORKSPACE_ROOT).as_posix()
+            or self.layer != info["input_layer"]
+            or self.model != info["model"]
+            or {clip.video.stem: clip.offset for clip in self.clips} != info["offsets"]
+        ):
+            raise ValueError("机位、源帧、人物匹配或姿态模型已改变，请重新校对。")
+        cameras = {clip.video.stem: i for i, clip in enumerate(self.clips)}
+        saved = set()
+        for change in info["changes"]:
+            cam = cameras[change["camera"]]
+            n, p, k = change["frame"], change["person_index"], change["keypoint_index"]
+            if (
+                not 0 <= p < len(self.records[cam].get(n, []))
+                or not 0 <= k < self.width
+                or self.names[k] != change["keypoint"]
+                or self.original_point((cam, n, p, k)) != tuple(change["xyc"])
+            ):
+                raise ValueError("保存的手工点与当前二维数据不一致，已保留旧结果，请重新校对。")
+            saved.add((cam, n, p, k))
+        return saved
+
     def change(self, key: Key, point: Point):
         camera, frame, person, kp = key
         if not (
@@ -410,7 +560,7 @@ class Session:
         if confidence and x == y == 0:
             raise ValueError("图像原点为空值保留位置，请选取画面内的位置。")
         before = self.edits.get(key)
-        if before == point:
+        if before == point or (before is None and self.original_point(key) == point):
             return
         self.edits[key] = point
         self.history.append((key, before, point))
@@ -489,6 +639,8 @@ class Session:
         return Review(problems, note or "已检查多机位一致性", suggestions)
 
     def _verify(self):
+        if self.previous_log is not None and (self.trial / LOG).read_bytes() != self.previous_log:
+            raise ValueError("该校对版已被其他窗口修改，请重新打开。")
         for path, before in self.configs.items():
             if (_stamp(path) if path.is_file() else None) != before:
                 raise ValueError("配置已改变，请重新打开校对。")
@@ -516,7 +668,7 @@ class Session:
                         changes.setdefault((SYNC, cam, sync_frame), {})[sync_person, kp] = point
         return changes
 
-    def _write_points(self, root, runner):
+    def _write_points(self, root, runner, *, changed_only=False):
         changes = self._edits_by_file()
         for layer, blocks in self.layers.items():
             for cam, records in enumerate(blocks):
@@ -539,10 +691,13 @@ class Session:
                             raise ValueError(f"{path.name} 已改变，请重新打开校对。")
                         target = dest / path.name
                         if key not in changes:
-                            target.write_bytes(raw)
+                            if not changed_only:
+                                target.write_bytes(raw)
                             continue
                         data = json.loads(raw.decode("utf-8-sig"))
                     else:
+                        if changed_only:
+                            raise ValueError("校对版缺少原始点位文件，请另存。")
                         target = dest / f"{clip.video.stem}_{n:06d}.json"
                         data = {"version": 1.3, "people": []}
                     people = data["people"]
@@ -554,6 +709,22 @@ class Session:
                             item["pose_keypoints_2d"] = [0.0] * (3 * self.width)
                         item["pose_keypoints_2d"][kp * 3 : kp * 3 + 3] = list(point)
                     target.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+
+    def _records_for_log(self, prior=()):
+        records = {(v["camera"], v["frame"], v["person_index"], v["keypoint_index"]): v for v in prior}
+        for key, point in sorted(self.edits.items()):
+            c, n, p, k = key
+            camera = self.clips[c].video.stem
+            records[camera, n, p, k] = {
+                "camera": camera,
+                "frame": n,
+                "person_index": p,
+                "keypoint_index": k,
+                "keypoint": self.names[k],
+                "before_xyc": self.original_point(key),
+                "xyc": point,
+            }
+        return list(records.values())
 
     def save(self, name, runner=None, log=print):
         """A failed copy or changed input never exposes a half-written revision."""
@@ -582,17 +753,8 @@ class Session:
                 "mode": self.mode,
                 "model": self.model,
                 "offsets": {c.video.stem: c.offset for c in self.clips},
-                "changes": [
-                    {
-                        "camera": self.clips[c].video.stem,
-                        "frame": n,
-                        "person_index": p,
-                        "keypoint_index": k,
-                        "keypoint": self.names[k],
-                        "xyc": v,
-                    }
-                    for (c, n, p, k), v in sorted(self.edits.items())
-                ],
+                "video_sha256": _video_hashes(videos(root)),
+                "changes": self._records_for_log(self.revision_info["changes"] if self.can_update else ()),
             }
             (root / "source").mkdir()
             (root / LOG).write_text(
@@ -605,9 +767,121 @@ class Session:
             root.rename(w.project_dir)
         return w
 
+    def update_revision(self, *, restore=False, log=print):
+        """Commit changed 2D files in an existing revision without copying media."""
+        if not self.can_update or (restore and self.edits) or (not restore and not self.edits):
+            raise ValueError("只能保存已有校对版的修改。恢复前请另存或撤销当前修改。")
+        folder = self.trial
+        w = ProjectWorkspace(folder.name)
+        if w.project_dir != folder or w.status().is_batch:
+            raise ValueError("只能更新独立的校对版试次。")
+        with _revision_lock(folder), tempfile.TemporaryDirectory(dir=WORKSPACE_ROOT) as temp:
+            self._verify()
+            video_hashes = _video_hashes(videos(folder))
+            if video_hashes != self.revision_info.get("video_sha256", video_hashes):
+                raise ValueError("校对录像已改变，请另存并重新核对。")
+            root = Path(temp)
+            self._write_points(root, None, changed_only=True)
+            if restore:
+                files = _snapshot(folder, self.revision_info.get("previous", ""))
+                current = {key: self.hashes.get(folder / key) for key in files if key != LOG}
+                if current != self.revision_info.get("written_sha256"):
+                    raise ValueError("待恢复帧中的其他数据已改变，已保留当前文件，请另存。")
+                info = json.loads(files[LOG])
+            else:
+                files = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*.json")}
+                info = dict(self.revision_info, changes=self._records_for_log(self.revision_info["changes"]))
+            files[LOG] = self.previous_log
+            backup = root / "previous.zip"
+            with ZipFile(backup, "x", ZIP_DEFLATED) as z:
+                for key in files:
+                    path = folder / key
+                    expected = _hash(self.previous_log) if key == LOG else self.hashes.get(path)
+                    data = path.read_bytes()
+                    if path.resolve() != path or _hash(data) != expected:
+                        raise ValueError("校对文件已改变，请重新打开。")
+                    z.writestr(key, data)
+            token = _hash(backup.read_bytes())
+            history = assert_under_workspace(folder / VERSIONS)
+            if history != folder / VERSIONS:
+                raise ValueError("校对备份目录已改变，请另存。")
+            history.mkdir(exist_ok=True)
+            backup.replace(history / (token + ".zip"))
+            info.update(
+                previous=token, video_sha256=video_hashes,
+                written_sha256={k: _hash(v) for k, v in files.items() if k != LOG},
+            )
+            files[LOG] = json.dumps(info, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+            state = {"previous": token, "writing": {k: _hash(v) for k, v in files.items()}}
+            self._verify()
+
+            def record_pending(history):
+                state["history"] = str(history)
+                pending = root / "pending"
+                pending.write_text(json.dumps(state), encoding="utf-8")
+                pending.replace(folder / PENDING)
+
+            try:
+                _archive_downstream(w, self.layer, log, before_move=record_pending)
+                _replace_files(folder, files)
+                (folder / PENDING).unlink()
+            except Exception as exc:
+                history = _recover(folder)
+                if history:
+                    raise ValueError(f"保存中断，点位已恢复。下游历史结果位置为 {history}。{exc}") from exc
+                raise
+        return w
+
+
+def resume_revision(revision, runner, log=print, skip_sync=False, full=False):
+    """Validate the saved edits before archiving any downstream results."""
+    with _revision_lock(revision.project_dir) as history:
+        if history:
+            log(f"已恢复此前的校对版。下游历史结果位置为 {history}")
+        return _resume_revision(revision, runner, log, skip_sync, full)
+
+
+def _resume_revision(revision, runner, log, skip_sync, full):
+    folder = revision.project_dir
+    info = json.loads((folder / LOG).read_text(encoding="utf-8"))
+    layer = info.get("input_layer")
+    status = revision.status()
+    if status.is_batch or layer not in (RAW, ALIGNED) or not status.has_config:
+        raise ValueError("无法核对校对版来源，请在独立试次中重新打开关键点校对。")
+    if layer == ALIGNED:
+        skip_sync = not (folder / SYNC).is_dir()
+    _check_cancel(runner)
+    if not full and status.has_kinematics and not inputs_changed(revision, skip_sync):
+        log("校对记录、二维点位和其他输入未变，仅重新生成报告。")
+        result = runner.generate_reports(folder, log)
+        _check_cancel(runner)
+        if not result.ok:
+            raise ValueError(result.error_summary or "报告生成失败。")
+        if inputs_changed(revision, skip_sync):
+            history = _archive_downstream(revision, layer, log)
+            raise ValueError(f"生成报告期间输入已改变，请重新分析。结果已归档至 {history}")
+        return revision
+
+    log("正在核对校对记录、原片帧号和标定…")
+    session = Session(folder, folder, mode="raw" if layer == RAW else "best", runner=runner)
+    if not session.can_analyze or session.calibration_note:
+        raise ValueError((session.calibration_note or "三维分析至少需要两个机位") + "。请先核对标定。")
+    session._check_revision()
+    if "video_sha256" in info and _video_hashes(videos(folder)) != info["video_sha256"]:
+        raise ValueError("录像与校对记录不一致，请重新校对。")
+    session._verify()
+    _check_cancel(runner)
+    _archive_downstream(revision, layer, log)
+    return _rebuild(revision, runner, log, skip_sync)
+
 
 def rebuild(revision, runner, log=print, skip_sync=False):
-    """Resume after the edited layer. Only called for the just-created revision."""
+    """Resume after the edited layer with a clean downstream workspace."""
+    with _revision_lock(revision.project_dir):
+        return _rebuild(revision, runner, log, skip_sync)
+
+
+def _rebuild(revision, runner, log, skip_sync):
     folder = revision.project_dir
     info = json.loads((folder / LOG).read_text(encoding="utf-8"))
     if info["input_layer"] not in (ALIGNED, RAW) or any(
@@ -621,9 +895,13 @@ def rebuild(revision, runner, log=print, skip_sync=False):
         # A previous run either synchronized these cameras or the user had
         # hardware synchronization. Do not apply a second time shift.
         skip_sync = not (folder / SYNC).is_dir()
+    before = signature(folder)
     result = runner.run_steps(folder, steps, skip_sync, log)
     _check_cancel(runner)
     if not result.ok:
         raise ValueError(result.error_summary or "下游分析失败，校对副本已保留。")
-    remember_inputs(revision, skip_sync)
+    if signature(folder) != before:
+        history = _archive_downstream(revision, info["input_layer"], log)
+        raise ValueError(f"分析期间输入已改变，请重新分析。结果已归档至 {history}")
+    remember_inputs(revision, skip_sync, verified=before)
     return revision

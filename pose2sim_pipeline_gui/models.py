@@ -87,6 +87,12 @@ class EnvironmentStatus:
     caliscope_version: str | None = None
     pyside6_version: str | None = None
     caliscope_gui_available: bool = False
+    rtmlib_version: str | None = None
+    onnxruntime_version: str | None = None
+    openvino_version: str | None = None
+    opensim_error: str | None = None
+    caliscope_error: str | None = None
+    report_error: str | None = None
 
     @property
     def ok(self) -> bool:

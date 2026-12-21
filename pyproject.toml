@@ -1,6 +1,6 @@
 [project]
 name = "pose2sim-automation-pipeline"
-version = "0.4.0"
+version = "0.7.0"
 description = "MotionLab desktop biomechanics workspace and Pose2Sim pipeline."
 requires-python = ">=3.10"
 dependencies = [
@@ -8,6 +8,7 @@ dependencies = [
   "pose2sim>=0.10.43",
   "customtkinter",
   "pandas",
+  "scipy",
   "plotly",
   "openpyxl",
   "pillow",

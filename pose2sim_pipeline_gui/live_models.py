@@ -28,6 +28,10 @@ def _model_folder():
     return Path(os.environ.get("TORCH_HOME", root / "rtmlib")).expanduser() / "hub" / "checkpoints"
 
 
+def model_files():
+    return tuple(_model_folder() / (name + ".onnx") for name, _, _ in _MODELS.values())
+
+
 def _matches(path, size, expected):
     if path.stat().st_size != size:
         return False

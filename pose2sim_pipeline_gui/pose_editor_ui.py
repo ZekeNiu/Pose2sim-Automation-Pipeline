@@ -7,9 +7,10 @@ import math
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QDoubleSpinBox,
     QInputDialog,
@@ -23,10 +24,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .analysis_run import run_analysis
 from .lab_projects import fresh, videos
 from .lab_ui import Task, box, btn, check, col, combo, confirm, help_btn, label, line, note
 from .paths import CODE_ROOT, sanitize_project_name
-from .pose_editor import ALIGNED, EMPTY, Review, Session, has_poses, rebuild
+from .pose_editor import ALIGNED, EMPTY, PENDING, Review, Session, has_poses
 from .runner import PipelineRunner
 
 
@@ -66,7 +68,7 @@ def _help():
     return (
         path.read_text(encoding="utf-8")
         if path.is_file()
-        else "拖动点位，或先选名称，再点图像补点。鼠标滚轮缩放，右键平移。"
+        else "单击选中，拖动修改。先选点名，再点「补点」或「重定位」并单击画面。滚轮缩放，右键平移。"
     )
 
 
@@ -102,13 +104,14 @@ class Problems(QAbstractListModel):
 class FrameView(QWidget):
     selected = Signal(int)
     placed = Signal(int, float, float)
+    placingChanged = Signal(bool)
     activated = Signal()
 
     def __init__(self, thumbnail=False):
         super().__init__()
         self.thumbnail = thumbnail
         self.setMinimumSize(80, 60) if thumbnail else self.setMinimumSize(280, 250)
-        self.setCursor(Qt.PointingHandCursor if thumbnail else Qt.CrossCursor)
+        self.setCursor(Qt.PointingHandCursor if thumbnail else Qt.ArrowCursor)
         self.image = QImage()
         self.points = np.empty((0, 3))
         self.links = []
@@ -119,14 +122,38 @@ class FrameView(QWidget):
         self.description = ""
         self.highlight = False
         self.editable = False
+        self.placing = False
+        self.anchor = self.preview = self.hand = None
         self.reset()
 
     def reset(self):
         self.pan = QPointF()
         self.zoom = 1.0
-        self.drag = None
-        self.hand = None
+        self.cancel_edit()
         self.update()
+
+    def set_placing(self, enabled):
+        self.anchor = self.preview = self.hand = None
+        if enabled != self.placing:
+            self.placing = enabled
+            self.setCursor(Qt.CrossCursor if enabled else Qt.ArrowCursor)
+            self.placingChanged.emit(enabled)
+        self.update()
+
+    def cancel_edit(self):
+        if self.anchor is not None or self.placing or self.hand is not None:
+            self.set_placing(False)
+            return True
+        return False
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.EnabledChange and not self.isEnabled():
+            self.cancel_edit()
+        super().changeEvent(event)
+
+    def resizeEvent(self, event):
+        self.cancel_edit()
+        super().resizeEvent(event)
 
     def bounds(self):
         w = max(1, self.image.width())
@@ -141,7 +168,7 @@ class FrameView(QWidget):
 
     def pixel(self, pos):
         origin, scale = self.bounds()
-        p = (pos - origin) / scale
+        p = (QPointF(pos) - origin) / scale
         if 0 <= p.x() < self.image.width() and 0 <= p.y() < self.image.height():
             return p
 
@@ -163,8 +190,8 @@ class FrameView(QWidget):
                     for i, (x, y, c) in enumerate(self.points)
                     if c > 0 and (x != 0 or y != 0)
                 }
-                if self.drag:
-                    xy[self.drag[0]] = self.drag[1]
+                if self.preview is not None:
+                    xy[self.active] = self.preview
                 if not self.thumbnail:
                     if self.proposed is not None:
                         pt = self.screen(*self.proposed)
@@ -207,43 +234,72 @@ class FrameView(QWidget):
             self.activated.emit()
             return
         if event.button() == Qt.RightButton:
+            self.cancel_edit()
             self.hand = event.position()
             return
-        if event.button() != Qt.LeftButton or not self.editable or self.pixel(event.position()) is None:
+        if event.button() != Qt.LeftButton or self.hand is not None or not self.editable:
+            return
+        pos = event.position()
+        if self.pixel(pos) is None:
+            self.cancel_edit()
+            return
+        if self.placing:
+            self.anchor = pos
             return
         hits = []
-        if not (event.modifiers() & Qt.AltModifier):
-            for i, (x, y, c) in enumerate(self.points):
-                if c > 0 and (x or y):
-                    d = self.screen(float(x), float(y)) - event.position()
-                    hits.append((math.hypot(d.x(), d.y()), i))
-        near, index = min(hits, default=(math.inf, self.active))
-        selecting = near <= 9
-        index = index if selecting else self.active
+        for i, (x, y, c) in enumerate(self.points):
+            if c > 0 and (x or y):
+                d = self.screen(float(x), float(y)) - pos
+                distance = math.hypot(d.x(), d.y())
+                if distance <= 9:
+                    hits.append((distance, i != self.active, i))
+        if not hits:
+            return
+        _, _, index = min(hits)
+        self.active = index
         self.selected.emit(index)
-        self.drag = (index, event.position(), event.position(), selecting)
+        # Selecting a different point refreshes the editor synchronously.
+        # Arm the gesture afterwards, with the pointer offset intact.
+        self.anchor = pos
         self.update()
+
+    def _target(self, pos):
+        if not self.rect().contains(pos.toPoint()) or self.pixel(pos) is None:
+            return None
+        delta = pos - self.anchor
+        crossed = delta.manhattanLength() >= QApplication.startDragDistance()
+        if self.placing:
+            return None if crossed else pos
+        if (self.preview is None and not crossed) or delta.isNull():
+            return None
+        target = self.screen(*self.points[self.active, :2]) + delta
+        return target if self.pixel(target) is not None else None
 
     def mouseMoveEvent(self, event):
         if self.hand is not None:
             self.pan += event.position() - self.hand
             self.hand = event.position()
             self.update()
-        elif self.drag and self.pixel(event.position()) is not None:
-            self.drag = (self.drag[0], event.position(), self.drag[2], self.drag[3])
+        elif self.anchor is not None:
+            self.preview = self._target(event.position())
+            if self.placing and self.preview is None:
+                self.cancel_edit()
             self.update()
 
     def mouseReleaseEvent(self, event):
-        self.hand = None
-        drag, self.drag = self.drag, None
-        self.update()
-        if drag and event.button() == Qt.LeftButton and self.editable:
-            p = self.pixel(event.position())
-            if p is not None and (not drag[3] or (event.position() - drag[2]).manhattanLength() >= 3):
-                self.placed.emit(drag[0], p.x(), p.y())
+        if event.button() == Qt.RightButton:
+            self.hand = None
+        if event.button() != Qt.LeftButton or self.anchor is None:
+            return
+        target = self._target(event.position())
+        self.cancel_edit()
+        if self.editable and target is not None:
+            p = self.pixel(target)
+            if p is not None:
+                self.placed.emit(self.active, p.x(), p.y())
 
     def wheelEvent(self, event):
-        if self.thumbnail or self.drag:
+        if self.thumbnail or self.anchor is not None or self.hand is not None:
             return
         pos = self.pixel(event.position())
         if pos is not None:
@@ -261,6 +317,7 @@ class Editor(QDialog):
         self.review = review
         self.pending_mode = None
         self.revision = None
+        self.saved_action = "已另存"
         self.analyze = False
         self.job = None
         self.runner = None
@@ -294,6 +351,11 @@ class Editor(QDialog):
         self.timeline.timeout.connect(self.render)
         self.undo_btn = btn("撤销", lambda: self.history(False))
         self.redo_btn = btn("重做", lambda: self.history(True))
+        self.place_btn = btn("补点", None)
+        self.place_btn.setCheckable(True)
+        self.place_btn.setToolTip("在画面上单击一次，放置所选点。按 Esc 取消。")
+        self.place_btn.toggled.connect(self.view.set_placing)
+        self.view.placingChanged.connect(self.placement_changed)
         self.erase = btn("标为缺失", self.clear)
         self.copy_guess = btn("采用交叉建议", self.use_suggestion)
         self.coords = label("", "status")
@@ -319,6 +381,12 @@ class Editor(QDialog):
             bool(session.calibration_note and session.can_analyze and session.layer == ALIGNED)
         )
         self.save_btn = btn("另存校对版", lambda: self.save(False), "save")
+        self.update_btn = btn("保存校对版", lambda: self.update_revision(False))
+        self.update_btn.setVisible(session.can_update)
+        self.update_btn.setToolTip("保存到当前校对版，保留上一版点位和历史结果。Ctrl+S")
+        self.restore_btn = btn("恢复上一版", lambda: self.update_revision(True), kind="flat")
+        self.restore_btn.setVisible(session.can_update and bool(session.revision_info.get("previous")))
+        self.restore_btn.setToolTip("恢复前一次保存的点位。需要先另存或撤销尚未保存的修改。")
         self.rebuild_btn = btn("另存并分析", lambda: self.save(True), "play", True)
         self.rebuild_btn.setToolTip(session.calibration_note or "使用校对后的关键点继续三维分析")
         self.dismiss = btn("关闭", self.reject)
@@ -333,7 +401,7 @@ class Editor(QDialog):
         self.mini_panel.setFixedWidth(120)
         self.mini_panel.setVisible(1 < len(self.mini) <= 6)
         side = col(
-            box(label("点位", "heading"), (self.kp, 1), gap=14),
+            box(label("点位", "heading"), (self.kp, 1), self.place_btn, gap=10),
             self.coords,
             box(self.erase, self.copy_guess, None),
             line(),
@@ -384,7 +452,10 @@ class Editor(QDialog):
             ),
             (split, 1),
             line(),
-            box(self.undo_btn, self.redo_btn, (self.status, 1), self.dismiss, self.save_btn, self.rebuild_btn),
+            box(
+                self.undo_btn, self.redo_btn, self.restore_btn, (self.status, 1),
+                self.dismiss, self.update_btn, self.save_btn, self.rebuild_btn, gap=8,
+            ),
             gap=16,
         )
         self.progress = label("", "status")
@@ -412,7 +483,7 @@ class Editor(QDialog):
         for key, action in (
             ("Ctrl+Z", self.undo_btn.click),
             ("Ctrl+Y", self.redo_btn.click),
-            ("Ctrl+S", self.save_btn.click),
+            ("Ctrl+S", self.update_btn.click if session.can_update else self.save_btn.click),
             ("Delete", self.erase.click),
             ("Left", lambda: self.step(-1)),
             ("Right", lambda: self.step(1)),
@@ -486,10 +557,13 @@ class Editor(QDialog):
         cam, n, person, kp = self.current()
         if self.timeline.isActive():
             return
-        self.view.drag = None
+        self.view.cancel_edit()
         self.view.active = kp
         self.view.points = self.session.points(cam, n, person)
-        self.view.edited = {k for k in range(self.session.width) if (cam, n, person, k) in self.session.edits}
+        self.view.edited = {
+            k for k in range(self.session.width)
+            if (cam, n, person, k) in self.session.edits or (cam, n, person, k) in self.session.saved_keys
+        }
         self.view.suspect = {
             k for k in range(self.session.width) if (cam, n, person, k) in self.review.problems
         }
@@ -510,20 +584,35 @@ class Editor(QDialog):
         if not available:
             desc = "没有可核对的原片帧或人物"
         self.coords.setText((f"X  {x:.1f}     Y  {y:.1f}      " if c and available else "") + desc)
-        self.erase.setEnabled(available and c > 0)
+        self.place_btn.setEnabled(available)
+        self.place_btn.setText("重定位" if c > 0 else "补点")
+        self.erase.setEnabled(available and bool(c > 0))
         self.copy_guess.setEnabled(available and self.view.proposed is not None)
         self.undo_btn.setEnabled(bool(self.session.history))
         self.redo_btn.setEnabled(bool(self.session.redo_stack))
         self.save_btn.setEnabled(bool(self.session.edits) or self.session.mode == "detect")
+        self.update_btn.setEnabled(self.session.can_update and bool(self.session.edits))
+        self.restore_btn.setEnabled(not self.session.edits)
         self.rebuild_btn.setEnabled(
             self.session.can_analyze and (self.session.mode != "blank" or bool(self.session.edits))
         )
-        if self.session.edits:
+        self.update_status()
+
+    def placement_changed(self, enabled):
+        self.place_btn.setChecked(enabled)
+        action = "重定位" if self.view.points[self.view.active, 2] > 0 else "补点"
+        self.place_btn.setText("取消" if enabled else action)
+        self.update_status()
+
+    def update_status(self):
+        if self.view.placing:
+            text = f"单击画面放置「{self.names[self.view.active]}」，Esc 取消"
+        elif self.session.edits:
             text = f"已修改 {len(self.session.edits)} 个点"
-        elif self.session.layer == ALIGNED and not available:
+        elif self.session.layer == ALIGNED and not self.view.editable:
             text = "该帧人物未匹配，可切换至原始全帧补点。"
         else:
-            text = "拖动点位，或选点后单击画面补点"
+            text = "单击选中，拖动修改。补点请用右侧按钮。"
         self.status.setText(text)
 
     def history(self, redo):
@@ -584,7 +673,8 @@ class Editor(QDialog):
         self.number.setValue(self.session.numbers[index])
         self.number.blockSignals(False)
         self.view.editable = False
-        self.view.drag = None
+        self.view.cancel_edit()
+        self.place_btn.setEnabled(False)
         self.erase.setEnabled(False)
         self.copy_guess.setEnabled(False)
         self.timeline.start(24 if self.slider.isSliderDown() else 0)
@@ -728,12 +818,43 @@ class Editor(QDialog):
 
         self.background(lambda log: self.session.save(name, runner, log), saved, "正在保存…", runner)
 
+    def update_revision(self, restore):
+        if self.job is not None:
+            return
+        caption = "恢复上一版" if restore else "保存校对版"
+        action = "恢复上一版点位" if restore else "保存到当前校对版"
+        if not confirm(
+            self, caption, f"{action}，保留当前点位备份。旧的下游结果将归档，需要重新分析。是否继续？"
+        ):
+            return
+
+        def saved(w):
+            self.saved_action = "已恢复上一版" if restore else "已保存"
+            self.revision = w
+            self.accept()
+
+        self.background(
+            lambda log: self.session.update_revision(restore=restore, log=log),
+            saved,
+            "正在核对并保存点位…",
+        )
+
     def release(self):
         self.timeline.stop()
         for cap in self.caps.values():
             cap.release()
         self.caps.clear()
         self.session.close()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape and self.view.cancel_edit():
+            return
+        super().keyPressEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
+            self.view.cancel_edit()
+        super().changeEvent(event)
 
     def reject(self):
         if self.job is not None:
@@ -794,7 +915,7 @@ def open_editor(host, mode=None):
         try:
             session = Session(w.project_dir, trial, mode=mode, settings=settings, runner=runner, log=log)
         except ValueError as exc:
-            if mode in ("raw", "best"):
+            if mode in ("raw", "best") and not (trial / PENDING).exists():
                 return str(exc)
             raise
         if runner.cancelled:
@@ -817,6 +938,8 @@ def open_editor(host, mode=None):
                 open_editor(host, new_mode)
             return
         session, review = result
+        if session.recovery_note:
+            _warn(host, session.recovery_note)
         host.message("关键点检查完成。")
         dialog = Editor(host, session, review)
         try:
@@ -830,19 +953,26 @@ def open_editor(host, mode=None):
             new_project = dialog.revision
             host.choose_name(new_project.name)
             if not dialog.analyze:
-                host.message(f"已另存 {new_project.name}。继续三维分析请从关键点校对中选择另存并分析。")
+                host.message(f"{dialog.saved_action} {new_project.name}。在分析页可从校对结果继续三维分析。")
                 return
             job = PipelineRunner()
             host.go(5)
             host.section(0)
             host.console.show()
 
-            def complete(_):
+            def complete(committed):
                 host.console.hide()
                 host.reload_project()
-                host.section(2)
+                if not committed:
+                    host.message("已停止计算，已保存的校对点保持不变。")
+                    return
+                host.section(3)
                 host.message("校对版分析完成，已切换到独立试次。")
 
-            host.run_task(lambda log: rebuild(new_project, job, log, skip), complete, cancel=job.cancel)
+            host.run_task(
+                lambda log: run_analysis(new_project, job, log, skip=skip, full=True),
+                complete,
+                cancel=job.cancel,
+            )
 
     host.run_task(load, loaded, cancel=runner.cancel)

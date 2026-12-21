@@ -312,6 +312,29 @@ class _FrameValues(Mapping):
         return sum(1 for _ in self)
 
 
+def _origin(mot, t):
+    """Pelvis positions, playback fields and segment starts on a validated timeline."""
+    translation = ["pelvis_tx", "pelvis_ty", "pelvis_tz"]
+    if not all(key in mot.frame for key in translation):
+        return None
+    xyz = mot.frame[translation].to_numpy(float)
+    velocity = np.column_stack([_differentiate(axis, t) for axis in xyz.T])
+    fields = {
+        f"origin_v{axis}_m_s": velocity[:, index] for index, axis in enumerate("xyz")
+    }
+    fields["origin_speed_m_s"] = np.linalg.norm(velocity, axis=1)
+
+    # A position requires all three axes. Restart displacement after missing rows or time gaps.
+    valid = np.isfinite(xyz).all(axis=1)
+    xyz = np.where(valid[:, None], xyz, np.nan)
+    delta = np.diff(t)
+    threshold = 2 * np.median(delta) if len(delta) else np.inf
+    starts = valid & np.r_[True, ~valid[:-1] | (delta > threshold)]
+    reference = np.maximum.accumulate(np.arange(len(t)) * starts)
+    fields["origin_displacement_m"] = np.linalg.norm(xyz - xyz[reference], axis=1)
+    return xyz, fields, np.flatnonzero(starts)
+
+
 def mot_series(mot, model=None):
     """Prepare all angular readouts and model-origin linear velocities off the GUI thread."""
     t = mot.frame["time"].to_numpy(float)
@@ -324,21 +347,10 @@ def mot_series(mot, model=None):
         values = values if mot.in_degrees else np.rad2deg(values)
         fields[item.field] = values
         fields[item.speed] = angular_velocity(values, t)
-    translation = ["pelvis_tx", "pelvis_ty", "pelvis_tz"]
-    if all(key in mot.frame for key in translation):
-        xyz = mot.frame[translation].to_numpy(float)
-        speed = np.column_stack([_differentiate(axis, t) for axis in xyz.T])
-        for index, axis in enumerate("xyz"):
-            fields[f"origin_v{axis}_m_s"] = speed[:, index]
-        fields["origin_speed_m_s"] = np.linalg.norm(speed, axis=1)
-        # Keep the reference independent of both changing missing runs and gaps.
-        valid = np.isfinite(xyz).all(axis=1)
-        threshold = 2 * np.median(np.diff(t)) if len(t) > 1 else np.inf
-        starts = np.r_[True, ~valid[:-1] | (np.diff(t) > threshold)]
-        reference = np.maximum.accumulate(np.arange(len(t)) * starts)
-        distance = np.linalg.norm(xyz - xyz[reference], axis=1)
-        distance[~valid] = np.nan
-        fields["origin_displacement_m"] = distance
+    origin = _origin(mot, t)
+    if origin is not None:
+        _, linear, _ = origin
+        fields.update(linear)
         catalog.extend(
             _linear_fields(
                 "origin", "骨盆原点", "pelvis", "模型骨盆原点的平移。全身质心另需体段质量分布。", True

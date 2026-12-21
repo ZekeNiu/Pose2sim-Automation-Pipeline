@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import shutil
 import stat
 import sys
 import uuid
+from dataclasses import dataclass
+from pathlib import Path
 
-from . import acceleration as gpu, forcepose_runtime as force, kineo_runtime as kineo
+from . import acceleration as gpu
+from . import forcepose_runtime as force
+from . import kineo_runtime as kineo
 from .paths import CODE_ROOT, SPORTS3D_PYTHON, WORKSPACE_ROOT
 
 NAMES = {"force": "ForcePose", "kineo": "Kineo", "cuda": "CUDA"}
@@ -33,6 +35,45 @@ def installed(key: str) -> bool:
     if key == "force":
         return force.FORCEPOSE_PYTHON.is_file() and (force.REPO_DIR / "common/model_poseformer.py").is_file()
     raise ValueError("未知组件。")
+
+
+def file_stamp(paths):
+    """Invalidate session checks on normal replacement, modification and removal."""
+    stamps = []
+    for path in paths:
+        try:
+            st = path.stat()
+            stamps.append((path, st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            stamps.append((path, None))
+    return tuple(stamps)
+
+
+def diagnostic_stamp(key):
+    if key == "force":
+        python = force.FORCEPOSE_PYTHON
+        files = [force.WEIGHTS_PATH, force.REPO_DIR / "common/model_poseformer.py", force.WORKER]
+    elif key == "kineo":
+        python = kineo.PYTHON
+        files = [kineo.MODEL, kineo.KINEO / "kineo", kineo.MOGE / "moge"]
+        for folder in files[1:]:
+            files.extend(sorted(folder.rglob("*.py")))
+    elif key == "cuda":
+        from .live_models import model_files
+
+        python = SPORTS3D_PYTHON
+        files = [gpu.DLL_FILE, gpu.OVERLAY, *model_files()]
+        files.extend((gpu.OVERLAY / "onnxruntime/capi").glob("*.dll"))
+        try:
+            folder = Path(gpu.DLL_FILE.read_text(encoding="utf-8-sig").strip())
+            if folder.is_absolute():
+                files.extend(folder / name for name in gpu.DLL_NAMES)
+        except (OSError, UnicodeError):
+            pass
+    else:
+        raise ValueError("未知组件。")
+    root = python.parent.parent if python.parent.name.lower() == "scripts" else python.parent
+    return file_stamp([python, root / "Lib/site-packages", *files])
 
 
 def run_kineo(log, stop, *, install=False, moge=False):
@@ -83,7 +124,9 @@ def diagnose(key, log, stop):
         if key == "kineo":
             moge = has_moge()
             run_kineo(log, stop, moge=moge)
-            return Diagnostic(key, True, "解算组件与 MoGe 已核验" if moge else "解算组件已核验 · 使用已有内参")
+            return Diagnostic(
+                key, True, "解算组件与 MoGe 已核验" if moge else "解算组件已核验 · 使用已有内参"
+            )
         if key == "cuda":
             run_cuda()
             return Diagnostic(key, True, "RTMPose 显卡试算通过")
@@ -103,7 +146,12 @@ def _link(path: Path) -> bool:
 
 def _fixed_location(root: Path, path: Path):
     """No user-supplied paths, symlinks, NTFS junctions or redirected ancestors."""
-    if not root.is_absolute() or not path.is_relative_to(root) or root.resolve() != root or ".." in path.parts:
+    if (
+        not root.is_absolute()
+        or not path.is_relative_to(root)
+        or root.resolve() != root
+        or ".." in path.parts
+    ):
         raise ValueError(f"环境路径异常，已停止操作。{path}")
     current = root
     for part in path.relative_to(root).parts:
@@ -150,7 +198,7 @@ class Removal:
 def removal_target(key: str) -> Removal:
     """Return a fixed runtime only. Never accept an arbitrary path from a dialog."""
     if key == "force" and external_force():
-        raise ValueError("此解释器由外部环境管理，动衡无法移除。")
+        raise ValueError("此解释器由外部环境管理，MotionLab 无法移除。")
     if key == "cuda":
         path = gpu.HOME / "cuda12"
         validate_install(key)
@@ -265,4 +313,4 @@ def remove_runtime(plan: Removal):
             raise ValueError(f"目录发生变化，已停止清理。{detached}")
         shutil.rmtree(detached)
     except OSError as exc:
-        raise OSError(f"环境已从动衡移除，部分文件仍被占用。关闭相关进程后请检查 {detached}") from exc
+        raise OSError(f"环境已从 MotionLab 移除，部分文件仍被占用。关闭相关进程后请检查 {detached}") from exc

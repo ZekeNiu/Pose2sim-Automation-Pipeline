@@ -11,11 +11,11 @@ python -B -X utf8 packaging\build.py
 python -B -X utf8 packaging\test_setup.py
 ```
 
-构建会生成 `MotionLab-Setup-x64.exe` 和同名 `.sha256` 文件。开发中暂缺部分说明文档时可对构建命令加 `--preview`，此命令也会重建同名安装器。只有在所有文件齐备、去掉该标志并重新验证后才可交付。构建根目录中的 `Pose2Sim.exe` 是中间产物，需与安装器展开的目录树配套运行。
+构建会生成 `MotionLab-Setup-x64.exe` 和同名 `.sha256` 文件。开发中暂缺部分说明文档时可对构建命令加 `--preview`，此命令也会重建同名安装器。只有在所有文件齐备、去掉该标志并重新验证后才可交付。构建根目录中的 `MotionLab.exe` 是中间产物，需与安装器展开的目录树配套运行。
 
 `test_setup.py` 使用全新的临时安装目录、工作区和精简 PATH。脚本以 `/S /PORTABLE` 静默安装，跳过注册表和系统快捷方式，检查启动器、真实 OpenSim 模型、示例视频、Caliscope、桌面窗口和工作区保留，并验证环境管理菜单和联合校准选项。最后运行卸载程序并清理临时测试目录。加 `--keep` 可保留安装副本。加 `--model-home <目录>` 可使用已校验的平衡档模型执行完整示例，目录应为 `hub` 的上一级。
 
-要生成便于直接运行的本机免注册副本，使用 `python -B -X utf8 packaging\test_setup.py --portable --portable-name MotionLab-0.4.0`。程序写入 `outputs/_installer/MotionLab-0.4.0` 并保留验证过的目录，入口为 `Pose2Sim.exe`。已有同名目录时会停止，避免覆盖旧副本。
+要生成便于直接运行的本机免注册副本，使用 `python -B -X utf8 packaging\test_setup.py --portable --portable-name MotionLab-0.7.0`。程序写入 `outputs/_installer/MotionLab-0.7.0` 并保留验证过的目录，入口为 `MotionLab.exe`。已有同名目录时会停止，避免覆盖旧副本。
 
 ## 从头构建运行时
 

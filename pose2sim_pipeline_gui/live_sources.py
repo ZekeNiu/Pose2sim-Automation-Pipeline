@@ -6,8 +6,10 @@ from contextlib import ExitStack, closing
 import csv
 from dataclasses import dataclass
 import hashlib
+from itertools import islice
 import json
 import math
+import os
 from pathlib import Path
 import re
 import threading
@@ -17,6 +19,7 @@ from datetime import datetime
 import numpy as np
 
 from .live_geometry import Points3D
+from .video_provenance import CANCELLED, MISMATCH, STALE, UNKNOWN, video_issue
 
 
 @dataclass
@@ -92,61 +95,255 @@ def _pose_files(folder: Path):
     return paths
 
 
+def recorded_video_issue(video: Path, files, stop=None, *, recover=False):
+    """Apply the same per-camera evidence when reusing a 2D layer outside playback."""
+    raw = _pose_files(video.parent.parent / "pose" / (video.stem + "_json"))
+    timestamp = video.stat().st_mtime_ns
+    newer = any(p.stat().st_mtime_ns < timestamp for group in (raw.values(), files) for p in group)
+    return video_issue(video, raw, newer, stop, recover=recover)
+
+
 @dataclass(frozen=True)
 class _FrameMapping:
     offset: int
     verified: frozenset[int]
 
 
-def _matched_offset(video: Path, trc: Path | None, stop: threading.Event) -> _FrameMapping | None:
+@dataclass(frozen=True)
+class FrameCheck:
+    reason: str
+    detail: str
+    mapping: _FrameMapping | None = None
+
+
+_STALE_VIDEO = FrameCheck(
+    STALE,
+    "录像修改时间较晚，缺少可核对的分析录像记录或原始检测视频。请找回识别时使用的录像，或在副本中重新分析。",
+)
+_VIDEO_ISSUES = {
+    STALE: _STALE_VIDEO,
+    MISMATCH: FrameCheck(MISMATCH, "录像与分析时保存的内容校验记录不一致。请恢复对应机位录像，或在副本中重新分析。"),
+    UNKNOWN: FrameCheck(UNKNOWN, "现有资料无法确认录像与原始检测逐帧对应。请核对原片和检测视频，或在副本中重新分析。"),
+    CANCELLED: FrameCheck(CANCELLED, ""),
+}
+_SYNC_CONFLICT = FrameCheck(
+    "同步与匹配冲突",
+    "同一帧号下，人物匹配结果中的关键点与同步记录不一致。旧三维结果可能混用了不同时间的画面。请在副本中核对同步并重新分析。",
+)
+_READ_ERROR = FrameCheck(
+    "帧记录异常",
+    "帧号重复、文件缺失或关键点记录无法读取。请检查本次分析的二维结果是否完整。",
+)
+_MISSING_RAW = FrameCheck("缺原始检测", "缺少这台相机的原始二维关键点。请找回原始分析文件或在副本中重新识别。")
+
+
+def _sample_frames(folder, limit=6):
+    if not folder.is_dir():
+        return []
+    # Path.glob may enumerate the entire directory. A report should not
+    # block the GUI waiting for every frame of a long trial.
+    with os.scandir(folder) as entries:
+        return list(islice((Path(p.path) for p in entries if p.name.lower().endswith(".json")), limit))
+
+
+def _sample_issues(video, associated):
+    trial, folder = video.parent.parent, video.stem + "_json"
+    raw = _sample_frames(trial / "pose" / folder)
+    if not raw:
+        return [_MISSING_RAW]
+    issues = []
+    aligned = _sample_frames(trial / ("pose-associated" if associated else "pose-sync") / folder)
+    newer = min(p.stat().st_mtime_ns for p in raw + aligned) < video.stat().st_mtime_ns
+    source = video_issue(video, dict(enumerate(raw)), newer, sample=True)
+    if source:
+        issues.append(_VIDEO_ISSUES[source])
+    if associated:
+        for p in aligned:
+            synced = trial / "pose-sync" / folder / p.name
+            if synced.is_file() and set(_identities(p)).difference(_identities(synced)):
+                issues.append(_SYNC_CONFLICT)
+                break
+    return issues
+
+
+def pairing_warnings(trial: Path) -> dict[str, str]:
+    """Report only observed problems. A clean bounded sample cannot verify a trial."""
+    from .lab_projects import videos
+
+    trial = Path(trial)
+    files = videos(trial)
+    associated = all((trial / "pose-associated" / (p.stem + "_json")).is_dir() for p in files)
+    warnings = {}
+    for video in files:
+        try:
+            issues = _sample_issues(video, associated)
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            issues = [_READ_ERROR]
+        if issues:
+            warnings[video.stem] = "、".join(issue.reason for issue in issues)
+    return warnings
+
+
+def _pose_folders(trial):
+    return [
+        p.name for p in (trial / "pose").iterdir()
+        if p.is_dir() and "json" in p.name and "backup" not in p.name
+    ]
+
+
+def _frame_limits(frame_range, frames):
+    if isinstance(frame_range, (list, tuple)) and len(frame_range) == 2:
+        return frame_range
+    return 0, min(map(len, frames.values()))
+
+
+def check_sync_gaps(trial: Path, *, frame_range="auto"):
+    """Catch provable cross-camera raw fallback before Pose2Sim writes any associations."""
+    synced = trial / "pose-sync"
+    if not synced.is_dir():
+        return
+    names = _pose_folders(trial)
+    if len(names) < 2 or not all((synced / name).is_dir() for name in names):
+        return
+
+    # Match Pose2Sim.common.sort_stringlist_by_last_number, including ties.
+    def camera_order(name):
+        numbers = re.findall(r"\d+", name)
+        return (False, int(numbers[-1])) if numbers else (True, name)
+
+    first = min(names, key=camera_order)
+    frames = {name: _pose_files(synced / name) for name in names}
+    reference = frames[first]
+    if not reference:
+        return
+    start, end = _frame_limits(frame_range, frames)
+    # Normal offsets shorten the common interval at either end.
+    for number in range(max(start, min(reference)), min(end, max(reference))):
+        if number in reference:
+            continue
+        for name, files in frames.items():
+            if number not in files:
+                continue
+            raw = trial / "pose" / name / files[number].name
+            if not raw.is_file():
+                continue
+            original, aligned = set(_identities(raw)), set(_identities(files[number]))
+            if original and aligned and original.isdisjoint(aligned):
+                raise ValueError(
+                    f"{trial.name} 的 {first.removesuffix('_json')} 第 {number} 帧缺少同步记录，"
+                    f"人物匹配会回退到 {name.removesuffix('_json')} 的未同步画面。"
+                    "已停止人物匹配。请找回完整的同步记录或重新同步。"
+                )
+
+
+def validate_association(trial: Path, *, sync_required=False, frame_range="auto"):
+    """Check a newly generated association before triangulation consumes it.
+
+    Pose2Sim 0.10.51 can fall back to raw frames in *all* cameras if the
+    first camera lacks a file. The selected people must be a subset of
+    the same numbered synchronized frame, regardless of their slot order.
+    """
+    trial = Path(trial)
+    synced = trial / "pose-sync"
+    if not sync_required and not synced.is_dir():
+        return
+    folders = _pose_folders(trial)
+    if not folders:
+        return
+    selected = {name: _pose_files(trial / "pose-associated" / name) for name in folders}
+    if not all(selected.values()):
+        return  # No complete association layer for Pose2Sim to consume.
+    start, end = _frame_limits(frame_range, selected)
+    for name, frames in selected.items():
+        reference = _pose_files(synced / name)
+        if not reference and not sync_required:
+            continue
+        camera = name.removesuffix("_json")
+        for number, path in sorted(frames.items()):
+            if not start <= number < end:
+                continue
+            people = set(_identities(path))
+            if not people:
+                continue
+            if number not in reference:
+                reason = "缺少对应的同步帧"
+            elif people.difference(_identities(reference[number])):
+                reason = "人物匹配结果与同帧同步记录不一致"
+            else:
+                continue
+            raise ValueError(
+                f"{trial.name} 的 {camera} 第 {number} 帧{reason}。已停止三角化。"
+                "请检查各机位同步记录是否完整，尤其是第一台相机，再重新同步和匹配人物。"
+            )
+
+
+def check_frame_mapping(video: Path, trc: Path | None, stop: threading.Event) -> FrameCheck:
     """Match exact keypoint identities, including one selected person in a crowded raw frame."""
     trial = video.parent.parent
     if video.parent.name != "videos" or (trc and trc.parent != trial / "pose-3d"):
-        return None
+        return FrameCheck("来源不一致", "请使用同一试次下的轨迹和录像。")
     folder = video.stem + "_json"
     raw = _pose_files(trial / "pose" / folder)
+    if not raw:
+        return _MISSING_RAW
     # Pose2Sim triangulation selects a layer for the entire trial, never a mix of
     # associated and synchronized cameras. Re-inference needs the sync stage.
     layer = trial / "pose-sync"
+    sync = {}
     if trc:
-        folders = [p.name for p in (trial / "pose").iterdir()
-                   if p.is_dir() and "json" in p.name and "backup" not in p.name]
+        folders = _pose_folders(trial)
         associated = trial / "pose-associated"
         if folders and all((associated / name).is_dir() for name in folders):
+            sync = _pose_files(layer / folder)
             layer = associated
         elif any(not (layer / name).is_dir() for name in folders):
-            return None
+            return FrameCheck("机位记录不全", "缺少完整的机位同步或人物匹配记录。请核对各机位的分析文件。")
     aligned = _pose_files(layer / folder)
-    if not aligned or not raw:
-        return None
-    if (min(p.stat().st_mtime_ns for p in raw.values()) < video.stat().st_mtime_ns
-            or min(p.stat().st_mtime_ns for p in aligned.values()) < video.stat().st_mtime_ns
-            or (trc and max(p.stat().st_mtime_ns for p in aligned.values()) > trc.stat().st_mtime_ns)):
-        return None
+    if not aligned:
+        return FrameCheck("缺匹配记录", "没有可核对的同步或人物匹配记录。请找回配套的二维数据。")
+    aligned_times = [p.stat().st_mtime_ns for p in aligned.values()]
+    newer = min(min(p.stat().st_mtime_ns for p in raw.values()), min(aligned_times)) < video.stat().st_mtime_ns
+    if trc and max(aligned_times) > trc.stat().st_mtime_ns:
+        return FrameCheck("轨迹早于匹配", "二维记录比当前三维轨迹更新。请核对校对版本，并重新生成三维轨迹。")
     by_identity = {}
     for index, file in raw.items():
         if stop.is_set():
-            return None
+            return FrameCheck("核对取消", "")
         for key in _identities(file):
             by_identity[key] = index if key not in by_identity else None
     matches, offsets = set(), set()
     for index, file in aligned.items():
         if stop.is_set():
-            return None
-        for key in _identities(file):
+            return FrameCheck("核对取消", "")
+        people = set(_identities(file))
+        # Association normally selects a subset of the people in the
+        # synchronized frame. Legacy runs can silently use the raw file.
+        if people and sync:
+            if index not in sync:
+                return FrameCheck("缺同步帧", f"人物匹配第 {index} 帧没有对应的同步记录。请核对本次分析文件。")
+            if people.difference(_identities(sync[index])):
+                return FrameCheck(_SYNC_CONFLICT.reason, f"第 {index} 帧。{_SYNC_CONFLICT.detail}")
+        for key in people:
             if key not in by_identity:
                 # Two matching frames cannot establish a timeline when a third
                 # frame contains a different detection from an unrelated file.
-                return None
+                return FrameCheck("检测不一致", "匹配记录无法追溯到原始检测。请核对原始检测、同步和人物匹配是否来自同一次分析。")
             original = by_identity.get(key)
             if original is not None:
                 matches.add(index)
                 offsets.add(original - index)
                 if len(offsets) > 1:
-                    return None
+                    return FrameCheck("帧偏移冲突", "不同帧指向不同的时间偏移。请核对录像是否剪辑过，并在副本中重新同步。")
     if len(matches) >= 2 and len(offsets) == 1:
-        return _FrameMapping(offsets.pop(), frozenset(matches))
-    return None
+        issue = video_issue(video, raw, newer, stop)
+        if issue:
+            return _VIDEO_ISSUES[issue]
+        return FrameCheck("", "", _FrameMapping(offsets.pop(), frozenset(matches)))
+    return FrameCheck("对应帧不足", "至少需要两个可唯一对应的检测帧。请检查关键点是否缺失或重复。")
+
+
+def _matched_offset(video: Path, trc: Path | None, stop: threading.Event) -> _FrameMapping | None:
+    return check_frame_mapping(video, trc, stop).mapping
 
 
 def _automatic_offsets(options, sources, stop, log):

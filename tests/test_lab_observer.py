@@ -256,7 +256,9 @@ def test_report_widget_renders_without_shadowing_qpaintdevice(window, tmp_path):
     path.write_text("inDegrees=yes\nendheader\ntime hip_rotation_l\n0 179\n.1 -179\n")
     results.measure.setCurrentIndex(0)
     results.refresh(tmp_path)
-    assert "活动范围" not in results.extrema.text()
+    assert results.summary.channels["hip_rotation_l"].rom is None
+    assert results.table.item(0, 4).text() == "—"
+    assert "角度跨界" in results.defn.text()
     path.write_text("inDegrees=yes\nendheader\ntime knee_angle_r_beta pelvis_tx\n0 .3 .5\n.1 .6 .7\n")
     results.refresh(tmp_path)
     assert not results.joint.isEnabled() and results.stat.text() == "—"

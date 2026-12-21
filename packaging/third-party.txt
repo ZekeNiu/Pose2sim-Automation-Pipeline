@@ -1,4 +1,4 @@
-动衡 · 第三方组件
+MotionLab · 第三方组件
 
 本地桌面版使用以下运行时和第三方项目，原作者保留各自权利。安装目录的
 licenses 子目录收录部分许可文本及版本清单，Python 包自带的其他声明位于
@@ -38,6 +38,10 @@ RTMLib 0.0.15 采用 Apache-2.0。YOLOX 和 RTMPose 平衡档模型由用户
 选择后从 OpenMMLab 提供的地址下载。模型使用和再发布条件须分别核对。
 https://github.com/Tau-J/rtmlib
 https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose
+
+解剖图谱由 Z-Anatomy 和 BodyParts3D 改作，图谱采用 CC BY-SA 4.0。
+作者、原作、改动和许可见 pose2sim_pipeline_gui/atlas/NOTICE.md。
+https://creativecommons.org/licenses/by-sa/4.0/
 
 本地安装包未随附第三方项目的完整源码。对外发布前请逐项落实对应版本的
 源码提供、再分发、版权声明及其他许可要求。

@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MotionLab · 运动学报告 · @@PROJECT@@</title>
+<style>
+:root{--ink:#242522;--muted:#646761;--rule:#e3e4df;--base:#f5f5f2;--l:#11786e;--r:#bb5428;--c:#74628c}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.65 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums;color:var(--ink);background:#f6f6f4}
+main{max-width:1320px;margin:auto;padding:0 clamp(20px,4vw,54px) 36px}
+header,.row,nav,.key,.stats,.value,.filter{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,nav,.row{justify-content:space-between}
+header{border-bottom:1px solid var(--rule);padding:19px 0}
+.brand{font:650 23px "Segoe UI",sans-serif;letter-spacing:-1px}
+.brand img{vertical-align:-6px;margin-right:9px}
+.muted,small,footer{color:var(--muted);font-size:13px}
+p{margin:6px 0}a{color:inherit;text-decoration:none}
+nav{font-size:13px;gap:24px;margin-left:auto}
+a:hover{color:var(--l);text-decoration:underline}
+button,input,select{color:inherit;font:inherit;background:white;border:1px solid #d9dbd5;padding:6px 13px;border-radius:7px;cursor:pointer;max-width:100%}
+input{cursor:text}
+button:hover,select:hover{background:var(--base)}
+button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--l)}
+button.dark{background:#252623;color:white;padding:6px 16px}
+h1,h2,h3,h4{line-height:1.45;margin:0;font-weight:600}
+h1{font-size:29px;letter-spacing:.02em}h2{font-size:19px}h3{font-size:15px}h4{font-size:14px}
+.title{margin:26px 0 16px}
+#source,.source{overflow-wrap:anywhere}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px}
+.stats>div,#bilateral,#analysis,#space,#details,#quality,#media,#force,#muscles{border:1px solid #e7e8e3;border-radius:17px;background:white;box-shadow:0 2px 3px #24251b04,0 5px 16px #24251b06;padding:22px 24px}
+.stats>div{padding:17px 23px}
+.stats>div small{font-size:14px}
+.stats b{margin-top:4px}
+@media(prefers-reduced-motion:no-preference){button,a,select{transition:background-color .15s ease-out,color .15s ease-out,transform .15s ease-out}button:active{transform:scale(.98)}}
+.stats b{display:block;font-size:clamp(22px,2.3vw,30px);font-weight:600;line-height:1.4;letter-spacing:-.6px}
+.stats span{font-size:14px;margin-left:6px;color:#50514a;font-weight:400}
+.stats small{display:block}
+#flag{margin:14px 0 0;border-left:3px solid #aa7425;background:#fbf7ef;padding:9px 14px;color:#61491d}
+section{margin:20px 0;scroll-margin:12px}
+#overview,#forceOverview,#muscles{display:grid;grid-template-columns:minmax(385px,39%) minmax(0,1fr);gap:18px}
+#bilateral{min-width:0}
+#analysis{min-width:0}
+#analysis select,#subject-select{max-width:min(100%,355px);text-overflow:ellipsis}
+#joint{font-weight:600}
+.key{gap:16px;font-size:13px}
+.left{color:var(--l)}.right{color:var(--r)}.mid{color:var(--c)}
+.key b:before{content:"";display:inline-block;background:currentColor;width:8px;height:8px;border-radius:100%;margin-right:6px}
+#bands{margin:12px 0;position:relative}
+.band{display:grid;grid-template-columns:1.5fr 1fr 1fr .8fr;align-items:center;width:100%;text-align:right;padding:9px 8px;gap:7px;border:none;border-radius:0;border-bottom:1px solid #edeee9}
+.band span:first-child{text-align:left}
+.band[aria-pressed=true]{background:#f1f3ef;box-shadow:inset 3px 0 #383c34;font-weight:600}
+.band i{display:block;margin-top:5px;background:currentColor;height:4px;border-radius:1px}
+.band:first-child{padding-block:5px}
+#values,#forceValues,#muscleValues{min-height:51px;margin-top:5px}
+#values strong,#forceValues strong,#muscleValues strong{font-size:20px;font-weight:600}
+#chart,#forceChart,#muscleChart{width:100%;height:222px;display:block;cursor:crosshair;touch-action:pan-y;overflow:visible}
+#force{padding:0}
+#forceChart{height:178px}
+#forceOverview>div{padding:22px 24px;min-width:0}
+#forceInfo{overflow-wrap:anywhere}
+.switch{display:flex;align-items:center;gap:1px;padding:3px;border-radius:9px;background:#eff1ee}
+.switch button{font-size:14px;border:0;background:transparent;color:#4c514c;padding:6px 11px}
+.switch button:hover{background:#e2e6e1}
+.switch button[aria-pressed=true]{background:#292e2b;color:#fff;font-weight:600}
+#forceOptions{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+#forcePeaks{display:grid;gap:10px;margin-top:18px}
+#forcePeaks button{text-align:left;background:#f6f6f3;border:none;border-radius:10px;padding:10px 15px}
+#forcePeaks button:hover{background:#eceee9}
+#forcePeaks strong{font-size:19px;font-weight:600}
+.plate1{color:#236593}.plate2{color:#9a5829}
+#forceDetail{margin:0 24px;border-top:1px solid var(--rule)}
+#forceDetail summary span{font-weight:400;margin-left:8px}
+#forceDetail .grid{max-height:390px}
+#forceDetail th{position:sticky;top:0}
+#forcePageControls{margin-top:12px}
+#time,#muscleTime{accent-color:#353832;display:block;width:100%;cursor:pointer;margin:2px 0 13px;padding:0;height:14px}
+#events,#muscleEvents{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+#events button,#muscleEvents button{text-align:left;padding:9px 12px;border:0;background:#f6f6f3;border-radius:10px}
+#events button:hover,#muscleEvents button:hover{background:#eceee9}
+#events b,#muscleEvents b{display:block;font-size:17px;font-weight:600}
+#events button:disabled{color:#81837e;cursor:default}
+#muscles{gap:32px}
+#muscles>div{min-width:0}
+#muscles .filter{margin-top:10px;gap:8px}
+#muscleRegion,#muscleGroup{flex:1;min-width:0}
+#muscleSearch{width:100%;flex-basis:100%}
+#muscleList{max-height:292px;margin-top:8px;scrollbar-width:thin;overflow:auto}
+#muscleList th{position:sticky;top:0}
+#muscleRows td,#muscleList th{padding:7px 9px}
+#muscleRows tr{cursor:pointer}
+#muscleRows tr[data-current=true]{background:#eaf2ef;box-shadow:inset 3px 0 var(--l);font-weight:600}
+#muscleRows td:first-child{white-space:normal}
+#muscleCompareLabel{font-size:14px;cursor:pointer}
+#muscleCompare{accent-color:var(--l);vertical-align:middle;cursor:pointer}
+#muscleEvents{grid-template-columns:repeat(2,1fr)}
+#muscleChart{height:205px}
+.grid{overflow:auto;margin-top:14px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:11px;text-align:right;line-height:1.6;border-bottom:1px solid var(--rule);white-space:nowrap}
+th{color:#51544d;background:#f6f6f3;font-weight:500}
+th:first-child,td:first-child{text-align:left}
+td button,th button{border:none;padding:0;border-radius:1px;font:inherit;background:transparent}
+td button:hover,th button:hover{text-decoration:underline}
+tr[data-current=true],tbody tr:hover{background:#f6f7f3}
+summary{font-weight:600;cursor:pointer}
+details{padding:14px 0}details p{max-width:1000px}
+#checks td,#checks th{text-align:left;white-space:normal;min-width:85px}
+#checks td:nth-child(n+4){min-width:210px}
+#checks td{vertical-align:top;overflow-wrap:anywhere}
+#checks th:nth-child(2){width:18%}
+#checks th:nth-child(3){width:20%}
+#definition{background:#f7f7f4;padding:15px 18px;border-radius:8px;margin-top:14px;overflow-wrap:anywhere}
+#definition b{margin-right:15px}
+#definition p{font-size:13px}
+.video-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:18px;margin-top:15px}
+video{display:block;width:100%;max-height:340px;background:#181916;margin-top:9px;border-radius:7px}
+footer{padding-top:4px}
+[hidden]{display:none!important}
+@media(max-width:1040px){main{margin:0;border-radius:0;border:none;padding-inline:22px}
+#overview,#forceOverview,#muscles{grid-template-columns:350px minmax(0,1fr)}
+#bilateral,#analysis,#space,#details,#quality,#media,#forceOverview>div,#muscles{padding:17px 15px}#events button{padding:5px}
+}
+@media(max-width:855px){
+#overview,#forceOverview,#muscles{grid-template-columns:1fr;gap:20px}
+#muscleList{max-height:168px}
+#forceOverview{gap:0}#forceDetail{margin-inline:15px}
+.stats{grid-template-columns:1fr 1fr}.stats{gap:12px}.stats>div{padding:14px 18px}
+nav{gap:12px}
+}
+@media(max-width:565px){main{padding-inline:15px}header{padding-block:13px}nav{order:3;width:100%;justify-content:flex-start;margin-left:0;gap:20px}
+.stats{padding:0}.stats>div{padding:13px}.band{padding:9px 4px;font-size:13px}.band span:first-child{overflow-wrap:anywhere}#details,#bilateral,#analysis,#quality{padding:15px 12px}.stats small{font-size:12px}h1{font-size:24px}
+#events b{font-size:15px}#events small{font-size:11px}#chart{height:192px}
+.filter{gap:7px;width:100%}.filter input{flex:1;min-width:85px}.filter select{max-width:53%}
+#subject-select{max-width:100%}td,th{padding:8px}.row{gap:8px}
+#forceOverview>div,#muscles{padding:15px 12px}#forceValues strong,#muscleValues strong{font-size:16px}
+}
+#trajectory{width:100%;height:172px;display:block;touch-action:pan-y;cursor:crosshair}
+#spaceTime{width:100%;padding:0;accent-color:#30322f;cursor:pointer}
+#spaceValues{font-size:17px;font-weight:600}
+#space{break-inside:avoid}
+#chartTitle{display:none}
+@page{size:A4;margin:12mm}
+@media print{
+*{print-color-adjust:exact;box-shadow:none!important}body,main{background:white;margin:0;border:0;padding:0;font-size:10pt}
+#chartTitle{display:block}header,section{padding:6px 0;margin:6px 0}
+.title{margin:10px 0}h1{font-size:23px}h2{font-size:16px}
+#bilateral,#analysis,#space,#details,#quality,#media,.stats>div{padding:9px 11px;margin-bottom:10px;border-radius:6px}
+#analysis>.row{flex-wrap:nowrap}#events{gap:8px}#events b{font-size:14px}
+#events button{padding:3px 8px}#values{min-height:30px}#values strong{font-size:15px}
+#bands{margin:6px 0}#quality{break-before:auto}#checks td,#checks th{font-size:9pt}
+.stats>div small{font-size:11px}#details{border:0}
+nav,.filter,#print,#media,#time,#spaceTime,.screen,#subject-select,#forceDetail{display:none!important}
+#muscles{display:block;break-inside:avoid;padding:10px}
+#muscleBrowser,#muscleTime,#muscleCompareLabel{display:none}
+#muscleChart{height:155px}
+#force{break-inside:avoid}#forceOverview{grid-template-columns:32% minmax(0,1fr);gap:0}
+#forceOverview>div{padding:10px}#forceValues strong,#forcePeaks strong{font-size:14px}
+#forcePeaks button{padding:5px 8px}#forceChart{height:145px}
+.switch button[aria-pressed=false]{display:none}.switch,.switch button[aria-pressed=true]{background:none;color:#242522;padding:0}
+#overview{display:block}#analysis,#bilateral{padding:0;border:none;break-inside:avoid}#analysis{padding-top:10px}
+.stats{grid-template-columns:repeat(4,1fr);padding:10px}.stats b{font-size:18px}
+#bands,.grid{overflow:visible;max-height:none}.band{padding:3px 6px;break-inside:avoid}
+#chart{height:185px;margin-bottom:8px}#space{break-before:page}#details{break-before:auto}#space[hidden]+#details{break-before:page}td,th{font-size:8pt;padding:4px;white-space:normal}
+#checks td,#checks th,#checks td:nth-child(n+4){min-width:0}tr{break-inside:avoid}thead{display:table-header-group}
+button,select{appearance:none;border:0;padding:0;background:none}h2{break-after:avoid}#definition{break-inside:avoid}
+}
+</style></head>
+<body><main>
+<header><div class="brand"><img alt="" width="29" height="29" src="data:image/png;base64,@@LOGO@@">MotionLab</div>
+<nav><a href="#overview">运动概览</a><a id="forceLink" href="#force" hidden>受力估算</a><a id="muscleLink" href="#muscles" hidden>肌长</a><a id="spaceLink" href="#space">空间运动</a><a href="#details">指标明细</a><a href="#quality">数据质量</a><a id="videoLink" href="#media">录像</a></nav>
+<button class="dark" id="print">打印 / PDF</button></header>
+<div class="row title"><div><h1>运动学报告</h1><p class="muted source">@@PROJECT@@　/　<span id="source"></span></p></div>
+<select aria-label="运动文件" id="subject-select"></select></div>
+<div id="stats" class="stats"></div>
+<div id="flag" hidden>@@ALERT@@</div>
+<section id="overview">
+<div id="bilateral"><div class="row"><h2>双侧活动范围</h2><select id="pairFilter" aria-label="双侧对照区域"></select></div>
+<div id="bands"></div>
+</div>
+<div id="analysis"><div class="row"><h2>时间曲线</h2><b id="chartTitle"></b><div class="filter"><select id="joint" aria-label="指标"></select><select id="mode" aria-label="测量维度"><option value="angle">角度</option><option value="speed">角速度</option></select></div></div>
+<div id="values" class="row"></div>
+<svg id="chart" role="img" aria-label="关节时间曲线"></svg>
+<input type="range" min="0" step="1" id="time" aria-label="采样时刻">
+<div id="events"></div></div></section>
+<section id="force" hidden>
+ <div id="forceOverview">
+  <div><h2>地面反作用力估算</h2>
+   <p class="muted" id="forceInfo"></p><p id="forceSpans" class="muted"></p>
+   <div id="forcePeaks"></div>
+  </div>
+  <div>
+   <div id="forceOptions">
+    <div class="switch" id="forceAxis" role="group" aria-label="受力方向">
+     <button value="1" aria-pressed="true">垂直 Y</button><button value="0" aria-pressed="false">内外侧 X</button><button value="2" aria-pressed="false">前后 Z</button>
+    </div>
+    <div class="switch" id="forceMode" role="group" aria-label="受力显示">
+     <button value="sides" aria-pressed="true">分侧</button><button value="total" aria-pressed="false">总力</button>
+    </div>
+    <div class="switch" id="forceUnit" role="group" aria-label="受力单位">
+     <button value="N" aria-pressed="true">N</button><button value="N/kg" aria-pressed="false">N/kg</button>
+    </div>
+   </div>
+   <div id="forceValues" class="row"></div>
+   <svg id="forceChart" role="img" aria-label="地面反作用力估算曲线"></svg>
+  </div>
+ </div>
+ <details id="forceDetail">
+  <summary>受力明细<span class="muted" id="forceTableUnit"></span></summary>
+  <p class="muted">1、2 分别对应 ForcePose 模型的左侧和右侧测力台。总力为同一时刻两侧沿所选方向的分量之和。</p>
+  <div class="row" id="forcePageControls">
+   <button id="forceLocate">当前时刻</button>
+   <div class="row"><button id="forcePrev">上一页</button><span class="muted" id="forcePage"></span><button id="forceNext">下一页</button></div>
+  </div>
+  <div class="grid"><table><thead><tr>
+   <th>时间 · s</th><th>Fx1</th><th>Fy1</th><th>Fz1</th><th>Fx2</th><th>Fy2</th><th>Fz2</th><th>总力 X</th><th>总力 Y</th><th>总力 Z</th><th>片段</th><th>原帧</th><th>补帧</th>
+  </tr></thead><tbody id="forceRows"></tbody></table></div>
+ </details>
+</section>
+<section id="muscles" hidden>
+ <div id="muscleBrowser">
+  <div class="row"><h2>肌肉肌腱单元长度</h2><small id="muscleCount"></small></div>
+  <div class="filter">
+   <select id="muscleRegion" aria-label="肌肉区域"></select>
+   <select id="muscleGroup" aria-label="肌群"></select>
+   <input id="muscleSearch" type="search" placeholder="搜索肌肉、分束或模型路径名" aria-label="搜索肌肉与分束">
+  </div>
+  <div id="muscleList"><table><thead><tr><th>肌肉与分束</th><th title="最长值与最短值之差">范围 mm</th></tr></thead>
+   <tbody id="muscleRows"></tbody></table></div>
+ </div>
+ <div id="musclePanel">
+  <div class="row"><h2 id="muscleName"></h2><div class="row">
+   <label id="muscleCompareLabel"><input id="muscleCompare" type="checkbox" checked> 双侧对照</label>
+   <select id="muscleMode" aria-label="肌长显示方式"><option value="natural">长度 mm</option><option value="neutral">相对中立位 %</option></select>
+  </div></div>
+  <p id="muscleRef" class="muted"></p>
+  <div id="muscleValues" class="row"></div>
+  <svg id="muscleChart" role="img" aria-label="肌肉分束长度时间曲线"></svg>
+  <input id="muscleTime" type="range" min="0" step="1" aria-label="肌长采样时刻">
+  <div id="muscleEvents"></div>
+ </div>
+</section>
+<section id="space">
+ <div class="row"><h2>骨盆原点运动</h2><div class="row"><select id="spaceMode" aria-label="空间运动指标"><option value="displacement">位移大小 · m</option><option value="speed">速率 · m/s</option></select><button id="spacePeak"></button></div></div>
+ <div class="row"><p id="spaceValues"></p><span id="xyz" class="muted"></span></div>
+ <svg id="trajectory" role="img" aria-label="骨盆原点时间曲线"></svg>
+ <input type="range" id="spaceTime" min="0" step="1" aria-label="空间运动时刻">
+</section>
+<section id="details"><div class="row"><h2>指标明细</h2>
+<div class="filter"><input type="search" id="search" placeholder="检索指标或坐标名" aria-label="检索指标或坐标名"><select id="area" aria-label="指标区域"></select></div></div>
+<div class="grid"><table><thead><tr id="columns"></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="muted" id="limits"></p>
+<div id="definition"></div>
+</section>
+<section id="quality"><h2>数据质量与计算方法</h2>
+<p id="fit"></p><p class="source muted" id="samples"></p>
+<p class="muted source" id="model"></p><div id="checks" class="grid">@@QUALITY@@</div>
+<details><summary>质量诊断与解释边界</summary>
+<p>上表为试次级记录，可能涉及多个运动文件。以日志报告的像素残差及折算距离描述重投影一致性。折算距离不能代表真实三维测量误差。标记拟合误差反映模型标记与输入轨迹之间的距离。</p>
+<p id="spaceNote">空间运动取自模型骨盆原点的三轴平移坐标，位移相对各连续区段起点计算。骨盆原点与全身质心的定义不同。</p>
+<p>角度取自 OpenSim 逆运动学结果。活动范围为有效样本最大值与最小值之差，均值为样本算术平均。时间以运动文件为准。角速度按实际采样时刻计算，内部用三点差分，端点用单侧差分。峰值角速率取角速度绝对值的最大值，并列时取首次出现的时刻。未附加平滑处理。</p>
+<p>超过采样间隔中位数两倍的间断处断开曲线，并排除间断两端的速度。跨越角度分支的坐标不计算活动范围与均值。两侧有效时刻不同或任一侧受约束时，不计算绝对差。差值按未舍入的活动范围计算。双侧差异还与动作任务和统计区间有关。</p></details>
+</section>
+<section id="media"><h2>试次录像</h2><p class="muted">各机位独立播放。播放器时间取自视频文件，运动学曲线采用运动文件时间。</p>@@VIDEO@@</section>
+<footer class="row"><span>MotionLab　 /　运动学报告</span><a href="#" class="screen">返回顶部 ↑</a></footer>
+</main>
+<script type="application/json" id="records">@@DATA@@</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), records=JSON.parse($('records').textContent);
+const fmt=(v,n=1)=>Number.isFinite(v)?v.toFixed(n):'—', sec=t=>fmt(t,3)+' s';
+const reading=(v,n,unit)=>unit==='%'&&Number.isFinite(v)?(Math.abs(v)<.05?'0.0':(v>0?'+':'')+fmt(v,n)):fmt(v,n);
+const tone=c=>c.side==='左'?'left':c.side==='右'?'right':'mid', color=c=>({left:'#11786e',right:'#bb5428',mid:'#74628c'}[tone(c)]);
+function el(tag,value,cls=''){const e=document.createElement(tag);e.textContent=value;e.className=cls;return e}
+function opts(id,values){$(id).replaceChildren(...values.map(([v,t])=>new Option(t,v)))}
+function byKey(k){return file.axes.find(c=>c.key===k)}
+let file,active,idx,stamp,sort='',asc=true,rows,markers;
+const subjects=$('subject-select'),slider=$('time'),chart=$('chart');
+opts('subject-select',records.map((r,i)=>[i,r.label]));
+subjects.hidden=records.length<2;
+function load(){
+ file=records[subjects.selectedIndex];idx=Math.min(file.focus?.[2]||0,file.times.length-1);sort='';asc=true;
+ stamp=file.times[idx];loadForce();loadMuscles();
+ $('source').textContent=file.file;
+ slider.max=file.times.length-1; slider.value=idx;
+ $("mode").value=file.focus?.[1]||"angle";
+ $("space").hidden=$("spaceLink").hidden=$("spaceNote").hidden=!file.space;
+ $("spaceTime").max=file.times.length-1;$("spaceTime").value=idx;
+ spatial()
+ $('search').value='';
+ $('stats').replaceChildren();
+ for(const [name,val,unit] of [
+  ['记录时长',fmt(file.duration,3),'s'],
+  ['运动样本',file.times.length,'帧'],
+  ['双侧指标',file.pairs.length,'组'],
+  ['标记拟合 RMS',fmt(file.fit?.[0],2),file.fit?'cm':'']]){
+   const d=el('div',''),b=el('b',val);b.append(el('span',unit));d.append(el('small',name),b);$('stats').append(d)
+ }
+ opts('area',[['','全部区域'],...[...new Set(file.axes.map(c=>c.group))].map(n=>[n,n])]);
+ opts('joint',file.axes.map(c=>[c.key,c.name+(c.constrained?' · 约束':'')]));
+ const groups=[...new Set(file.pairs.map(p=>byKey(p['左列']).group))];
+ opts('pairFilter',groups.map(g=>[g,g]));$('pairFilter').hidden=groups.length<2;
+ $('fit').textContent=file.fit?'标记拟合误差　平均 RMS '+fmt(file.fit[0],2)+' cm　/　单点最大值 '+fmt(file.fit[1],2)+' cm':'缺少与当前运动文件唯一对应且时间一致的标记拟合记录。';
+ $('samples').textContent='统计坐标 '+file.axes.length+' 项，采样区间 '+sec(file.times[0])+' 至 '+sec(file.times.at(-1))+'，时间间断 '+file.gaps.length+' 处。角度数据完整率 '+fmt(file.coverage*100,2)+'%，含插值与受约束坐标。'+file.notice;
+ $('model').textContent='模型文件　'+(file.model||'无唯一对应模型');
+ $('limits').textContent='峰值角速率为角速度绝对值的最大值。有效帧仅统计有限角度值。横线表示缺少可用数据或不满足计算条件。';
+ choose((byKey(file.focus?.[0])||byKey('knee_angle_r')||file.axes[0]).key)
+}
+function choose(key,move=false){
+ active=byKey(key);$('joint').value=key;$('chartTitle').textContent=active.name+'　·　'+$('mode').selectedOptions[0].text;
+ if(file.pairs.some(p=>[p['左列'],p['右列']].includes(key)))$('pairFilter').value=active.group;
+ bands();graph();events();table();
+ $('definition').replaceChildren(el('h3',active.name+'　/　'+key));
+ for(const name of ['运动平面','0°/中立位','数值方向','计算定义','解释边界']){
+  let p=el('p','');p.append(el('b',name),document.createTextNode(active.definition[name]));$('definition').append(p)
+ }
+ if(active.wrap)$('definition').append(el('p','角度存在超过 180° 的相邻跳变，本项活动范围与均值留空。'));
+ if(move)$('analysis').scrollIntoView({block:'center'})
+}
+function bands(){
+ const holder=$('bands');holder.replaceChildren();
+ const pairs=file.pairs.filter(p=>byKey(p['左列']).group===$('pairFilter').value);
+
+ if(!pairs.length){holder.append(el('p','本记录缺少可配对的双侧旋转坐标。','muted'));return}
+ const max=Math.max(1,...pairs.flatMap(p=>[p['左侧 ROM (°)'],p['右侧 ROM (°)']]));
+ const head=el('div','','band muted');
+ for(const name of ['指标','左侧 °','右侧 °','绝对差 °'])head.append(el('span',name));
+ holder.append(head);
+ for(const pair of pairs){
+  const key=pair['左列'], row=el('button','','band'),match=[key,pair['右列']].includes(active.key);
+  row.setAttribute('aria-pressed',match);row.onclick=()=>choose(key);
+  row.append(el('span',pair['指标']));
+  for(const c of [byKey(key),byKey(pair['右列'])]){
+   let n=el('span',fmt(c.rom),tone(c)),line=el('i','');line.style.width=100*(c.rom||0)/max+'%';n.append(line);row.append(n)
+  }
+  row.append(el('span',fmt(pair['绝对差 (°)'])));holder.append(row)
+ }
+}
+function svg(tag,attrs,text,container=chart){
+ const n=document.createElementNS('http://www.w3.org/2000/svg',tag);
+ for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);
+ if(text!==undefined)n.textContent=text;container.append(n);return n
+}
+function timeChart(plot,keyId,series,times,breaks,unit,digits,onPick){
+ const left=48,top=11,h=plot.clientHeight-41,w=plot.clientWidth-left-18;
+ if(w<10)return;
+ plot.setAttribute('viewBox','0 0 '+plot.clientWidth+' '+plot.clientHeight);
+ plot.setAttribute('preserveAspectRatio','none');plot.replaceChildren();
+ const draw=(tag,attrs,text)=>svg(tag,attrs,text,plot);
+ let lo=Infinity,hi=-Infinity;
+ for(const c of series)for(const v of c.values)if(v!==null){lo=Math.min(v,lo);hi=Math.max(v,hi)}
+ const empty=lo===Infinity;
+ if(empty){lo=0;hi=1}
+ const margin=Math.max(unit==='N/kg' ? .01 : .5,(hi-lo)*.08);lo-=margin;hi+=margin;
+ const x=t=>left+(t-file.times[0])*w/(file.duration||1),y=v=>top+h*(hi-v)/(hi-lo);
+ const font={'font-size':11,fill:'#646761'};
+ for(let i=0;i<=4;i++){
+  const v=lo+i*(hi-lo)/4;
+  draw('line',{x1:left,y1:y(v),x2:left+w,y2:y(v),stroke:'#e9eae5'});
+  draw('text',{...font,x:left-8,y:y(v)+4,'text-anchor':'end'},fmt(v,hi-lo>20?0:hi-lo<.4?3:1))
+ }
+ const ticks=file.duration===0?1:w<370?3:5;
+ for(let i=0;i<ticks;i++){
+  let p=i/Math.max(ticks-1,1);
+  draw('text',{...font,x:left+w*p,y:h+top+22,'text-anchor':p===1?'end':p===0?'start':'middle'},fmt(file.times[0]+file.duration*p,file.duration<.1?3:2)+' s')
+ }
+ if(lo<0&&hi>0)draw('line',{x1:left,x2:left+w,y1:y(0),y2:y(0),stroke:'#c6c8c0'});
+ const gaps=new Set(breaks);
+ for(const c of series){
+  let d='',start=true;
+  c.values.forEach((v,i)=>{
+   if(v===null){start=true;return}
+   if(gaps.has(i)||(c.angle&&i&&Math.abs(v-c.values[i-1])>180))start=true;
+   d+=(start?'M':'L')+x(times[i]).toFixed(2)+' '+y(v).toFixed(2);start=false
+  });
+  draw('path',{d,fill:'none',stroke:c.color,'stroke-width':2.1,'stroke-linejoin':'round','stroke-linecap':'round'})
+ }
+ if(empty)draw('text',{...font,x:left+w/2,y:h/2,'text-anchor':'middle'},'无有效样本');
+ const bar=draw('line',{y1:top,y2:top+h,stroke:'#898877','stroke-dasharray':'3 3'});
+ const dots=series.map(c=>draw('circle',{fill:c.color,r:3.8,stroke:'white','stroke-width':1.3}));
+ plot.onpointerdown=e=>pointer(e,plot,{left,w},onPick);
+ plot.onpointermove=e=>{if(e.buttons===1)plot.onpointerdown(e)};
+ return i=>{
+  bar.setAttribute('x1',x(stamp));bar.setAttribute('x2',x(stamp));
+  const key=el('div','','key');
+  series.forEach((c,j)=>{
+   const value=i===null?null:c.values[i],dot=dots[j];dot.style.display=value===null?'none':'';
+   if(value!==null){dot.setAttribute('cx',x(times[i]));dot.setAttribute('cy',y(value))}
+   const b=el('b',c.label+'　',c.tone);b.append(el('strong',reading(value,digits,unit)),document.createTextNode(' '+unit));key.append(b)
+  });
+  $(keyId).replaceChildren(key,el('span',i===null?'':sec(times[i]),'muted'))
+ }
+}
+function graph(){
+ $('chartTitle').textContent=active.name+'　·　'+$('mode').selectedOptions[0].text;
+ const mode=$('mode').value,unit=mode==='angle'?'°':'°/s';
+ const series=[active,byKey(active.other)].filter(Boolean).sort((a,b)=>a.side==='左'?-1:1).map(c=>({
+  label:c.side||c.name,values:c[mode],angle:mode==='angle',color:color(c),tone:tone(c)
+ }));
+ markers=timeChart(chart,'values',series,file.times,file.gaps,unit,1);
+ markers?.(idx)
+}
+function nearest(times,t){
+ let lo=0,hi=times.length-1;
+ while(lo<hi){const mid=(lo+hi)>>1;if(times[mid]<t)lo=mid+1;else hi=mid}
+ return lo>0&&t-times[lo-1]<=times[lo]-t?lo-1:lo
+}
+function forceSpan(t){
+ return file.force.intervals.findIndex(([a,b])=>t>=a-1e-8&&t<=b+1e-8)
+}
+function forceAt(t){
+ const f=file.force,span=forceSpan(t);
+ if(span<0)return null;
+ const first=f.starts[span],last=(f.starts[span+1]??f.times.length)-1;
+ return Math.max(first,Math.min(last,nearest(f.times,t)))
+}
+function seekForce(i){
+ if(i===null)return;
+ const t=file.force.times[i],span=forceSpan(t);
+ if(span<0)return;
+ const [a,b]=file.force.intervals[span];
+ let frame=nearest(file.times,t);
+ if(file.times[frame]<a-1e-8)frame++;
+ else if(file.times[frame]>b+1e-8)frame--;
+ if(file.times[frame]>=a-1e-8&&file.times[frame]<=b+1e-8)seek(frame,t)
+}
+let placeForce,forcePage=0;
+const pageSize=40;
+function option(group){return $(group).querySelector('[aria-pressed=true]').value}
+function forceSamples(total=false){
+ const n=option('forceUnit')==='N';
+ return total?(n?file.force.totals:file.force.totals_per_kg):(n?file.force.newtons:file.force.per_kg)
+}
+function forceGraph(){
+ const f=file.force;
+ placeForce=null;
+ if(!f)return;
+ const axis=Number(option('forceAxis')),unit=option('forceUnit'),digits=unit==='N'?2:3;
+ const total=option('forceMode')==='total',values=forceSamples(total),series=[];
+ $('forcePeaks').replaceChildren();
+ for(let j=0;j<(total?1:2);j++){
+  const c=axis+3*j,i=(total?f.total_peaks:f.peaks)[c],tone='plate'+(j+1);
+  const direction=['内外侧','垂直','前后'][axis],label=total?direction+'总力':(j?'右侧估算':'左侧估算');
+  const button=el('button',''),line=el('div','','row');
+  line.append(el('strong',fmt(values[i][c],digits)+' '+unit),el('small',sec(f.times[i])));
+  const title=(total?label:label+' · '+direction+'力')+(axis===1?'峰值':'最大值');
+  button.append(el('b',title,tone),line);
+  button.onclick=()=>seekForce(i);$('forcePeaks').append(button);
+  series.push({label,tone,values:values.map(row=>row[c]),color:j?'#9a5829':'#236593'})
+ }
+ const draw=timeChart($('forceChart'),'forceValues',series,f.times,f.starts,unit,digits,t=>seekForce(forceAt(t)));
+ placeForce=()=>{
+  const i=forceAt(stamp);
+  draw?.(i);
+  $('forceLocate').disabled=i===null;
+  const previous=$('forceRows').querySelector('tr[data-current="true"]');
+  if(previous)previous.dataset.current='false';
+  if(i!==null&&Math.floor(i/pageSize)===forcePage){
+   const row=$('forceRows').children[i%pageSize];if(row)row.dataset.current='true'
+  }
+ };
+ placeForce()
+}
+function renderForceRows(page){
+ const f=file.force;
+ if(!f)return;
+ const pages=Math.ceil(f.times.length/pageSize),values=forceSamples(),totals=forceSamples(true);
+ forcePage=Math.min(pages-1,Math.max(0,page));
+ $('forcePage').textContent=(forcePage+1)+' / '+pages;
+ $('forcePrev').disabled=forcePage===0;$('forceNext').disabled=forcePage===pages-1;
+ $('forceTableUnit').textContent=option('forceUnit');
+ const body=$('forceRows');body.replaceChildren();
+ for(let i=forcePage*pageSize;i<Math.min((forcePage+1)*pageSize,f.times.length);i++){
+  const row=el('tr',''),time=el('td',''),button=el('button',fmt(f.times[i],3));
+  button.onclick=()=>{seekForce(i);$('forceChart').scrollIntoView({block:'center'})};
+  time.append(button);row.append(time);
+  for(const value of [...values[i],...totals[i]])row.append(el('td',fmt(value,3)));
+  row.append(el('td',f.segments[i]),el('td',fmt(f.source_frames[i],2)),el('td',f.edge[i]?'是':''));
+  body.append(row)
+ }
+ body.closest('.grid').scrollTop=0;
+ placeForce?.()
+}
+function loadForce(){
+ const f=file.force;
+ $('force').hidden=$('forceLink').hidden=!f;
+ $('forceDetail').open=false;
+ placeForce=null;
+ if(!f)return;
+ $('forceInfo').textContent=f.camera+'　·　'+f.mass_kg+' kg　·　'+f.times.length+' 个样本';
+ const spans=f.starts.map((start,j)=>fmt(f.times[start],3)+'–'+sec(f.times[(f.starts[j+1]??f.times.length)-1]));
+ $('forceSpans').textContent=spans.length>3?spans.length+' 个连续片段':spans.join('　');
+ $('forceSpans').title=spans.join('\n');
+ forceGraph();renderForceRows(0)
+}
+for(const group of $('forceOptions').children)for(const button of group.children){
+ button.onclick=()=>{
+  for(const b of group.children)b.setAttribute('aria-pressed',String(b===button));
+  forceGraph();if(group.id==='forceUnit')renderForceRows(forcePage)
+ }
+}
+$('forcePrev').onclick=()=>renderForceRows(forcePage-1);
+$('forceNext').onclick=()=>renderForceRows(forcePage+1);
+$('forceLocate').onclick=()=>{
+ const i=forceAt(stamp);if(i===null)return;
+ renderForceRows(Math.floor(i/pageSize));
+ $('forceRows').children[i%pageSize].scrollIntoView({block:'center'})
+};
+new ResizeObserver(forceGraph).observe($('forceChart'));
+let muscle,placeMuscle;
+function loadMuscles(){
+ const record=file.muscles;
+ $('muscles').hidden=$('muscleLink').hidden=!record;
+ muscle=placeMuscle=null;
+ if(!record)return;
+ const {bundles,focus}=record;
+ muscle=bundles.find(c=>c.key===focus?.[0])||bundles[0];
+ $('muscleSearch').value='';
+ $('muscleMode').value=focus?.[1]==='neutral'?'neutral':'natural';
+ $('muscleCompare').checked=focus?.[2]!==false;
+ $('muscleTime').max=file.times.length-1;
+ opts('muscleRegion',[['','全身'],...['下肢','上肢','躯干'].filter(r=>bundles.some(c=>c.region===r)).map(r=>[r,r])]);
+ muscleGroups()
+}
+function muscleGroups(){
+ const region=$('muscleRegion').value;
+ const names=file.muscles.bundles.filter(c=>!region||c.region===region).map(c=>c.group);
+ opts('muscleGroup',[['','全部肌群'],...[...new Set(names)].map(g=>[g,g])]);
+ filterMuscles()
+}
+function filterMuscles(){
+ const region=$('muscleRegion').value,group=$('muscleGroup').value,query=$('muscleSearch').value.trim().toLowerCase();
+ const matches=file.muscles.bundles.filter(c=>(!region||region===c.region)&&(!group||group===c.group)&&(c.name+c.key).toLowerCase().includes(query));
+ const rows=$('muscleRows'),list=$('muscleList');
+ rows.replaceChildren();
+ $('muscleCount').textContent=matches.length?'共 '+matches.length+' 条分束':'未找到符合条件的分束';
+ $('musclePanel').hidden=!matches.length;
+ for(const c of matches){
+  const row=el('tr',''),cell=el('td',''),button=el('button',c.name);
+  row.dataset.key=c.key;row.title=c.key;
+  row.onclick=()=>selectMuscle(c);
+  cell.append(button);row.append(cell,el('td',fmt(c.mm[c.high]-c.mm[c.low])));rows.append(row)
+ }
+ selectMuscle(matches.includes(muscle)?muscle:matches[0]);
+ const selected=rows.querySelector('[data-current=true]');
+ if(selected)list.scrollTop+=selected.getBoundingClientRect().top-list.querySelector('th').getBoundingClientRect().bottom
+}
+function selectMuscle(c){
+ muscle=c;
+ for(const row of $('muscleRows').children){
+  row.dataset.current=String(row.dataset.key===c?.key);
+  row.querySelector('button').setAttribute('aria-pressed',row.dataset.current)
+ }
+ muscleGraph()
+}
+function muscleGraph(){
+ placeMuscle=null;
+ if(!muscle)return;
+ const c=muscle,mode=$('muscleMode'),other=file.muscles.bundles.find(b=>b.key===c.other);
+ mode.options[1].disabled=c.neutral===null;
+ if(c.neutral===null)mode.value='natural';
+ const relative=mode.value==='neutral',unit=relative?'%':'mm';
+ const comparison=other&&(!relative||other.neutral!==null);
+ $('muscleCompareLabel').hidden=!comparison;
+ $('muscleName').textContent=c.name;$('muscleName').title=c.key;
+ const info=['长度范围 '+fmt(c.mm[c.high]-c.mm[c.low])+' mm','有效帧 '+c.count+' / '+file.times.length];
+ if(c.neutral!==null)info.unshift('中立位 '+fmt(c.neutral)+' mm');
+ $('muscleRef').textContent=info.join('　·　');
+ const value=(b,v)=>v===null?null:relative?(v-b.neutral)*100/b.neutral:v;
+ const lines=comparison&&$('muscleCompare').checked?[c,other].sort((a,b)=>a.side.localeCompare(b.side)):[c];
+ const series=lines.map(b=>({
+  label:b.side==='l'?'左':'右',tone:b.side==='l'?'left':'right',color:b.side==='l'?'#11786e':'#bb5428',
+  values:b.mm.map(v=>value(b,v))
+ }));
+ const update=timeChart($('muscleChart'),'muscleValues',series,file.times,file.gaps,unit,1);
+ placeMuscle=()=>{$('muscleTime').value=idx;update?.(idx)};
+ placeMuscle();
+ const events=$('muscleEvents');events.replaceChildren();
+ for(const [title,i] of [['最短',c.low],['最长',c.high]]){
+  const button=el('button','');
+  button.append(el('small',(c.side==='l'?'左侧':'右侧')+title),el('b',reading(value(c,c.mm[i]),1,unit)+' '+unit),el('small',sec(file.times[i])));
+  button.onclick=()=>seek(i);events.append(button)
+ }
+}
+$('muscleRegion').onchange=muscleGroups;
+$('muscleGroup').onchange=filterMuscles;$('muscleSearch').oninput=filterMuscles;
+$('muscleMode').onchange=muscleGraph;$('muscleCompare').onchange=muscleGraph;
+$('muscleTime').oninput=e=>seek(e.target.value);
+new ResizeObserver(muscleGraph).observe($('muscleChart'));
+let placeSpace;
+function spatial(){
+ const data=file.space,plot=$('trajectory');
+ placeSpace=null;
+ if(!data||plot.clientWidth<80)return;
+ const mode=$('spaceMode').value, samples=data[mode],peak=mode==='speed'?data.peak:data.far;
+ const unit=mode==='speed'?' m/s':' m';
+ const x0=52,w=plot.clientWidth-x0-23,h=plot.clientHeight-40;
+ plot.replaceChildren();plot.setAttribute('viewBox','0 0 '+plot.clientWidth+' '+plot.clientHeight);
+ plot.setAttribute('preserveAspectRatio','none');
+ const maker=(tag,attrs,t)=>svg(tag,attrs,t,plot);
+ const max=samples.reduce((a,b)=>Math.max(a,b??0),.001)*1.08;
+ const x=i=>x0+w*(file.times[i]-file.times[0])/(file.duration||1),y=v=>8+h-h*v/max;
+ for(let j=0;j<=3;j++){
+  let a=j/3;
+  maker('line',{x1:x0,x2:w+x0,y1:y(max*a),y2:y(max*a),stroke:'#e5e6e2'});
+  maker('text',{x:x0-8,y:y(max*a)+4,'font-size':11,'text-anchor':'end',fill:'#646761'},fmt(max*a,max<.1?3:2));
+  maker('text',{x:x0+a*w,y:h+30,'font-size':11,'text-anchor':a===1?'end':a===0?'start':'middle',fill:'#646761'},fmt(file.times[0]+file.duration*a,2)+' s')
+ }
+ let path='',start=true;const starts=new Set(data.starts);
+ samples.forEach((v,i)=>{if(v===null){start=true;return}path+=(start||starts.has(i)?'M':'L')+x(i).toFixed(2)+' '+y(v).toFixed(2);start=false});
+ maker('path',{d:path,fill:'none',stroke:'#74628c','stroke-width':2.3,'stroke-linejoin':'round'});
+ const cursor=maker('line',{y1:8,y2:h+8,stroke:'#87897e','stroke-dasharray':'3 3'});
+ const dot=maker('circle',{r:4,fill:'#74628c',stroke:'white'});
+ const button=$('spacePeak');
+ button.disabled=peak===null;button.textContent=peak===null?'有效样本不足':'最大值　'+fmt(samples[peak],3)+unit+'　/　'+sec(file.times[peak]);
+ button.onclick=()=>seek(peak);
+ placeSpace=()=>{
+  $('spaceTime').value=idx;
+  $('spaceValues').textContent=sec(file.times[idx])+'　'+(samples[idx]===null?'—':fmt(samples[idx],3)+unit);
+  $('xyz').textContent=['x','y','z'].map(k=>k.toUpperCase()+'  '+fmt(data[k][idx],3)+' m').join('　 ');
+  const position=x0+w*(stamp-file.times[0])/(file.duration||1);
+  cursor.setAttribute('x1',position);cursor.setAttribute('x2',position);
+  dot.setAttribute('cx',x(idx));dot.setAttribute('cy',y(samples[idx]));dot.style.display=samples[idx]===null?'none':''
+ };placeSpace();
+ plot.onpointerdown=e=>pointer(e,plot,{left:x0,w});
+ plot.onpointermove=e=>{if(e.buttons===1)plot.onpointerdown(e)}
+}
+$('spaceMode').onchange=spatial;$('spaceTime').oninput=e=>seek(e.target.value);
+new ResizeObserver(spatial).observe($('trajectory'));
+function seek(i,t=file.times[i]){idx=Number(i);stamp=t;slider.value=idx;markers?.(idx);placeSpace?.();placeForce?.();placeMuscle?.()}
+function pointer(e,plot,box,onPick){
+ const t=file.times[0]+(e.clientX-plot.getBoundingClientRect().left-box.left)/box.w*file.duration;
+ if(onPick)onPick(t);else seek(nearest(file.times,t))
+}
+function events(){
+ $('events').replaceChildren();
+ for(const [title,i,m] of [['最小角度',active.low,'angle'],['最大角度',active.high,'angle'],['峰值角速率',active.peak,'speed']]){
+  let b=el('button',''),value=i===null?'—':m==='angle'?fmt(active.angle[i])+'°':fmt(Math.abs(active.speed[i]))+'°/s';
+  b.append(el('small',(active.side?active.side+'侧':'')+title),el('b',value),el('small',i===null?'—':sec(file.times[i])));
+  b.disabled=i===null;b.onclick=()=>{$('mode').value=m;graph();seek(i)};
+  $('events').append(b)
+ }
+}
+function table(){
+ const cols=[['name','指标'],['min','最小值 °'],['max','最大值 °'],['mean','均值 °'],['rom','范围 °'],['rate','峰值 °/s'],['at','峰值时刻 s'],['count','有效帧']];
+ $('columns').replaceChildren();
+ for(const [k,title] of cols){
+  const th=el('th',''),b=el('button',title+(sort===k?(asc?' ↑':' ↓'):''));
+  b.onclick=()=>{asc=sort===k?!asc:k==='name';sort=k;table()};th.append(b);$('columns').append(th)
+ }
+ const term=$('search').value.trim().toLowerCase(),group=$('area').value;
+ rows=file.axes.filter(c=>(!group||group===c.group)&&(c.name+c.key).toLowerCase().includes(term)).map(c=>({
+  ...c,min:c.angle[c.low],max:c.angle[c.high],rate:c.peak===null?null:Math.abs(c.speed[c.peak]),at:c.peak===null?null:file.times[c.peak]
+ }));
+ if(sort)rows.sort((a,b)=>a[sort]===null?Number(b[sort]!==null):b[sort]===null?-1:(asc?1:-1)*(sort==='name'?a.name.localeCompare(b.name,'zh'):a[sort]-b[sort]));
+ $('rows').replaceChildren();
+ for(const c of rows){
+  const row=el('tr','');row.dataset.current=String(c.key===active.key);
+  const td=el('td',''),b=el('button',c.name+(c.constrained?' · 约束':''),tone(c));
+  b.title=c.key;b.onclick=()=>choose(c.key,true);td.append(b);row.append(td);
+  for(const [k] of cols.slice(1))row.append(el('td',fmt(c[k],k==='at'?3:k==='count'?0:1)));
+  $('rows').append(row)
+ }
+ if(!rows.length){const tr=el('tr',''),td=el('td','无符合条件的指标。');td.colSpan=8;tr.append(td);$('rows').append(tr)}
+}
+$('print').onclick=()=>window.print();
+$('area').onchange=table;$('search').oninput=table;$('pairFilter').onchange=bands;
+subjects.onchange=load;$('joint').onchange=e=>choose(e.target.value);$('mode').onchange=graph;
+slider.oninput=e=>seek(e.target.value);
+$('flag').hidden=!$('flag').textContent.trim();
+$('media').hidden=$('videoLink').hidden=!document.querySelector('video');
+load();new ResizeObserver(graph).observe(chart);
+let detailsOpen=false;
+window.onbeforeprint=()=>{const d=$('quality').querySelector('details');detailsOpen=d.open;d.open=true;graph();spatial();forceGraph();muscleGraph()};
+window.onafterprint=()=>{$('quality').querySelector('details').open=detailsOpen;graph();spatial();forceGraph();muscleGraph()};
+</script></body></html>

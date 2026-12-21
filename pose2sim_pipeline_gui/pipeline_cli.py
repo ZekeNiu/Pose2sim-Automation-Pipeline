@@ -131,6 +131,7 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
         "kinematics": pipeline.kinematics,
     }
 
+    synchronized = associated = False
     for step in steps:
         if step == "synchronization" and skip_synchronization:
             print("跳过多机位同步：用户选择视频已硬同步。", flush=True)
@@ -161,8 +162,23 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
         else:
             if step not in stage_methods:
                 raise ValueError(f"未知运行阶段: {step}")
+            if not skip_synchronization and (step == "personAssociation" or (step == "triangulation" and associated)):
+                from .live_sources import check_sync_gaps, validate_association
+
+                for config in pipeline.config_dicts:
+                    project = config["project"]
+                    trial = Path(project["project_dir"])
+                    frame_range = project.get("frame_range", "auto")
+                    if step == "personAssociation":
+                        check_sync_gaps(trial, frame_range=frame_range)
+                    else:
+                        validate_association(trial, sync_required=synchronized, frame_range=frame_range)
             with rectified_reprojection(step, pipeline.config_dicts):
                 stage_methods[step]()
+            if step == "synchronization":
+                synchronized = True
+            elif step == "personAssociation":
+                associated = True
         print(f"==== 完成：{STEP_LABELS.get(step, step)} ====", flush=True)
 
 

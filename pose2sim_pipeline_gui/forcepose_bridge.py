@@ -69,11 +69,13 @@ def load_trial_config(trial: Path) -> tuple[dict, list[Path]]:
 
 
 def find_pose_directory(trial: Path, camera: Path) -> Path | None:
+    from .live_sources import recorded_video_issue
+
     for stage in ("pose-associated", "pose-sync", "pose"):
         directory = trial / stage / f"{camera.stem}_json"
         if directory.is_dir() and any(directory.glob("*.json")):
             # Do not use detections from a video that has since been replaced.
-            if max(path.stat().st_mtime for path in directory.glob("*.json")) >= camera.stat().st_mtime:
+            if not recorded_video_issue(camera, directory.glob("*.json")):
                 return directory
     return None
 

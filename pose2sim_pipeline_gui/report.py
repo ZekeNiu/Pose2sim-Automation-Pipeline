@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import html
+import hashlib
+import tempfile
 import json
 import re
 import shutil
@@ -9,10 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
-import plotly.graph_objects as go
-import plotly.io as pio
+import numpy as np
 
-from .joint_metadata import is_supported_joint_column, metadata_for, ordered_columns
+from .joint_metadata import metadata_for
+from .lab_metrics import paired_model
+from .live_sources import pairing_warnings
+from .report_metrics import summarize, rom_difference
+from .report_space import origin_series
 from .mot import angle_columns, read_mot
 from .paths import assert_under_workspace
 from .results_export import export_pose2sim_outputs
@@ -40,6 +45,8 @@ def _read_sto_table(path: Path) -> pd.DataFrame:
     try:
         end_idx = next(i for i, line in enumerate(lines) if line.strip().lower() == "endheader")
     except StopIteration:
+        return pd.DataFrame()
+    if len(lines) <= end_idx + 1:
         return pd.DataFrame()
     columns = lines[end_idx + 1].split()
     return pd.read_csv(path, sep=r"\s+", skiprows=end_idx + 2, names=columns, engine="python")
@@ -180,12 +187,12 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                     rows=rows,
                     risk_scores=risk_scores,
                     category="校准",
-                    metric="外参/校准 RMS",
+                    metric="外参残差（日志值）",
                     current=current,
                     good_range="≤5 px 或 ≤15 mm",
                     caution_range="5-15 px 或 15-30 mm",
                     score=score,
-                    explanation="外参决定每台相机在三维空间中的位置和朝向。",
+                    explanation="数值沿用标定日志，历史版本的汇总方式可能不同。",
                     suggestion="点集中在小棋盘格或画面边缘时，优先改用分布更大的场景点，或使用更大棋盘格并让其覆盖更多运动空间。",
                 )
         else:
@@ -200,12 +207,12 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                         rows=rows,
                         risk_scores=risk_scores,
                         category="校准",
-                        metric="外参/校准 RMS",
+                        metric="外参残差（日志值）",
                         current=", ".join(f"{value:.3g} px" for value in values),
                         good_range="≤5 px 或 ≤15 mm",
                         caution_range="5-15 px 或 15-30 mm",
                         score=score,
-                        explanation="外参决定每台相机在三维空间中的位置和朝向。",
+                        explanation="数值沿用标定日志，历史版本的汇总方式可能不同。",
                         suggestion="检查棋盘格/场景点是否清晰、分布是否充分，必要时重做外参。",
                     )
 
@@ -282,7 +289,7 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                 good_range="≤8 px",
                 caution_range="8-15 px",
                 score=score,
-                explanation="三维重建误差反映 2D 关键点、相机标定和多视角几何是否一致。",
+                explanation="重投影误差反映二维关键点和多视角几何的一致性。折算距离不能直接代表真实空间误差。",
                 suggestion="误差偏高时，优先检查外参、相机顺序、遮挡和关键点识别质量。",
             )
         excluded_matches = re.findall(r"In average, ([0-9.]+) cameras had to be excluded", text, flags=re.IGNORECASE)
@@ -303,27 +310,49 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                 suggestion="排除偏多时，检查被排除机位的遮挡、曝光、相机顺序和标定。",
             )
 
+        # Keep upstream long gaps visible even if later filling produced finite angles.
+        chunks = re.split(r"--> Mean reprojection error for all points", text)
+        recent = chunks[-2] if len(chunks) > 1 else text
+        gaps = re.findall(r"Frames? ([0-9, to]+) (?:were|was) not interpolated", recent)
+        if gaps:
+            spans = [span.strip() for group in gaps for span in group.split(",")]
+            _add_quality_check(sections=sections, rows=rows, risk_scores=risk_scores,
+                category="三维重建", metric="未插值区段", current=f"按标记点累计 {len(spans)} 段",
+                good_range="无", caution_range="存在长缺口", score=2,
+                explanation="日志记录了未插值的区段。后续填充值仍可能出现在运动文件中。",
+                suggestion="结合原片和三维轨迹，复核长时间静止和突变附近的角度及速度。")
+
     ik_files = sorted((project_dir / "kinematics").glob("*marker_errors*.sto"))
     if not ik_files:
         ik_files = sorted((project_dir / "kinematics").glob("_ik_marker_errors.sto"))
     for ik_file in ik_files:
-        table = _read_sto_table(ik_file)
+        try:
+            table = _read_sto_table(ik_file)
+        except (OSError, TypeError, KeyError, ValueError):
+            continue
         if not table.empty and "marker_error_RMS" in table:
-            mean_rms = float(table["marker_error_RMS"].mean())
-            max_err = float(table.get("marker_error_max", pd.Series(dtype=float)).max())
+            try:
+                rms = table["marker_error_RMS"].to_numpy(float)
+                maxima = table["marker_error_max"].to_numpy(float)
+            except (KeyError, ValueError, TypeError):
+                continue
+            if not np.isfinite([rms, maxima]).all() or min(rms.min(), maxima.min()) < 0:
+                continue
+            mean_rms = float(rms.mean())
+            max_err = float(maxima.max())
             score = 1 if mean_rms <= 0.02 else 2 if mean_rms <= 0.04 else 3
             _add_quality_check(
                 sections=sections,
                 rows=rows,
                 risk_scores=risk_scores,
                 category="逆运动学",
-                metric="IK marker error",
-                current=f"RMS {mean_rms:.4f} m / max {max_err:.4f} m",
+                metric="IK 标记拟合 · " + ik_file.name,
+                current=f"平均 RMS {mean_rms*100:.2f} cm，最大值 {max_err*100:.2f} cm",
                 good_range="RMS ≤0.02 m",
                 caution_range="RMS 0.02-0.04 m",
                 score=score,
                 explanation="IK marker error 表示 OpenSim 模型标记点与三维重建标记点的拟合距离。",
-                suggestion="超过 0.04 m 时，关节角主要看大趋势；优先改善外参、遮挡、跟踪参考点和 OpenSim 缩放输入身高。",
+                suggestion="结合视频复核遮挡与关键点，核查模型缩放和实测身高。",
             )
 
     trc_files = sorted((project_dir / "pose-3d").glob("*.trc"))
@@ -364,7 +393,7 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
     )
     sections["解释建议"].append(
         "叠加检测视频里的 2D 骨架稳定，不等于三维结果和 OpenSim 动作可信；"
-        "若外参 RMS、人物匹配误差或 IK marker error 超出合理区间，应优先重做外参。"
+        "应分别核查标定、同步和标记拟合的误差来源。"
     )
     sections["解释建议"].append("本报告只解释数据质量和关节活动度趋势，不构成医学诊断或康复处方。")
     if not rows:
@@ -376,7 +405,7 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                 "合理区间": "未知",
                 "谨慎区间": "未知",
                 "等级": "未知",
-                "解释": summary,
+                "解释": "未解析到可用的质量指标。",
                 "建议": "查看 Pose2Sim 原始日志、叠加视频和 OpenSim 输出。",
             }
         )
@@ -508,280 +537,227 @@ def _copy_report_videos(project_dir: Path, media_dir: Path) -> list[ReportVideo]
     return outputs
 
 
-def _build_figure(frame: pd.DataFrame, columns: list[str], title: str) -> go.Figure:
-    fig = go.Figure()
-    for column in columns:
-        meta = metadata_for(column)
-        fig.add_trace(
-            go.Scatter(
-                x=frame["time"],
-                y=frame[column],
-                mode="lines",
-                name=meta.zh,
-                hovertemplate=f"{meta.zh}: %{{y:.2f}}°<extra></extra>",
-            )
-        )
-    fig.update_layout(
-        title=title,
-        xaxis_title="时间 (秒)",
-        yaxis_title="角度 (°)",
-        hovermode="x unified",
-        template="plotly_white",
-        legend={"orientation": "h", "y": -0.25},
-        margin={"l": 60, "r": 20, "t": 60, "b": 120},
-    )
-    return fig
-
-
-def _stats_table(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
-    rows: list[dict[str, object]] = []
-    for column in columns:
-        meta = metadata_for(column)
-        series = frame[column]
-        rows.append(
-            {
-                "指标": meta.zh,
-                "OpenSim列名": column,
-                "最小值(°)": round(float(series.min()), 3),
-                "最大值(°)": round(float(series.max()), 3),
-                "平均值(°)": round(float(series.mean()), 3),
-                "活动范围ROM(°)": round(float(series.max() - series.min()), 3),
-                "运动平面": meta.plane,
-                "0°/中立位": meta.neutral,
-                "数值方向": meta.direction,
-                "计算定义": meta.definition,
-                "解释边界": meta.boundary,
-            }
-        )
-    return pd.DataFrame(rows)
-
-
 def _mot_label(path: Path, index: int, total: int) -> str:
-    stem = path.stem
-    person_match = re.search(r"(?:^|[_-])(P\d+|person\d+)(?:$|[_-])", stem, flags=re.IGNORECASE)
-    if person_match:
-        return person_match.group(1).upper().replace("PERSON", "人员 ")
-    if total == 1:
-        return stem
-    return f"结果 {index}: {stem}"
+    match = re.search(r"(?:^|[_-])(P\d+|person\d+)(?:$|[_-])", path.stem, re.IGNORECASE)
+    return match[1].upper().replace("PERSON", "人员 ") if match else path.stem
 
 
-def _safe_sheet_name(name: str) -> str:
-    cleaned = re.sub(r"[\[\]\*\?/\\:]", "_", name)
-    return cleaned[:31] or "Sheet"
+def _summary_export(mot, analysis, label):
+    """Keep plot gaps as JSON null and use original sample times for all events."""
+    def samples(a):
+        return np.where(np.isfinite(a), a, None).tolist()
 
-
-def _definition_payload(stats: pd.DataFrame, prefix: str) -> dict[str, dict[str, str]]:
-    payload: dict[str, dict[str, str]] = {}
-    for _, row in stats.iterrows():
-        key = f"{prefix}::{row['指标']}"
-        payload[key] = {
-            "plane": str(row["运动平面"]),
-            "neutral": str(row["0°/中立位"]),
-            "direction": str(row["数值方向"]),
-            "definition": str(row["计算定义"]),
-            "boundary": str(row["解释边界"]),
+    axes, rows, definitions = [], [], []
+    for key, c in analysis.channels.items():
+        meta = metadata_for(key)
+        name = meta.zh if meta.supported else c.axis.title
+        definition = {
+            "指标": name, "OpenSim列名": key, "运动平面": meta.plane if meta.supported else "按模型定义",
+            "0°/中立位": meta.neutral if meta.supported else "按模型定义",
+            "数值方向": c.axis.detail, "计算定义": meta.definition if meta.supported else "模型旋转坐标",
+            "解释边界": "模型约束坐标，不能按独立测量值解释。" if c.axis.constrained
+            else "模型估计值，受标定、同步、点位及缩放影响。",
         }
-    return payload
+        definitions.append(definition)
+        t = analysis.times
+        avg = float(np.nanmean(c.degrees)) if not c.wrap else None
+        peak = None if c.peak is None else abs(c.speed[c.peak])
+        rows.append({
+            "指标": name, "OpenSim列名": key, "区域": c.axis.group,
+            "最小值(°)": c.degrees[c.low], "最小值时刻(s)": t[c.low],
+            "最大值(°)": c.degrees[c.high], "最大值时刻(s)": t[c.high],
+            "平均值(°)": avg, "活动范围ROM(°)": c.rom, "峰值角速率(°/s)": peak,
+            "峰值时刻(s)": t[c.peak] if c.peak is not None else None,
+            "有效帧": c.count, "总帧数": len(t), "角度跨界": "是" if c.wrap else "否",
+        })
+        axes.append(dict(key=key, name=name, group=c.axis.group, side=c.side, other=c.opposite,
+                         angle=samples(c.degrees), speed=samples(c.speed), rom=c.rom, mean=avg,
+                         peak=c.peak, low=c.low, high=c.high, count=c.count, wrap=c.wrap,
+                         constrained=c.axis.constrained, definition=definition))
+    pairs = [{"指标": l.axis.title.removeprefix("左"), "左侧 ROM (°)": l.rom, "右侧 ROM (°)": r.rom,
+              "绝对差 (°)": rom_difference(l, r), "左列": l.key, "右列": r.key}
+             for l, r in analysis.pairs]
+    model = paired_model(mot.path)
+    return dict(label=label, file=mot.path.name, space=origin_series(mot), model=model.name if model else None,
+                times=analysis.times.tolist(), gaps=analysis.gaps, coverage=analysis.coverage,
+                duration=analysis.duration, fit=analysis.fit, axes=axes, pairs=pairs), rows, definitions
 
 
-def _table_rows(stats: pd.DataFrame, prefix: str) -> str:
-    return "\n".join(
-        "<tr>"
-        f"<td>{html.escape(str(row['指标']))} <button class='info' data-key='{html.escape(prefix)}::{html.escape(str(row['指标']))}'>i</button></td>"
-        f"<td>{row['最小值(°)']}</td><td>{row['最大值(°)']}</td><td>{row['平均值(°)']}</td><td>{row['活动范围ROM(°)']}</td>"
-        "</tr>"
-        for _, row in stats.iterrows()
-    )
+def _linked_force(trial, motion, settings):
+    """Build one sample set for HTML and Excel. Keep source timestamps and gap boundaries."""
+    if settings is False or (settings is None and not (trial / "forcepose/settings.json").is_file()):
+        return None
+    from .lab_force import force_payload, load_force
+
+    series = load_force(trial, settings, motion=motion)
+    if series is None or not series.linked:
+        return None
+    ranges = [np.arange(lo, hi) for lo, hi in series.linked_slices if lo < hi]
+    if not ranges:
+        return None
+    rows = np.concatenate(ranges)
+    starts = np.cumsum([0, *(len(r) for r in ranges[:-1])]).tolist()
+    return force_payload(series.settings.camera, series.settings.mass_kg, series.times[rows],
+                         series.newtons[rows], series.per_kg[rows], series.segments[rows],
+                         series.source_frames[rows], series.edge[rows], starts, series.intervals)
 
 
-def generate_reports(project_dir: Path, output_dir: Path) -> tuple[Path, Path]:
+def _write_force_sheets(sheet, data):
+    from .lab_force import CHANNELS, force_summary, total_columns
+
+    sheet("地面反作用力估算", pd.DataFrame(force_summary(data)))
+    spans = np.zeros(len(data["times"]), dtype=int)
+    spans[data["starts"]] = 1
+    table = {"时间 (s)": data["times"], "联动段": spans.cumsum(), "受力片段": data["segments"],
+             "源帧位置": data["source_frames"], "窗口含补帧": ["是" if value else "否" for value in data["edge"]]}
+    for key, unit in (("newtons", "N"), ("per_kg", "N/kg")):
+        for column, values in zip(CHANNELS, np.asarray(data[key]).T):
+            table[f"{column} ({unit})"] = values
+    table.update(total_columns(data))
+    sheet("受力明细", pd.DataFrame(table))
+
+
+def _write_sheets(writer, analysis, data, stats, definitions, prefix):
+    def sheet(name, frame):
+        frame.to_excel(writer, sheet_name=prefix + name, index=False, freeze_panes=(1, 1))
+
+    sheet("统计摘要", pd.DataFrame(stats))
+    sheet("双侧对照", pd.DataFrame(data["pairs"], columns=["指标", "左侧 ROM (°)", "右侧 ROM (°)", "绝对差 (°)", "左列", "右列"]))
+    for field, title in (("degrees", "逐帧关节活动度"), ("speed", "逐帧角速度(°每秒)")):
+        names = {row["指标"]: getattr(c, field) for row, c in zip(stats, analysis.channels.values())}
+        sheet(title, pd.DataFrame({"time": analysis.times, **names}))
+    if data["space"]:
+        space = data["space"]
+        sheet("骨盆原点", pd.DataFrame({"time": analysis.times,
+            "X (m)": space["x"], "Y (m)": space["y"], "Z (m)": space["z"],
+            "相对段起点位移 (m)": space["displacement"], "速率 (m/s)": space["speed"]}))
+    if data.get("force"):
+        _write_force_sheets(sheet, data["force"])
+    if data.get("muscles"):
+        from .report_muscles import muscle_sheets
+        for title, values in muscle_sheets(data):
+            sheet(title, values)
+    sheet("指标定义", pd.DataFrame(definitions))
+
+
+def _format_workbook(workbook):
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    from unicodedata import east_asian_width
+
+    for ws in workbook:
+        ws.sheet_view.showGridLines = False
+        ws.auto_filter.ref = ws.dimensions
+        ws.row_dimensions[1].height = 28
+        wide = ws.title.endswith(("指标定义", "质量诊断", "记录说明"))
+        for j, cell in enumerate(ws[1], 1):
+            cell.font = Font(name="Microsoft YaHei", color="FFFFFF", bold=True, size=10)
+            cell.fill = PatternFill("solid", fgColor="323632")
+            size = sum(2 if east_asian_width(s) in "WF" else 1 for s in str(cell.value))
+            ws.column_dimensions[get_column_letter(j)].width = max(
+                size + 5, 44 if wide and j > 1 else 27 if j <= 2 else 15
+            )
+        # Large raw sheets retain full precision without per-cell formatting passes.
+        for row in ws.iter_rows(min_row=2):
+            if wide:
+                ws.row_dimensions[row[0].row].height = 65
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+                if wide:
+                    cell.alignment = Alignment(wrap_text=True, vertical="center")
+                if isinstance(cell.value, float):
+                    cell.number_format = "0.000"
+
+
+def generate_reports(project_dir: Path, output_dir: Path, *, selected: Path | None = None, focus=None,
+                     only=None, force_settings=None, muscle_data=None, muscle_focus=None) -> tuple[Path, Path]:
+    """An explicit muscle request accepts a loaded record, its future, or True to compute."""
     assert_under_workspace(project_dir)
     assert_under_workspace(output_dir)
-    reports_dir = output_dir / "reports"
-    media_dir = reports_dir / "media"
-    reports_dir.mkdir(parents=True, exist_ok=True)
     mot_files = sorted((project_dir / "kinematics").glob("*.mot"))
+    if selected is not None:
+        if selected not in mot_files:
+            raise ValueError("当前试次中未找到所选运动文件。")
+        mot_files = [selected]
     if not mot_files:
-        raise FileNotFoundError(f"未找到 .mot 关节角度文件: {project_dir / 'kinematics'}")
-
-    videos = _copy_report_videos(project_dir, media_dir)
+        raise FileNotFoundError(f"未找到运动文件。{project_dir / 'kinematics'}")
+    reports_dir = output_dir / "reports"
+    name = f"{project_dir.name}_关节活动度"
+    if selected is not None:
+        # Keep existing project exports and manually edited spreadsheets intact.
+        tag = hashlib.sha256(selected.name.encode()).hexdigest()[:12]
+        reports_dir = reports_dir / "MotionLab" / tag
+        name = f"{project_dir.name}_运动学报告"
+    assert_under_workspace(reports_dir)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    videos = [] if selected else _copy_report_videos(project_dir, reports_dir / "media")
     diagnostics = _parse_quality_diagnostics(project_dir)
-    definitions_payload: dict[str, dict[str, str]] = {}
-    subject_blocks: list[str] = []
-    selector_options: list[str] = []
-    hidden_messages: list[str] = []
-    first_excel_path = reports_dir / f"{project_dir.name}_关节活动度.xlsx"
-
-    with pd.ExcelWriter(first_excel_path, engine="openpyxl") as writer:
-        for index, mot_path in enumerate(mot_files, start=1):
-            mot = read_mot(mot_path)
-            raw_columns = angle_columns(mot.frame)
-            columns = ordered_columns([column for column in raw_columns if is_supported_joint_column(column)])
-            hidden_count = len(raw_columns) - len(columns)
-            if hidden_count:
-                hidden_messages.append(f"{mot_path.name} 已隐藏 {hidden_count} 个辅助坐标或未知指标。")
-            if not columns:
-                raise ValueError(f".mot 文件中没有可报告的已知关节活动度列: {mot.path}")
-
-            label = _mot_label(mot_path, index, len(mot_files))
-            block_id = f"subject-{index}"
-            report_frame = mot.frame[["time", *columns]].copy()
-            stats = _stats_table(report_frame, columns)
-            definitions = stats[
-                ["指标", "OpenSim列名", "运动平面", "0°/中立位", "数值方向", "计算定义", "解释边界"]
-            ].copy()
-            display_frame = report_frame.rename(columns={column: metadata_for(column).zh for column in columns})
-
-            if len(mot_files) == 1:
-                display_frame.to_excel(writer, sheet_name="逐帧关节活动度", index=False)
-                stats.to_excel(writer, sheet_name="统计摘要", index=False)
-                definitions.to_excel(writer, sheet_name="指标定义", index=False)
-            else:
-                display_frame.to_excel(writer, sheet_name=_safe_sheet_name(f"{label}_逐帧"), index=False)
-                stats.to_excel(writer, sheet_name=_safe_sheet_name(f"{label}_统计"), index=False)
-                definitions.to_excel(writer, sheet_name=_safe_sheet_name(f"{label}_定义"), index=False)
-
-            definitions_payload.update(_definition_payload(stats, block_id))
-            fig = _build_figure(report_frame, columns, f"{label} 关节活动度时间序列")
-            chart_html = pio.to_html(
-                fig,
-                full_html=False,
-                include_plotlyjs=True if index == 1 else False,
-                div_id=f"joint-chart-{index}",
-            )
-            selector_options.append(
-                f"<option value='{html.escape(block_id)}'>{html.escape(label)}</option>"
-            )
-            subject_blocks.append(
-                f"""
-      <section class="subject-block" id="{html.escape(block_id)}">
-        <h2>{html.escape(label)}</h2>
-        <div class="panel chart-panel">{chart_html}</div>
-        <section class="panel">
-          <h3>统计表</h3>
-          <table>
-            <thead><tr><th>指标</th><th>最小值(°)</th><th>最大值(°)</th><th>平均值(°)</th><th>ROM(°)</th></tr></thead>
-            <tbody>{_table_rows(stats, block_id)}</tbody>
-          </table>
-        </section>
-      </section>
-"""
-            )
-
-        diagnostics.table.to_excel(writer, sheet_name="质量诊断", index=False)
-
-    full_diag_html = _diagnostic_sections_html(diagnostics.sections)
-    hidden_notice = " ".join(hidden_messages)
-    selector_html = ""
-    selector_panel_html = ""
-    if len(mot_files) > 1:
-        selector_html = (
-            "<label for='subject-select'>人员/结果：</label>"
-            f"<select id='subject-select'>{''.join(selector_options)}</select>"
-        )
-        selector_panel_html = f'<section class="panel">{selector_html}</section>'
-    video_grid = _video_grid(videos)
-    html_path = reports_dir / f"{project_dir.name}_关节活动度.html"
-    html_path.write_text(
-        f"""<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pose2sim运动学分析报告</title>
-  <style>
-    body {{ margin: 0; font-family: "Microsoft YaHei", Arial, sans-serif; background: #f6f7f9; color: #1f2933; }}
-    header {{ padding: 24px 32px; background: #102033; color: white; }}
-    main {{ padding: 24px 32px 48px; max-width: 1440px; margin: 0 auto; }}
-    section {{ margin-bottom: 24px; }}
-    select {{ padding: 8px 10px; border: 1px solid #b8c2cc; border-radius: 6px; background: white; }}
-    .summary {{ background: white; border-left: 5px solid #2563eb; padding: 16px; border-radius: 6px; display: grid; gap: 10px; }}
-    .panel {{ background: white; border: 1px solid #dde3ea; border-radius: 8px; padding: 16px; }}
-    .notice {{ color: #475569; font-size: 14px; }}
-    .video-grid {{ display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }}
-    .video-grid.video-count-1 {{ grid-template-columns: minmax(320px, 900px); }}
-    .video-grid.video-count-2 {{ grid-template-columns: repeat(2, minmax(260px, 1fr)); }}
-    .video-card {{ display: grid; gap: 8px; }}
-    .video-card h3 {{ margin: 0; font-size: 15px; }}
-    video {{ width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #111827; border-radius: 6px; }}
-    .chart-panel {{ overflow-x: auto; }}
-    table {{ width: 100%; border-collapse: collapse; background: white; }}
-    th, td {{ border-bottom: 1px solid #e5e7eb; padding: 10px; text-align: left; font-size: 14px; }}
-    th {{ background: #eef2f7; }}
-    .info {{ border: 1px solid #93a4b8; border-radius: 50%; width: 20px; height: 20px; cursor: pointer; background: white; color: #2563eb; }}
-    .subject-block[hidden] {{ display: none; }}
-    dialog {{ border: none; border-radius: 8px; max-width: 760px; padding: 24px; box-shadow: 0 20px 60px rgba(0,0,0,.25); }}
-    button.primary {{ background: #2563eb; color: white; border: none; border-radius: 6px; padding: 8px 12px; cursor: pointer; }}
-    @media (max-width: 980px) {{ main {{ padding: 16px; }} .video-grid, .video-grid.video-count-2 {{ grid-template-columns: 1fr; }} }}
-  </style>
-</head>
-<body>
-  <header>
-    <h1>Pose2sim运动学分析报告</h1>
-  </header>
-  <main>
-    <section class="summary">
-      <div><strong>质量诊断与解释边界：</strong>{html.escape(diagnostics.summary)}</div>
-      <div class="notice">{html.escape(hidden_notice) if hidden_notice else '图表和统计表仅显示已识别的关节活动度指标。'}</div>
-      <button class="primary" id="open-diagnostics">查看完整诊断</button>
-    </section>
-    <section class="panel">
-      <h2>同步视频</h2>
-      {video_grid or '<p>未找到可嵌入视频。</p>'}
-    </section>
-    {selector_panel_html}
-    {''.join(subject_blocks)}
-  </main>
-  <dialog id="info-dialog"><h3 id="info-title"></h3><div id="info-body"></div><button class="primary" onclick="this.closest('dialog').close()">关闭</button></dialog>
-  <dialog id="diagnostic-dialog"><h3>完整诊断</h3>{full_diag_html}<button class="primary" onclick="this.closest('dialog').close()">关闭</button></dialog>
-  <script>
-    const definitions = {json.dumps(definitions_payload, ensure_ascii=False)};
-    const selector = document.getElementById('subject-select');
-    function updateSubject() {{
-      const active = selector ? selector.value : 'subject-1';
-      document.querySelectorAll('.subject-block').forEach(block => {{
-        block.hidden = block.id !== active;
-      }});
-    }}
-    if (selector) selector.addEventListener('change', updateSubject);
-    updateSubject();
-    const syncedVideos = Array.from(document.querySelectorAll('.sync-video'));
-    document.querySelectorAll('[id^="joint-chart-"]').forEach(chart => {{
-      chart.on('plotly_hover', (event) => {{
-        const t = event.points && event.points.length ? Number(event.points[0].x) : null;
-        if (Number.isFinite(t)) {{
-          syncedVideos.forEach(v => {{
-            if (Math.abs(v.currentTime - t) > 0.15) v.currentTime = Math.max(0, t);
-          }});
-        }}
-      }});
-    }});
-    document.querySelectorAll('.info').forEach(btn => {{
-      btn.addEventListener('click', () => {{
-        const key = btn.dataset.key;
-        const name = key.split('::').slice(1).join('::');
-        const d = definitions[key] || {{}};
-        document.getElementById('info-title').textContent = name;
-        document.getElementById('info-body').innerHTML =
-          `<p><b>运动平面：</b>${{d.plane || ''}}</p>` +
-          `<p><b>0°位/中立位：</b>${{d.neutral || ''}}</p>` +
-          `<p><b>数值方向：</b>${{d.direction || ''}}</p>` +
-          `<p><b>计算定义：</b>${{d.definition || ''}}</p>` +
-          `<p><b>解释边界：</b>${{d.boundary || ''}}</p>`;
-        document.getElementById('info-dialog').showModal();
-      }});
-    }});
-    document.getElementById('open-diagnostics').addEventListener('click', () => {{
-      document.getElementById('diagnostic-dialog').showModal();
-    }});
-  </script>
-</body>
-</html>
-""",
-        encoding="utf-8",
-    )
-    return html_path, first_excel_path
+    subjects, work, records = [], [], []
+    for index, path in enumerate(mot_files, start=1):
+        mot = read_mot(path)
+        analysis = summarize(mot)
+        data, stats, definitions = _summary_export(mot, analysis, _mot_label(path, index, len(mot_files)))
+        force = _linked_force(project_dir, path, force_settings)
+        if force:
+            data["force"] = force
+        if muscle_data:
+            from .report_muscles import export_payload
+            muscles = export_payload(path, analysis.times, muscle_data, muscle_focus)
+            if muscles:
+                data["muscles"] = muscles
+        hidden = len(angle_columns(mot.frame)) - len(analysis.channels)
+        data["notice"] = f"已隐藏 {hidden} 个辅助坐标或未知指标。" if hidden > 0 else ""
+        if selected and focus:
+            data["focus"] = focus
+        subjects.append(data)
+        prefix = f"{index:02d}_" if len(mot_files) > 1 else ""
+        work.append((analysis, data, stats, definitions, prefix))
+        records.append({"表名前缀": prefix or "单一记录", "运动文件": path.name, "模型文件": data["model"],
+                        "时长(s)": analysis.duration, "帧数": len(analysis.times),
+                        "时间间断数": len(analysis.gaps), "有效角度占比": analysis.coverage,
+                        "标记平均 RMS (cm)": analysis.fit[0] if analysis.fit else None,
+                        "最大标记误差 (cm)": analysis.fit[1] if analysis.fit else None})
+    template = Path(__file__).with_name("motion_report.html").read_text(encoding="utf-8")
+    payload = "" if only == 1 else json.dumps(
+        subjects, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
+    warnings = pairing_warnings(project_dir)
+    warning = "　".join(f"{cam}　{msg}" for cam, msg in warnings.items())
+    if warning:
+        warning = "帧号对应异常　" + warning + "。请复核录像版本及同步记录后再解释结果。"
+    from .lab_brand import mark
+    import base64
+    import io
+    icon = io.BytesIO()
+    mark(80).save(icon, format="PNG")
+    parts = {
+        "LOGO": base64.b64encode(icon.getvalue()).decode("ascii"),
+        "ALERT": html.escape(warning),
+        "PROJECT": html.escape(project_dir.name),
+        "DATA": payload,
+        "VIDEO": _video_grid(videos),
+        "QUALITY": diagnostics.table[["类别", "指标", "当前值", "解释", "建议"]].to_html(index=False, border=0),
+    }
+    page = re.sub(r"@@(\w+)@@", lambda m: parts[m[1]], template)
+    for record in records:
+        record["帧号异常提示"] = warning
+    excel, web = reports_dir / (name + ".xlsx"), reports_dir / (name + ".html")
+    with tempfile.TemporaryDirectory(dir=reports_dir) as temp:
+        book = Path(temp) / "report.xlsx"
+        if only != 0:
+            with pd.ExcelWriter(book, engine="openpyxl") as writer:
+                for item in work:
+                    _write_sheets(writer, *item)
+                pd.DataFrame(records).to_excel(writer, sheet_name="记录说明", index=False, freeze_panes=(1, 1))
+                diagnostics.table[["类别", "指标", "当前值", "解释", "建议"]].to_excel(
+                    writer, sheet_name="质量诊断", index=False, freeze_panes=(1, 1))
+                _format_workbook(writer.book)
+            book.replace(excel)
+        if only != 1:
+            report = Path(temp) / "report.html"
+            report.write_text(page, encoding="utf-8")
+            report.replace(web)
+    return web, excel
 
 
 def _video_grid(videos: list[ReportVideo]) -> str:
@@ -800,16 +776,6 @@ def _video_grid(videos: list[ReportVideo]) -> str:
         )
     cards = "\n".join(card_items)
     return f"<div class='video-grid {count_class}'>{cards}</div>"
-
-
-def _diagnostic_sections_html(sections: dict[str, list[str]]) -> str:
-    blocks: list[str] = []
-    for title, lines in sections.items():
-        if not lines:
-            continue
-        items = "".join(f"<li>{html.escape(line)}</li>" for line in lines)
-        blocks.append(f"<section><h4>{html.escape(title)}</h4><ul>{items}</ul></section>")
-    return "".join(blocks) or "<p>未发现可解析的完整诊断信息。</p>"
 
 
 def quality_diagnostics_for_project(project_dir: Path) -> QualityDiagnostic:
@@ -888,19 +854,19 @@ def generate_reports_for_project(project_dir: Path, output_dir: Path) -> tuple[P
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{html.escape(project_dir.name)} 批处理报告入口</title>
+  <title>{html.escape(project_dir.name)} · 试次报告</title>
   <style>
-    body {{ font-family: "Microsoft YaHei", Arial, sans-serif; margin: 32px; color: #1f2933; }}
+    body {{ font: 15px/1.75 "Microsoft YaHei UI", sans-serif; margin: 7vh auto; padding: 20px; max-width: 920px; color: #252522; }} a {{ color: #11695e; }}
     table {{ border-collapse: collapse; width: 100%; max-width: 920px; }}
     th, td {{ border-bottom: 1px solid #e5e7eb; padding: 10px; text-align: left; }}
-    th {{ background: #eef2f7; }}
+    th {{ background: #f3f3ef; }}
   </style>
 </head>
 <body>
-  <h1>{html.escape(project_dir.name)} 批处理报告入口</h1>
-  <p>以下 Trial 根据可解析的 .mot 文件分别生成。</p>
+  <h1>{html.escape(project_dir.name)} · 试次报告</h1>
+  <p>MotionLab　/　运动学报告</p>
   <table>
-    <thead><tr><th>Trial</th><th>HTML</th><th>Excel</th></tr></thead>
+    <thead><tr><th>试次</th><th>HTML</th><th>Excel</th></tr></thead>
     <tbody>{''.join(index_rows)}</tbody>
   </table>
 </body>
