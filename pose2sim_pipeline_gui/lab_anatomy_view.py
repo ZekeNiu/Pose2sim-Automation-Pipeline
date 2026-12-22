@@ -17,7 +17,7 @@ from .lab_ui import btn, combo, label
 from .lab_metric_dialog import muscle_label
 
 
-def build_skin(path, stop, source, times, tracks=None):
+def build_skin(path, stop, source, times, tracks=None, *, rig=None):
     if not ATLAS.is_file():
         raise FileNotFoundError("未找到解剖图谱。")
     if tracks is None:
@@ -25,7 +25,9 @@ def build_skin(path, stop, source, times, tracks=None):
     elif (not source or model_identity(path) != source or not np.array_equal(tracks["times"], times)
           or ("anatomy_source" in tracks and tuple(tracks["anatomy_source"][1:]) != source)):
         raise ValueError("模型或运动文件有更新，请重新打开报告。")
-    skin = register(tracks, stop, defer=True)
+    if rig is not None and (rig.get("source", source) != source or not np.array_equal(rig["times"], times)):
+        raise ValueError("骨骼与当前运动记录不匹配，请重新载入运动。")
+    skin = register(tracks, stop, defer=True, rig=rig)
     if skin is None or stop.is_set():
         raise ValueError("当前模型没有匹配的肌肉图层。")
     if skin.controls is not None:
@@ -103,7 +105,7 @@ class AnatomyView:
         self.overlay.set_loading(True)
         stop = threading.Event()
         path = Path(s.source.currentData())
-        self.job = (s.pool.submit(build_skin, path, stop, s.model["source"], s.record.times, tracks),
+        self.job = (s.pool.submit(build_skin, path, stop, s.model["source"], s.record.times, tracks, rig=s.model),
                     stop, stamp(ATLAS))
 
     def _loaded(self):

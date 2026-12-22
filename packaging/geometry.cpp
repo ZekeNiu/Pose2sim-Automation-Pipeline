@@ -14,6 +14,58 @@ inline V cross(V a,V b) {return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x
 inline float dot(V a,V b) {return a.x*b.x+a.y*b.y+a.z*b.z;}
 #define API extern "C" __declspec(dllexport)
 
+// Keep the original CSR traversal and float32 accumulation order. Fixing the
+// output width lets the compiler keep a row in registers across all its weights.
+template<int Width>
+int blend(int n, int columns, int nz, const int* offsets, const int* ids,
+          const float* weights, const float* input, float* output) noexcept {
+    if (offsets[0] != 0 || offsets[n] != nz) return -2;
+    for (int row=0; row<n; ++row, output+=Width) {
+        const int start=offsets[row], end=offsets[row+1];
+        if (end < start || end > nz) return -2;
+        float sum[Width]={};
+        for (int i=start; i<end; ++i) {
+            if (unsigned(ids[i]) >= unsigned(columns)) return -2;
+            const float* src=input+size_t(ids[i])*Width;
+            for (int j=0; j<Width; ++j) sum[j]+=weights[i]*src[j];
+        }
+        std::copy_n(sum,Width,output);
+    }
+    return 0;
+}
+
+API int blend_v1(int n, int columns, int nz, int width, const int* offsets, const int* ids,
+                 const float* weights, const float* input, float* output) noexcept {
+    if (n<0 || columns<0 || nz<0) return -2;
+    if (width==3) return blend<3>(n,columns,nz,offsets,ids,weights,input,output);
+    if (width==8) return blend<8>(n,columns,nz,offsets,ids,weights,input,output);
+    return -2;
+}
+
+// A vector field has one common cell and eight neighbours for all three
+// channels. Match ndimage's constant boundary and double interpolation.
+API void interpolate_v1(int count, int nx, int ny, int nz, const float* field,
+                        const V* coords, V* out) noexcept {
+    const size_t sx=size_t(ny)*nz, volume=sx*nx;
+    for (int i=0; i<count; ++i) {
+        const auto [x,y,z]=coords[i];
+        if (!(x>=0 && x<=nx-1 && y>=0 && y<=ny-1 && z>=0 && z<=nz-1)) {
+            out[i]={};
+            continue;
+        }
+        const int a=std::min(int(x),nx-2), b=std::min(int(y),ny-2), c=std::min(int(z),nz-2);
+        const double u=double(x)-a, v=double(y)-b, w=double(z)-c;
+        const float* start=field+a*sx+size_t(b)*nz+c;
+        double sums[3]={};
+        for (int j=0; j<8; ++j) {
+            const float* cell=start+(j&4 ? sx : 0)+(j&2 ? nz : 0)+(j&1);
+            const double wx=j&4 ? u : 1-u, wy=j&2 ? v : 1-v, wz=j&1 ? w : 1-w;
+            for (int k=0; k<3; ++k) sums[k]+=double(cell[k*volume])*wx*wy*wz;
+        }
+        out[i]={float(sums[0]),float(sums[1]),float(sums[2])};
+    }
+}
+
 struct Pair {int a,b;};
 struct Range {float lo,hi;};
 struct Block {int begin,end,first,last;};

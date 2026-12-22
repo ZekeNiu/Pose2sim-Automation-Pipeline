@@ -24,12 +24,44 @@ def _load():
         lib.envelope_v2.argtypes = [ctypes.c_int]*4 + [
             vector, integer, integer, vector, scalar, integer, doubles, ctypes.c_float, integer, integer, scalar]
         lib.envelope_v2.restype = ctypes.c_int
+        lib.blend_v1.argtypes = [ctypes.c_int]*4 + [integer, integer, scalar, vector, vector]
+        lib.blend_v1.restype = ctypes.c_int
+        lib.interpolate_v1.argtypes = [ctypes.c_int]*4 + [scalar, vector, vector]
+        lib.interpolate_v1.restype = None
         return lib
     except (OSError, AttributeError):
         return None
 
 
 _library = _load()
+
+
+def blend(weights, values):
+    """CSR times three-component shifts or eight-component dual quaternions."""
+    if (_library is None or getattr(weights, "format", None) != "csr"
+            or values.ndim != 2 or values.shape[1] not in (3, 8)
+            or weights.shape[1] != len(values) or weights.indptr.shape != (weights.shape[0]+1,)
+            or weights.indices.shape != weights.data.shape
+            or not all(a.dtype == dtype and a.flags.c_contiguous for a, dtype in
+                       ((values, "f4"), (weights.data, "f4"), (weights.indptr, "i4"), (weights.indices, "i4")))):
+        return weights @ values
+    result = np.empty((weights.shape[0], values.shape[1]), dtype="f4")
+    if _library.blend_v1(*weights.shape, len(weights.data), values.shape[1], weights.indptr,
+                         weights.indices, weights.data, values, result):
+        raise ValueError("肌肉权重索引无效。")
+    return result
+
+
+def interpolate(field, coords):
+    """Linear sampling, with zero displacement outside the registered bone field."""
+    if (_library is None or field.ndim != 4 or field.shape[0] != 3 or min(field.shape) < 2
+            or coords.shape != (len(coords), 3)
+            or any(a.dtype != np.float32 or not a.flags.c_contiguous for a in (field, coords))):
+        from scipy.ndimage import map_coordinates
+        return np.column_stack([map_coordinates(axis, coords.T, order=1) for axis in field])
+    out = np.empty_like(coords)
+    _library.interpolate_v1(len(coords), *field.shape[1:], field.ravel(), coords, out)
+    return out
 
 
 def pose(q, x, normals):

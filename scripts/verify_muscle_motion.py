@@ -60,8 +60,9 @@ def inputs(args):
     tracks = read_npz(args.tracks)
     if len(times) < 2 or not np.all(np.diff(times) > 0) or not compatible(tracks, source, times):
         raise ValueError("Invalid anatomy export, input hashes or timestamps")
-    if args.bones:
-        identical(tracks, read_npz(args.bones),
+    rig = read_npz(args.bones) if args.bones else None
+    if rig is not None:
+        identical(tracks, rig,
                   (k for k in tracks if k == "times" or k.startswith(("rig_", "bone_joint_"))))
     if args.verify_export:
         with tempfile.TemporaryDirectory() as work:
@@ -77,7 +78,7 @@ def inputs(args):
         raise ValueError("Trial changed during verification")
     for array in tracks.values():
         array.flags.writeable = False
-    return tracks, source
+    return tracks, source, rig
 
 
 def topology(faces, size):
@@ -278,8 +279,8 @@ def main():
     package = Path(lab_atlas.__file__).resolve().parent
     if package != args.app / "pose2sim_pipeline_gui":
         parser.error("No MotionLab package in --app")
-    tracks, source = inputs(args)
-    skin = lab_atlas.register(tracks, Event())
+    tracks, source, rig = inputs(args)
+    skin = lab_atlas.register(tracks, Event(), rig=rig)
     if skin is None:
         raise ValueError("Atlas registration failed")
     files = [*package.glob("lab_*.py"), *package.glob("atlas/*.npz"), *package.glob("motionlab_geometry.dll")]

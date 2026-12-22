@@ -5,7 +5,9 @@ from dataclasses import dataclass
 import re
 
 import numpy as np
-from scipy.ndimage import distance_transform_edt, gaussian_filter, map_coordinates
+from scipy.ndimage import distance_transform_edt, gaussian_filter
+
+from .lab_kernel import interpolate
 
 
 def _interior(points, faces, shape):
@@ -72,8 +74,8 @@ class FemurRelief:
         transform = moves[self.bone]
         rotation = transform[:, :3]
         local = (points[self.indices] - transform[:, 3]) @ rotation
-        coords = (local - self.origin).T / self.step
-        delta = np.column_stack([map_coordinates(axis, coords, order=1) for axis in self.field])
+        coords = (local - self.origin) / self.step
+        delta = interpolate(self.field, coords)
         points[self.indices] += (delta * self.movable) @ rotation.T
 
 

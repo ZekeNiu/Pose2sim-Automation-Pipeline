@@ -1,8 +1,10 @@
 """Background preparation and replay of the display-only tissue model."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
+import os
 from pathlib import Path
 from threading import Event
 
@@ -17,6 +19,12 @@ _UNIT = np.float32(2.e-6)
 _MAX_BYTES = 63*1024**2
 
 
+def _worker_count(count):
+    # A worker owns a full prediction and solver scratch space. Keep short
+    # clips serial and leave CPU time for the visible replay and decoder.
+    return max(1, min(6, (os.cpu_count() or 1)//2, count//8))
+
+
 def _cache(path, source, skin):
     from .lab_anatomy_cache import identify, Cache, CONTROL_MAGIC
     from .lab_replay import paired_model
@@ -27,7 +35,8 @@ def _cache(path, source, skin):
         here = Path(__file__).parent
         digest = sha256(base.key)
         for name in ("lab_anatomy.py", "lab_atlas.py", "lab_shoulder.py", "lab_upper_routes.py", "lab_abdominal.py",
-                     "lab_femur.py", "lab_bone_atlas.py", "lab_deform.py", "lab_constraints.py",
+                     "lab_femur.py", "lab_foot.py", "lab_bone_contact.py", "lab_bone_atlas.py",
+                     "lab_deform.py", "lab_constraints.py",
                      "lab_tissue.py", "lab_route_guides.py", "lab_kernel.py", "lab_envelope.py", "atlas/anatomy_atlas.npz",
                      "atlas/bone_atlas.npz"):
             digest.update(sha256((here/name).read_bytes()).digest())
@@ -38,6 +47,11 @@ def _cache(path, source, skin):
             array = np.ascontiguousarray(skin.tracks[key])
             digest.update(repr((key, array.shape, array.dtype.str)).encode())
             digest.update(array.tobytes())
+        # The same tracks can also be replayed without a matching surface.
+        # Distinguish the full registration, including fixed regions, even
+        # when two configurations have the same control centroids.
+        digest.update(skin.neutral.tobytes())
+        digest.update(skin.controls.fixed.tobytes())
         digest.update(skin.controls.graph.location.tobytes())
         return Cache(base.folder/"controls", CONTROL_MAGIC+digest.digest())
     except (ValueError, OSError, TypeError):
@@ -110,11 +124,28 @@ class Deformation:
         if self.projector is None:
             self.projector = Projector.prepare(skin, self.graph, self.tissues, stop)
         frames = np.empty(shape, dtype="i2")
-        for i in range(limit):
-            if stop.is_set():
-                return
-            p, _ = skin.predict(i)
-            frames[i] = self._frame(i, p)
+        # All registration, guide paths and fields are immutable here. Each
+        # frame starts from its own prediction, with fresh XPBD multipliers.
+        # Use one task per worker so cancellation cannot leave a frame queue.
+        workers = _worker_count(limit)
+        failed = Event()
+
+        def fill(first):
+            try:
+                for i in range(first, limit, workers):
+                    if stop.is_set() or failed.is_set():
+                        return
+                    points, _ = skin.predict(i)
+                    frames[i] = self._frame(i, points)
+            except Exception:
+                failed.set()
+                raise
+
+        if workers == 1:
+            fill(0)
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="anatomy") as pool:
+                list(pool.map(fill, range(workers)))
         if not stop.is_set():
             self.frames = frames
             if limit == count:
@@ -133,8 +164,8 @@ class Surface:
                                     shape=(size, len(faces)))
 
     def reconstruct(self, spread, delta, points, normals):
-        from .lab_kernel import surface
-        points += spread @ delta
+        from .lab_kernel import blend, surface
+        points += blend(spread, delta)
         self.envelope.apply(points)
         if surface(points, normals, self.faces):
             return
@@ -155,6 +186,10 @@ def prepare(skin, ids, xyz, weights, bones, stop, defer=False):
         return None
     owner = np.repeat(ids, np.diff(skin.atlas["vertex_bounds"][ids]).ravel())
     tissues, tendon, fixed = describe(skin, ids, xyz, weights, bones, skin.shoulders, skin.girdle)
+    from .lab_bone_contact import relieve
+    relieve(skin, tissues, owner, fixed, stop)
+    if stop.is_set():
+        return None
     skin.footprints = Footprints.prepare(skin, tissues)
     graph = lattice(skin, tissues, owner, tendon, fixed)
     if stop.is_set():

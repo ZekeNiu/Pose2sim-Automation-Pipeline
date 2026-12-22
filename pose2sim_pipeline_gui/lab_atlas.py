@@ -37,7 +37,11 @@ def _frame(name, side):
     if (name.startswith("Vertebra") or name.endswith(("rib", "sternum"))
             or name in ("Scapula", "Clavicle", "Xiphoid process", "Atlas (C1)", "Axis (C2)")):
         return "torso"
-    if "of foot" in name or "metatarsal" in name:
+    # The model's toe joint is at the metatarsal heads. The metatarsals
+    # themselves remain part of the foot when the phalanges dorsiflex.
+    if "metatarsal" in name:
+        return "calcn_" + side
+    if "of foot" in name:
         return "toes_" + side
     if name in ("Calcaneus", "Cuboid bone", "Navicular bone") or "cuneiform" in name:
         return "calcn_" + side
@@ -499,6 +503,57 @@ def _knee_anchors(rows, bones, fitted):
     return anchors
 
 
+def _broad_anchors(rows, bones, fitted, patches, atlas, ids, faces, owners):
+    """Transport a broad insertion by local displacement across the fan.
+
+    A single traction point leaves every fibre parallel to the carrier even
+    when the opposite end rotates. Require one connected insertion spanning
+    most of the tissue's principal axis. Distant isolated contacts do not
+    imply a sheet. The original material weights still control sliding.
+    """
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    anchors = {}
+    if not patches:
+        return anchors
+    markers = _binding_markers(atlas)
+    counts = np.diff(atlas["vertex_bounds"][ids]).ravel()
+    pieces = dict(zip(np.cumsum(counts)-counts, ids))
+    for part, carrier, target, anchor in rows:
+        i = pieces[part.start]
+        if i not in patches or carrier == target:
+            continue
+        side = atlas["sides"][i]
+        name = atlas["names_en"][i]
+        origin = markers.get(name+".o"+side)
+        if not origin or _frame(origin[0].removesuffix("."+side), side) != bones[target]:
+            continue
+        for role, bone, pins in patches[i]:
+            if role != "e" or len(pins) < 3 or _frame(bone.removesuffix("."+side), side) != bones[carrier]:
+                continue
+            points = fitted[part]
+            axis = np.linalg.eigh(np.cov(points.T))[1][:, -1]
+            projection = points @ axis
+            core = pins-part.start
+            half = .5*np.ptp(projection)
+            if half <= 0 or np.ptp(projection[core]) <= half:
+                continue
+            lo, hi = np.searchsorted(owners, [i, i+1])
+            triangles = faces[lo:hi]-part.start
+            u, v = triangles.ravel(), np.roll(triangles, 1, axis=1).ravel()
+            graph = csr_matrix((np.ones(len(u), bool), (u, v)), shape=(len(points),)*2)
+            _, components = connected_components(graph, directed=False)
+            count, groups = connected_components(graph[core][:, core], directed=False)
+            connected = components == components[anchor-part.start]
+            for group in range(count):
+                patch = core[groups == group]
+                if connected[patch[0]] and np.ptp(projection[patch]) > half:
+                    anchors[part.start, target] = np.where(connected[:, None], points, fitted[anchor])
+                    break
+    return anchors
+
+
 def _forearm_motion(rows, weights):
     # Translate only the transition. At full humeral weight the entire
     # footprint must rotate with the arm, not about a single tendon point
@@ -582,6 +637,44 @@ class _Girdle:
     turns: tuple = ()
 
     @staticmethod
+    def _spinal_sheet(atlas, local, key, bounds, trees):
+        """Balance a scapular attachment against the thoracic midline.
+
+        A radial falloff from a single marker can drag the medial ends
+        apart when the two scapulae rotate. Use both ends of the sheet
+        in the source atlas, before fitting it to the subject's torso.
+        """
+        from scipy.spatial import cKDTree
+
+        if bounds is None or not key.startswith("scapula_"):
+            return None
+        side = key[-1]
+        # The atlas sagittal plane is z=0. Opposing sheets overlap by a
+        # few millimetres there. They retain their original spine motion.
+        medial = np.maximum(0., local[:, 2] * (1 if side == "r" else -1) - .005)
+        if not np.any(medial == 0.):
+            return None
+        region = np.all((local >= bounds[0] - .004) & (local <= bounds[1] + .004), axis=1)
+        if not region.any() or np.any(medial[region] == 0.):
+            return None
+        if side not in trees:
+            match = np.flatnonzero(atlas["keys"] == "Scapula." + side)
+            if len(match) != 1:
+                return None
+            i = match[0]
+            vertices = atlas["vertices"]
+            blade = vertices[slice(*atlas["vertex_bounds"][i])]
+            faces = atlas["faces"][slice(*atlas["face_bounds"][i])]
+            trees[side] = cKDTree(np.vstack((blade, vertices[faces].mean(axis=1))))
+        # Verify a patch on the labelled bone. Nearby sliding tissue
+        # outside the marked footprint must not become a rigid attachment.
+        core = local[region][trees[side].query(local[region])[0] <= .0035]
+        if len(core) < 3:
+            return None
+        lateral = cKDTree(core).query(local)[0]
+        return _ramp(medial / (medial + lateral))
+
+    @staticmethod
     def _turn(arm, parent):
         """Continuous relative angles and their two Rodrigues operators."""
         from scipy.spatial.transform import Rotation
@@ -638,6 +731,8 @@ class _Girdle:
             return None
         parts = {part.start: (carrier, target) for part, carrier, target, _ in rows}
         contacts = {}
+        bounds = dict(zip(atlas["attachment_keys"], atlas.get("attachment_bounds", ())))
+        blades = {}
         for marker, (parent, point) in _binding_markers(atlas).items():
             if not parent.startswith(("Scapula.", "Clavicle.")):
                 continue
@@ -647,7 +742,7 @@ class _Girdle:
             name = marker.rpartition(".")[0]
             if name == "Pectoralis major muscle":
                 name = "Clavicular head of pectoralis major muscle"
-            contacts[name + "." + parent[-1]] = (key, point)
+            contacts[name + "." + parent[-1]] = (key, point, bounds.get(marker))
         counts = np.diff(atlas["vertex_bounds"][ids]).ravel()
         bindings, anchors, turns, sheets = [], {}, [], []
         rotations = {}
@@ -655,7 +750,7 @@ class _Girdle:
             contact = contacts.get(atlas["keys"][i])
             if contact is None:
                 continue
-            key, point = contact
+            key, point, region = contact
             part = slice(lo, hi)
             local = xyz[part]
             distance = np.linalg.norm(local - point, axis=1)
@@ -679,6 +774,10 @@ class _Girdle:
                 # on the humerus. Never displace their humeral insertions.
                 width = np.clip(np.ptp(distance), .05, .15)
                 influence = 1 - _ramp((distance - distance.min()) / width)
+                if lo not in parts and atlas["regions"][i] == "躯干":
+                    sheet = cls._spinal_sheet(atlas, local, key, region, blades)
+                    if sheet is not None:
+                        influence = sheet
                 if lo in parts and "Latissimus" in atlas["names_en"][i]:
                     # The scapular slip does not carry the broad sheet over
                     # the spine. Keep medial fibres with the rib cage.
@@ -1123,8 +1222,8 @@ class Skin:
     limb_patches: dict | None = None
 
     def predict(self, index, shoulder=True):
-        from .lab_kernel import pose
-        q = self.weights @ self.transforms[index]
+        from .lab_kernel import blend, pose
+        q = blend(self.weights, self.transforms[index])
         points, normals = pose(q, self.neutral, self.directions) or _pose(q, self.neutral, self.directions)
         if shoulder and self.girdle is not None:
             self.girdle.apply(index, self.neutral, points)
@@ -1160,7 +1259,7 @@ class Skin:
         return tuple(groups)
 
 
-def register(tracks, stop, path=ATLAS, *, defer=False):
+def register(tracks, stop, path=ATLAS, *, defer=False, rig=None):
     """Build a disposable skin for one trial. No file is written to the project."""
     from scipy.spatial import cKDTree
     from scipy.sparse import coo_matrix, diags
@@ -1217,10 +1316,14 @@ def register(tracks, stop, path=ATLAS, *, defer=False):
         fitted[idx] += points * w
         directions[idx] += axes * w
     fit.abdominal_wall(atlas["names_en"][ids], np.diff(starts).ravel(), xyz, normal, fitted, directions)
+    if rig is not None:
+        from .lab_foot import register_feet
+        register_feet(rig, tracks, atlas, ids, xyz, fitted, weights, bones, patches)
     directions /= np.maximum(np.linalg.norm(directions, axis=1, keepdims=True), 1e-8)
     transforms = _quaternions(tracks["rig_moves"], bones)
     girdle = _Girdle.prepare(tracks, atlas, ids, xyz, fitted, weights, rows, fitter=fit)
-    anchors = _knee_anchors(rows, bones, fitted)
+    anchors = _broad_anchors(rows, bones, fitted, patches, atlas, ids, faces, owners)
+    anchors.update(_knee_anchors(rows, bones, fitted))
     offsets = _thigh_motion(atlas, ids, bones, weights)
     offsets.update(_forearm_motion(forearm, weights))
     supports = femur_relief(fit, atlas, ids, bones, weights)

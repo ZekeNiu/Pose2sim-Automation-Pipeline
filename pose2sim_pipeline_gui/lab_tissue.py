@@ -409,6 +409,28 @@ class Lattice:
     contact: np.ndarray
 
 
+def _model_extent(skin):
+    bounds = getattr(skin, "tracks", {}).get("rig_bounds")
+    if (bounds is None or bounds.ndim != 3 or bounds.shape[1:] != (2, 3)
+            or not len(bounds) or not np.isfinite(bounds).all() or np.ptp(bounds[..., 1]) <= 0):
+        return skin.neutral
+    return bounds.reshape(-1, 3)
+
+
+def model_scale(skin):
+    return float(np.clip(np.ptp(_model_extent(skin)[:, 1])/1.65, .52, 1.65))
+
+
+def _grid(skin, scale):
+    # Register the sampling grid to the skeleton. Correcting one tendon
+    # should not repartition the control cells of every other tissue.
+    origin = _model_extent(skin).min(axis=0)
+    cells = np.floor((skin.neutral - origin) / (.025 * scale)).astype("i8")
+    # Soft tissue can extend beyond the skeleton. Translate integer labels
+    # only, keeping the partition fixed and all mixed-radix digits positive or zero.
+    return cells - cells.min(axis=0)
+
+
 def lattice(skin, tissues, owner, tendon, fixed):
     """Restrict the predictor to material cells. Prolong *displacements* only."""
     x, faces = skin.neutral, skin.faces
@@ -416,8 +438,8 @@ def lattice(skin, tissues, owner, tendon, fixed):
     adjacency = coo_matrix((np.ones(len(i), "f4"), (i, j)), shape=(len(x),)*2).tocsr()
     adjacency += adjacency.T
     _, component = connected_components(adjacency, directed=False)
-    scale = np.clip(np.ptp(x[:, 1])/1.65, .52, 1.65)
-    grid = np.floor((x-x.min(axis=0)) / (.025 * scale)).astype("i8")
+    scale = model_scale(skin)
+    grid = _grid(skin, scale)
     cell = component.astype("i8")
     for col in grid.T:
         cell = cell * (col.max()+1) + col
