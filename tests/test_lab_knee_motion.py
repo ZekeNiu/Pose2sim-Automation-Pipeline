@@ -5,10 +5,48 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from pose2sim_pipeline_gui.lab_atlas import (
-    ATLAS, _knee_anchors, _ShoulderMotion, _source_bones, _thigh_motion, _thigh_weights,
+    ATLAS, _calf_anchors, _knee_anchors, _ShoulderMotion, _source_bones, _thigh_motion, _thigh_weights,
 )
 from pose2sim_pipeline_gui.lab_bone_atlas import load_bones
 from pose2sim_pipeline_gui.lab_femur import _field, FemurRelief
+
+
+@pytest.mark.parametrize("side", ["r", "l"])
+@pytest.mark.parametrize("name", ["Plantaris muscle", "Medial head of gastrocnemius",
+                                  "Lateral head of gastrocnemius"])
+def test_posterior_origin_uses_fitted_femur_and_free_calf_follows_shin(side, name):
+    with np.load(ATLAS, allow_pickle=False) as archive:
+        atlas = dict(archive)
+    i = list(atlas["keys"]).index(f"{name}.{side}")
+    lo, hi = atlas["vertex_bounds"][i]
+    xyz = atlas["vertices"][lo:hi]
+    faces = atlas["faces"][slice(*atlas["face_bounds"][i])] - lo
+    bones = ["pelvis", "femur_" + side, "tibia_" + side]
+    weights = np.zeros((len(xyz), len(bones)), np.float32)
+    rows = _thigh_weights(atlas, np.array([i]), weights, xyz, bones, _source_bones(atlas))
+    fixed, free = weights[:, 1] == 1., weights[:, 1] == 0.
+    assert fixed.sum() > 2 and free.any()
+    # A constant vector field isolates the static registration from rotation.
+    field = np.zeros((3, 6, 6, 6), np.float32)
+    field[0] = -.003
+    support = FemurRelief(1, np.arange(len(xyz)), np.ones((len(xyz), 1), "f4"),
+                          np.full(3, -1.), .5, field)
+    fitted = xyz.copy()
+    anchors = _calf_anchors(rows, bones, fitted, weights, (support,))
+    np.testing.assert_allclose(fitted[fixed, 0] - xyz[fixed, 0], -.003, atol=1e-7)
+    np.testing.assert_array_equal(fitted[free], xyz[free])
+    motion = _ShoulderMotion.prepare(rows, weights, fitted, faces, anchors=anchors, supports=(support,))
+    transforms = np.tile(np.eye(3, 4), (3, 1, 1))
+    rot = Rotation.from_euler("zy", [131., 15.], degrees=True).as_matrix()
+    center = fitted[fixed].mean(axis=0)
+    transforms[1] = np.column_stack((rot, center - rot @ center))
+    moved = fitted.copy()
+    motion.apply(transforms, moved, np.zeros_like(moved))
+    expected = (fitted[fixed] - center) @ rot.T + center
+    np.testing.assert_allclose(moved[fixed], expected, atol=2e-6)
+    # The field is expressed in femur coordinates. Only its rotated
+    # displacement, never the rotation of the origin, reaches free points.
+    np.testing.assert_allclose(moved[free], fitted[free] - .003 * rot[:, 0], atol=1e-7)
 
 
 @pytest.mark.parametrize("side", ["r", "l"])

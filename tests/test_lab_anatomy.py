@@ -21,9 +21,9 @@ def test_atlas_has_unique_bilateral_identities_and_names(atlas):
     assert atlas["license"] == "CC BY-SA 4.0"
     notice = ATLAS.with_name("NOTICE.md").read_text(encoding="utf-8")
     assert "BodyParts3D" in notice and "Z-Anatomy" in notice and "CC BY-SA 4.0" in notice
-    assert len(set(atlas["keys"])) == len(set(atlas["labels"])) == 686
+    assert len(set(atlas["keys"])) == len(set(atlas["labels"])) == 687
     assert (atlas["kinds"] == "muscle").sum() == 462
-    assert (atlas["kinds"] == "tendon").sum() == 14
+    assert (atlas["kinds"] == "tendon").sum() == 15
     assert (atlas["kinds"] == "bone").sum() == 210
     assert set(atlas["regions"]) == {"躯干", "上肢", "下肢", "头颈"}
     assert set(atlas["layers"]) == {"浅层", "中层", "深层", "骨骼"}
@@ -66,6 +66,20 @@ def test_atlas_meshes_are_finite_partitioned_and_keep_tendon_material(atlas):
             assert tendon.any() and not tendon.all()
     a, b, c = atlas["vertices"][atlas["faces"]].transpose(1, 0, 2)
     assert np.all(np.linalg.norm(np.cross(b - a, c - a), axis=1) > 0)
+
+
+def test_atlas_preserves_parts_with_no_assigned_tendon_faces(atlas):
+    counts = np.add.reduceat(atlas["face_tendon"].astype(int), atlas["face_bounds"][:, 0])
+    muscles = atlas["kinds"] == "muscle"
+    assert np.count_nonzero(muscles & (counts == 0)) == 233
+    assert np.count_nonzero(muscles & (counts > 0)) == 229
+    lookup = dict(zip(atlas["keys"], counts))
+    for side in ("r", "l"):
+        for name in ("Internal abdominal oblique muscle", "External abdominal oblique muscle",
+                     "Transversus abdominis muscle"):
+            assert lookup[f"{name}.{side}"] == 0
+        assert lookup[f"Rectus abdominis muscle.{side}"] > 0
+    assert lookup["Linea alba"] == 338
 
 
 def test_only_the_inconsistent_bundle_is_withheld_and_lengths_are_preserved():

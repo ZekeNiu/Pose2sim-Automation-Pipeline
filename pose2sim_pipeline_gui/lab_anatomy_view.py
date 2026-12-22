@@ -25,9 +25,13 @@ def build_skin(path, stop, source, times, tracks=None):
     elif (not source or model_identity(path) != source or not np.array_equal(tracks["times"], times)
           or ("anatomy_source" in tracks and tuple(tracks["anatomy_source"][1:]) != source)):
         raise ValueError("模型或运动文件有更新，请重新打开报告。")
-    skin = register(tracks, stop)
+    skin = register(tracks, stop, defer=True)
     if skin is None or stop.is_set():
         raise ValueError("当前模型没有匹配的肌肉图层。")
+    if skin.controls is not None:
+        skin.controls.precompute(skin, path, source, stop)
+    if stop.is_set() or model_identity(path) != source:
+        raise ValueError("模型或运动文件有更新，请重新打开报告。")
     from .lab_material import material_coordinates
     from .lab_surface_motion import display_lengths
     colors = MuscleColors(skin, display=display_lengths(skin.tracks, skin.atlas))

@@ -55,6 +55,28 @@ def compile_launcher(payload: Path, version: str) -> None:
     )
 
 
+def compile_geometry() -> Path | None:
+    """Optional x64 CPU acceleration. A source checkout also works without MSVC."""
+    if sys.platform != "win32":
+        return None
+    program = Path(os.environ["ProgramFiles(x86)"])
+    tool = program/"Microsoft Visual Studio/Installer/vswhere.exe"
+    if not tool.is_file():
+        return None
+    versions = subprocess.check_output([tool, "-all", "-prerelease", "-products", "*",
+                                        "-property", "installationPath", "-utf8"], encoding="utf-8")
+    env = next((p for line in versions.splitlines() if line.strip()
+                and (p := Path(line)/"VC/Auxiliary/Build/vcvars64.bat").is_file()), None)
+    if not env:
+        return None
+    # Build the kernel with the static CRT. No compiler or additional DLL
+    # installation is required on the target computer.
+    command = f'call "{env}" >nul && cl.exe /nologo /LD /std:c++17 /EHsc /O2 /MT /fp:precise /utf-8 '
+    command += f'"{HERE / "geometry.cpp"}" /link /OUT:motionlab_geometry.dll'
+    subprocess.run(command, cwd=OUT, check=True, shell=True)
+    return OUT/"motionlab_geometry.dll"
+
+
 def app_files(preview: bool) -> dict[str, Path]:
     gui = ROOT / "pose2sim_pipeline_gui"
     if not (gui / "desktop.py").is_file():
@@ -139,7 +161,13 @@ def main() -> None:
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     write_icon()
     compile_launcher(payload, version)
-    size = manifest(payload, app_files(args.preview))
+    files = app_files(args.preview)
+    geometry = compile_geometry()
+    if geometry:
+        files["pose2sim_pipeline_gui/motionlab_geometry.dll"] = geometry
+    else:
+        print("MSVC not found, using the NumPy geometry kernels.")
+    size = manifest(payload, files)
     subprocess.run(
         [
             compiler(),

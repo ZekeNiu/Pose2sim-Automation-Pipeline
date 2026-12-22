@@ -4,15 +4,14 @@ Run this build-only script with a folder containing the source files and
 an output NPZ path. See NOTICE.md for attribution and transformations.
 """
 
+import argparse
 from collections import defaultdict
 import csv
 import hashlib
 from pathlib import Path
 import struct
-import sys
 import zlib
 
-import fast_simplification
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
@@ -95,7 +94,7 @@ def _geometry(data, start, stop):
     return points, faces, np.broadcast_to(materials, ends.shape)[polygon]
 
 
-def read_source(path):
+def read_source(path, *, unassigned=None):
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != SOURCES[path.name]:
         raise ValueError(f"Unexpected source revision for {path.name}")
@@ -126,6 +125,8 @@ def read_source(path):
     for node, ref in links.items():
         slots = assigned[node]
         if not slots:
+            if unassigned is not None:
+                unassigned.append((path.name, names[node]))
             continue
         name = names[node]
         matrix = transforms[node]
@@ -148,6 +149,7 @@ def simplify(points, faces, tendon, budget):
     # simplification to avoid opening a crack at muscle–tendon boundaries.
     target = min(len(faces), max(80, int(len(faces) * budget)))
     if target < len(faces):
+        import fast_simplification
         vertices, triangles = fast_simplification.simplify(points * 1000, faces, target_count=target)
         vertices /= 1000
         if tendon.any() and not tendon.all():
@@ -194,16 +196,34 @@ def _region(ancestors, name):
     return "躯干"
 
 
-def build(folder, output, scale=1):
+def build(folder, output, scale=1, *, audit=None):
     parts = defaultdict(list)
     with Path(__file__).with_name("names.tsv").open(encoding="utf-8") as file:
         rows = csv.DictReader(file, delimiter="\t")
         labels = {r["name_en"]: (r["name_zh"], r["layer"]) for r in rows}
     total_v = total_f = 0
-    for source in SOURCES:
-        for key, parents, slots, points, faces, mids in read_source(folder / source):
+    extra, records, unassigned, cartilage = [], [], [], []
+    # Append new structures so existing vertex, face and owner IDs stay stable.
+    for source in (*SOURCES, None):
+        items = read_source(folder / source, unassigned=unassigned) if source else extra
+        for key, parents, slots, points, faces, mids in items:
+            if source and key == "Linea alba":
+                if source != "MuscularSystem100.fbx" or slots != ["Ligament.001"]:
+                    raise ValueError("Unexpected source for linea alba")
+                extra.append((key, parents, slots, points, faces, mids))
+                continue
+            if audit is not None:
+                counts = np.bincount(mids, minlength=len(slots))
+                row = dict(source=source or "MuscularSystem100.fbx", node=key, parents=" / ".join(parents),
+                           kind="excluded", key="", vertices=len(points), triangles=len(faces),
+                           materials="|".join(slots), material_faces="|".join(map(str, counts)),
+                           source_tendon=sum(int(n) for s, n in zip(slots, counts) if s == "Tendon"),
+                           display_triangles="", display_tendon="")
+                records.append(row)
             marker = next((s for s in slots if s.startswith(("Origin", "End-"))), None)
             if marker:
+                if audit is not None:
+                    row["kind"] = "attachment"
                 # Keep these as original annotations. Origin/end naming,
                 # laterality and references to composite muscles vary.
                 parts["attachment_keys"].append(key)
@@ -212,8 +232,19 @@ def build(folder, output, scale=1):
                 parts["attachment_centers"].append(points.mean(axis=0))
                 parts["attachment_bounds"].append([points.min(axis=0), points.max(axis=0)])
                 continue
+            if key.startswith("Costal cartilage of ") and slots == ["Cartilage.001"]:
+                # Only a sparse surface reference, without adding a selectable
+                # mesh or changing any existing face or vertex indices.
+                cartilage.append(points)
+                if audit is not None:
+                    row["kind"] = "costal_reference"
+                continue
             if any("Bone" in s for s in slots) and not key.startswith("Sinus of"):
                 kind = "bone"
+            elif key == "Linea alba":
+                # Only this midline aponeurotic structure uses the tendon
+                # display group. Other ligament/fascia nodes stay excluded.
+                kind = "tendon"
             elif "Tendon" in slots and "tarsus." not in key and not key.startswith("Trochlea of"):
                 independent = key.startswith(("Intermediate tendon", "Iliotibial tract"))
                 kind = "tendon" if set(slots) == {"Tendon"} or independent else "muscle"
@@ -233,7 +264,9 @@ def build(folder, output, scale=1):
             budget = 0.081 if kind == "bone" else 0.14
             if name in {"Humerus", "Radius", "Ulna", "Tibia", "Femur", "Hip bone", "Calcaneus", "Fibula"}:
                 budget = 0.25
-            v, f, n, t = simplify(points, faces, tendon, budget * scale)
+            v, f, n, t = simplify(points, faces, tendon, 1 if key == "Linea alba" else budget * scale)
+            if audit is not None:
+                row.update(kind=kind, key=key, display_triangles=len(f), display_tendon=int(t.sum()))
             label, layer = labels[name]
             parts["keys"].append(key)
             parts["names_en"].append(name)
@@ -251,22 +284,40 @@ def build(folder, output, scale=1):
             parts["face_tendon"].append(t)
             total_v += len(v)
             total_f += len(f)
-    if len(set(parts["keys"])) != 686 or set(parts["names_en"]) != set(labels):
+    if len(parts["keys"]) != 687 or len(set(parts["keys"])) != 687 or set(parts["names_en"]) != set(labels):
         raise ValueError("Incomplete or duplicate atlas keys")
     print(len(parts["keys"]), total_v, total_f)
     for name, dtype in (("vertices", "f4"), ("normals", "f4"), ("faces", "i4"), ("face_tendon", "?")):
         parts[name] = np.concatenate(parts[name]).astype(dtype)
     for name in ("vertex_bounds", "face_bounds"):
         parts[name] = np.array(parts[name], np.int32)
+    if len(cartilage) != 20:
+        raise ValueError("Incomplete costal cartilage reference")
+    samples = np.concatenate(cartilage)
+    take = np.unique(np.round(samples / .003), axis=0, return_index=True)[1]
+    parts["costal_reference"] = samples[take].astype("f4")
     np.savez_compressed(
         output,
-        version="Z-Anatomy-Sample/b6da5cd4/1",
+        version="Z-Anatomy-Sample/b6da5cd4/3",
         license="CC BY-SA 4.0",
         source_sha256=list(SOURCES.values()),
         scale=scale,
         **parts,
     )
+    if audit is not None:
+        with Path(audit).open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=records[0], delimiter="\t", lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(records)
+            for source, node in unassigned:
+                writer.writerow(dict(source=source, node=node, kind="no_material"))
 
 
 if __name__ == "__main__":
-    build(Path(sys.argv[1]), Path(sys.argv[2]), float(sys.argv[3]) if len(sys.argv) > 3 else 1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("scale", nargs="?", type=float, default=1)
+    parser.add_argument("--audit", type=Path, help="Write per-node material and inclusion counts as TSV.")
+    args = parser.parse_args()
+    build(args.folder, args.output, args.scale, audit=args.audit)

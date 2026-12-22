@@ -9,9 +9,9 @@
 3. 在仓库根目录运行以下命令。检查新文件后再决定是否替换随程序分发的图谱。
 
 ```powershell
-python -B pose2sim_pipeline_gui/atlas/build_atlas.py outputs/atlas-work outputs/atlas-work/rebuilt.npz
+python -B pose2sim_pipeline_gui/atlas/build_atlas.py outputs/atlas-work outputs/atlas-work/rebuilt.npz --audit outputs/atlas-work/material_audit.tsv
 python -B pose2sim_pipeline_gui/atlas/build_bones.py outputs/atlas-work outputs/atlas-work/bone_atlas.npz
-python -B -m pytest tests/test_lab_anatomy.py tests/test_lab_muscle_colors.py tests/test_lab_bone_atlas.py
+python -B -m pytest tests/test_lab_anatomy.py tests/test_lab_abdominal.py tests/test_lab_muscle_colors.py tests/test_lab_bone_atlas.py
 ```
 
 导出流程先计算 FBX 的世界坐标，再将厘米制的 `(X,Y,Z)` 转成米制的 `(Z,Y,−X) / 100`。前、上、受试者右侧分别对应正 X、Y、Z。镜像变换会同步翻转三角形绕序。每个结构独立简化，保留肌腹与肌腱共用顶点，按原始三角面中心就近转移材质。去除退化、重叠面后按面积加权重算法线。构建时使用独立的 ufbx 读取结果核对 683 件肌肉及其他软组织和 976 件带材质的骨骼及附着结构，逐件原始顶点均值及包围盒差值在 10⁻¹⁵ m 内。
@@ -21,12 +21,25 @@ python -B -m pytest tests/test_lab_anatomy.py tests/test_lab_muscle_colors.py te
 | 字段 | 含义 |
 | --- | --- |
 | `keys`、`source_keys`、`names_en`、`labels` | 唯一键、原始节点名、去侧别英文名、带侧别中文名 |
-| `regions`、`sides`、`layers`、`kinds` | 浏览分类。含 462 个肌肉分件、14 个独立腱或腱膜等分件和 210 个骨骼参考结构 |
-| `vertices`、`normals`、`faces`、`face_tendon` | 168,039 个顶点及法线，332,432 个全局索引三角面及对应腱性材质标记 |
+| `regions`、`sides`、`layers`、`kinds` | 浏览分类。含 462 个肌肉分件、15 个独立腱性结构分件和 210 个骨骼参考结构 |
+| `vertices`、`normals`、`faces`、`face_tendon` | 168,210 个顶点及法线，332,770 个全局索引三角面及对应腱性材质标记 |
 | `source_bounds`、`vertex_bounds`、`face_bounds` | 原始几何最小与最大坐标，简化后的顶点与三角面左闭右开索引区间 |
 | `attachment_keys`、`attachment_bones`、`attachment_roles`、`attachment_centers`、`attachment_bounds` | 原始的 703 条附着注记，依次记录名称、父节点、材质、区域顶点均值和包围盒 |
+| `costal_reference` | 双侧肋软骨表面的 8,106 个参考点，仅用于腹壁配准 |
 
 分件可能对应整块肌肉、某一头、某一部分或成组小肌肉。分层索引用于按主要覆盖关系浏览，同一结构的不同部分可能位于不同深度。分层参考[背部](https://teachmeanatomy.info/back/muscles/intrinsic/)、[前臂前部](https://teachmeanatomy.info/upper-limb/muscles/anterior-forearm/)、[前臂后部](https://teachmeanatomy.info/upper-limb/muscles/posterior-forearm/)和[小腿后部](https://teachmeanatomy.info/lower-limb/muscles/leg/posterior%20-compartment/)的解剖关系。
+
+### 材质清单与腹白线
+
+`--audit` 输出逐节点 TSV。按 `source` 和 `node` 定位节点，`materials` 与 `material_faces` 中的各项由竖线分隔，按原始槽位一一对应，保留零计数和同名槽。`source_tendon` 统计实际分配给 `Tendon` 的原始三角面，`display_tendon` 统计最终腱色面。未进入显示网格的节点在显示列留空。原始肌肉模型的 683 个带材质节点中，477 个进入图谱。骨骼模型的 976 个带材质节点中，210 个作为骨骼参考，703 个保留为附着注记，20 个作为肋软骨参考。两份文件其余 249 个带材质节点标为 `excluded`，另列出 979 个无材质节点。
+
+462 个肌肉分件中，229 个具有原始腱性面，233 个没有。简化后这一划分逐件不变。15 个独立腱性结构中，12 个有原始腱性面。左右二腹肌中间腱和腹白线均使用原始 `Ligament.001` 材质，按结构身份归入腱色组。其余韧带、筋膜、滑囊和腱鞘等没有随白线一并加入。清单描述图谱材质，不能据此判断人体是否具有相应肌腱。
+
+第 2 版图谱将 `Linea alba` 追加到末尾，原 686 个分件的索引、几何和材质均保持不变。白线保留原始 171 个顶点和 338 个三角面。[腹壁配准](../lab_abdominal.py)沿高度每 2 mm 取源网格横断面，对齐腹直肌内缘。为适应两侧表面在扭转时的相对滑动，单侧目标重叠量及横向修正上限均为 2.45 mm。圆头沿用邻近截面的修正量。使用左右各 24 个局部顶点做加权仿射拟合，逐帧由两侧腹直肌最终表面更新白线和法线。隐藏肌腹时仍使用同一套配准。白线可单选，跟随肌腱开关，不参与肌肉长度、速度或力的计算。
+
+第 3 版图谱从骨骼模型的 20 件肋软骨提取参考点。按 3 mm 的空间网格合并同格样本，保留每格首个原始顶点，既有 687 件网格、材料和 703 条注记逐字节不变。腹壁的中立位配准比较参考胸廓与当前模型独立胸廓的前缘，根据局部轮廓差向前或向后调整。腹内斜肌的肋缘按同侧附着邻域及当前肋骨点云调整，位移平滑传递至相邻层。腹外斜肌向两侧逐渐过渡至胸廓外轮廓，以覆盖下肋。腹直肌下端依据同侧髋骨附近的腱性面固定至骨盆。缺少独立胸廓或肋软骨参考时保留原有躯干与骨盆混合配准。点云近邻无法验证具体肋骨编号或受试者真实附着边界。
+
+按上述环境和默认参数重建的 `anatomy_atlas.npz` SHA-256 为 `41e9bcff74aa814b80aec3b6dc0ddbae08417823a92caf5a14044ecddca2c1fc`，TSV 为 `be60c8fc75636298e6cf4ab014a97b5893dccd7078a22ee2fb41c8d373d42296`。两次重建结果逐字节一致。图谱署名与改作说明见 [NOTICE.md](NOTICE.md)。
 
 ### 名称与位置的交叉核对
 
@@ -34,6 +47,7 @@ python -B -m pytest tests/test_lab_anatomy.py tests/test_lab_muscle_colors.py te
 - 斜方肌的源名称按图谱方向定义。标为 `Ascending` 的结构连接锁骨和枕骨，质心高约 1.479 m，`Transverse` 高约 1.413 m，`Descending` 高约 1.313 m。中文标签分别采用上、中、下束。
 - `Iliotibial tract` 具有多个材质槽，按其髂胫束身份归入腱性结构。腹外斜肌及腹内斜肌模型虽然含 `Tendon` 材质槽，但当前 FBX 未在这些结构上指派该材质的面。导出时保留这一差异。
 - 部分标注名称的侧别与父骨冲突。例如 `Serratus anterior muscle.e1l` 的父级为 `Second rib.r`。另有部分附着位于肋软骨等独立参考骨集合之外。配准时按父骨、侧别、所选结构及距离共同验证，不直接把图谱标注写入 OpenSim。
+- `Rectus abdominis muscle.ol` 的父级标为右侧第 5 肋软骨，坐标与同名右侧标记镜像一致。仅在镜像误差小于 0.1 mm 时按左侧解析，保留原始标注。纵跨整块腹直肌的 `.el`、`.er` 标记只描述长条区域，其质心不作为固定点。
 
 ## 路径和数值核验
 

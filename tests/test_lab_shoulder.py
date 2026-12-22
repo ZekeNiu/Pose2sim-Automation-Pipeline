@@ -33,7 +33,7 @@ def _apply(pose, point):
     return pose @ np.append(point, 1.)
 
 
-def test_closure_symmetric_continuous_and_saturated():
+def test_closure_symmetric_continuous_and_active_above_120_degrees():
     tracks = _trial(np.arange(-45., 181.))
     rest = shoulder_neutral(tracks)
     original = tracks["rig_moves"].copy()
@@ -55,7 +55,8 @@ def test_closure_symmetric_continuous_and_saturated():
             matrix = motion[group][:, :, :3]
             np.testing.assert_allclose(np.linalg.det(matrix), 1., atol=1.e-12)
             np.testing.assert_allclose(matrix[:46] - np.eye(3), 0., atol=1.e-12)
-            np.testing.assert_allclose(matrix[165:] - matrix[-1], 0., atol=1.e-12)
+            assert np.linalg.norm(matrix[165] - matrix[195]) > .01
+            assert np.linalg.norm(matrix[195] - matrix[-1]) > .001
             assert np.max(np.abs(np.diff(matrix, axis=0))) < .02
             assert np.max(np.abs(matrix[-1] - np.eye(3))) > .1
     for key in ("scapula_", "clavicle_"):

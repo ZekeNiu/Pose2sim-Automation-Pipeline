@@ -20,6 +20,7 @@ from . import paths
 
 _MAX = 64 * 1024 * 1024
 _MAGIC = b"MotionLab-anatomy-1\0"
+CONTROL_MAGIC = b"MotionLab-controls-1\0"
 _PUBLISH = Lock()
 _FAILURES = (OSError, ValueError, TypeError, EOFError, MemoryError, OverflowError, BadZipFile,
              ET.ParseError, RuntimeError, KeyError, IndexError, AttributeError)
@@ -148,7 +149,8 @@ class Cache:
                     header = stream.read(len(self.key))
                 if header == self.key:
                     return slot
-                if header.startswith(_MAGIC):
+                if any(self.key.startswith(tag) and header.startswith(tag)
+                       for tag in (_MAGIC, CONTROL_MAGIC)):
                     candidates.append((slot.stat().st_mtime_ns, slot))
         return min(candidates)[1] if candidates else None
 

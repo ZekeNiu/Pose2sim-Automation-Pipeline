@@ -5,7 +5,7 @@ shares the same neutral registration and poses as the shoulder bone layer.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 from zipfile import BadZipFile
@@ -52,7 +52,11 @@ def _candidates(name, region, side):
     """Restrict skinning to the anatomical chain, especially at the flank, groin and wrists."""
     n = name.lower()
     if region == "头颈":
-        return {"head", "torso"}
+        # No independent face, eye or jaw coordinates in this rig.
+        if re.search("capitis|colli|scalenus|sternocleidomastoid|platysma|hyoid|"
+                     "pharyn|digastric|thyroid|arytenoid|laryn", n):
+            return {"head", "torso"}
+        return {"head"}
     spine = {"torso", "pelvis", *(f"lumbar{i}" for i in range(1, 6))}
     if region == "躯干":
         if "capitis" in n or "trapezius" in n or "colli" in n:
@@ -62,6 +66,9 @@ def _candidates(name, region, side):
         return spine
     if region == "上肢":
         group = {"humerus", "ulna", "radius", "hand"}
+        if re.search("of hand|interossei|lumbrical|opponens|(?:abductor|flexor) pollicis brevis|"
+                     "abductor digiti minimi|flexor digiti minimi|palmaris brevis|adductor pollicis", n):
+            return {"hand_" + side}
         if re.search("deltoid|scapular|spinatus|teres (major|minor)|coracobrachialis", n):
             return {"torso", "humerus_" + side}
         if "brachii" in n:
@@ -111,6 +118,16 @@ def _binding_markers(atlas):
                 continue
             k = k[:-1] + side
         positions[k] = bone, p
+    # In the source atlas the left rectus origin references the right
+    # cartilage. Only resolve this if both coordinates also agree by
+    # reflection. Leave the raw annotations untouched.
+    left = "Rectus abdominis muscle.ol"
+    right = positions.get("Rectus abdominis muscle.or")
+    if right is not None and left not in positions and right[0] == "Costal cartilage of fifth rib.r":
+        for i in np.flatnonzero(np.asarray(atlas["attachment_keys"]) == left):
+            point = atlas["attachment_centers"][i]
+            if parents[i] == right[0] and np.linalg.norm(point - right[1] * [1., 1., -1.]) < .0001:
+                positions[left] = "Costal cartilage of fifth rib.l", point
     # In this symmetric display atlas a few paired origins/insertions
     # have a marker on just one side. Reflect only for the display skin.
     for key, (bone, point) in tuple(positions.items()):
@@ -418,6 +435,38 @@ def _thigh_motion(atlas, ids, bones, weights):
     return offsets
 
 
+def _calf_anchors(rows, bones, fitted, weights, supports):
+    """Fit the posterior calf origins before measuring rest lengths.
+
+    A single traction point carries translation but leaves the rest of an
+    origin rotating with the shin. Use each fitted point as its own anchor
+    at the femoral end. The free part can still wrap around the condyles.
+    """
+    anchors = {}
+    rest = np.broadcast_to(np.eye(3, 4, dtype="f4"), (len(bones), 3, 4))
+    for support in supports:
+        # The support lists only tissues routed over this femur. Short
+        # local structures outside that list retain their individual paths.
+        target = support.bone
+        blend = np.zeros_like(support.movable)
+        for part, carrier, bone, anchor in rows:
+            if bone != target or not bones[carrier].startswith("tibia_"):
+                continue
+            lo, hi = np.searchsorted(support.indices, [part.start, part.stop])
+            if hi - lo != part.stop - part.start:
+                continue
+            blend[lo:hi, 0] = weights[part, target]
+            anchors[part.start, target] = (part, anchor, blend[lo:hi])
+        if not blend.any():
+            continue
+        # Apply the static part once. Re-applying the field every frame
+        # would displace the newly registered footprint relative to bone.
+        replace(support, movable=blend).apply(rest, fitted)
+        support.movable *= 1 - blend
+    return {key: fitted[anchor] + (fitted[part] - fitted[anchor]) * _ramp((w - .25) / .75)
+            for key, (part, anchor, w) in anchors.items()}
+
+
 def _knee_anchors(rows, bones, fitted):
     """Keep the distal footprint oriented with the shin in deep flexion.
 
@@ -448,6 +497,17 @@ def _knee_anchors(rows, bones, fitted):
             span = max(.1 * np.ptp(points[:, 1]), 1e-6)
             anchors[start, tibia] = end + delta * (1 - _ramp(delta[:, 1:2] / span))
     return anchors
+
+
+def _forearm_motion(rows, weights):
+    # Translate only the transition. At full humeral weight the entire
+    # footprint must rotate with the arm, not about a single tendon point
+    # in the pronating radius frame. Retain the distal carrier unchanged.
+    offsets = {}
+    for part, _, target, _ in rows:
+        weight = weights[part, target]
+        offsets[part.start, target] = weight * (1-weight)
+    return offsets
 
 
 def _forearm_weights(atlas, ids, weights, xyz, bones, src):
@@ -715,13 +775,15 @@ class _ShoulderMotion:
                                shape=(len(vertices), len(triangles)))
         return cls(tuple(bindings), vertices, np.ascontiguousarray(triangles.T, dtype=np.intp), incidence, supports)
 
-    def apply(self, moves, points, normals):
+    def apply(self, moves, points, normals, *, rebuild=True):
         for part, carrier, target, anchor, influence in self.bindings:
             delta = moves[target] - moves[carrier]
             shift = delta @ anchor if anchor.ndim == 1 else anchor @ delta.T
             points[part] += influence * shift
         for support in self.supports:
             support.apply(moves, points)
+        if not rebuild:
+            return
         # Gather one scalar component at a time to avoid a large strided
         # (faces, 3, 3) temporary for the triangle cross products.
         def edges(column):
@@ -858,6 +920,7 @@ class _NeutralFit:
         self.source = {**src, "torso": _rib_cage(atlas)}
         self.bounds = dict(zip(tracks["rig_names"], tracks["rig_bounds"]))
         self.chest = tracks.get("rig_chest", ())
+        self.atlas = atlas
         self.parents = {atlas["keys"][i]: _frame(atlas["names_en"][i], atlas["sides"][i])
                         for i in np.flatnonzero(atlas["kinds"] == "bone")}
         for parent in atlas["attachment_bones"]:
@@ -898,10 +961,12 @@ class _NeutralFit:
         return mapped.reshape(xyz.shape)
 
     def abdominal_wall(self, names, counts, xyz, normal, fitted, directions):
+        from .lab_abdominal import costal_fit
+
         # A broad sheet spans the iliac crest and the costal margin. Its
         # neutral outline cannot be set by the nearest individual vertebra.
         wall = np.isin(names, ("Rectus abdominis muscle", "External abdominal oblique muscle",
-                               "Internal abdominal oblique muscle", "Transversus abdominis muscle"))
+                               "Internal abdominal oblique muscle", "Transversus abdominis muscle", "Linea alba"))
         idx = np.flatnonzero(np.repeat(wall, counts))
         if not len(idx):
             return
@@ -911,7 +976,9 @@ class _NeutralFit:
         t = _ramp((xyz[idx, 1:2] - lo) / (hi - lo))
         p, v = self.segment("pelvis", xyz[idx], normal[idx])
         q, u = self.segment("torso", xyz[idx], normal[idx])
-        fitted[idx] = p + t * (q - p)
+        wall_fit = costal_fit(self.atlas, self.tracks.get("rig_ribs"), self.fits.get("torso"),
+                              np.repeat(names, counts)[idx], xyz[idx], p, t, q)
+        fitted[idx] = p + t * (q - p) if wall_fit is None else wall_fit
         directions[idx] = v + t * (u - v)
 
 
@@ -1049,13 +1116,33 @@ class Skin:
     tendon: np.ndarray
     shoulders: _ShoulderMotion | None = None
     girdle: _Girdle | None = None
+    upper: object | None = None
+    abdominal: object | None = None
+    controls: object | None = None
+    footprints: object | None = None
+    limb_patches: dict | None = None
 
-    def pose(self, index, shoulder=True):
-        points, normals = _pose(self.weights @ self.transforms[index], self.neutral, self.directions)
+    def predict(self, index, shoulder=True):
+        from .lab_kernel import pose
+        q = self.weights @ self.transforms[index]
+        points, normals = pose(q, self.neutral, self.directions) or _pose(q, self.neutral, self.directions)
         if shoulder and self.girdle is not None:
             self.girdle.apply(index, self.neutral, points)
         if self.shoulders is not None:
-            self.shoulders.apply(self.tracks["rig_moves"][index], points, normals)
+            self.shoulders.apply(self.tracks["rig_moves"][index], points, normals,
+                                 rebuild=self.controls is None)
+        if shoulder and self.upper is not None:
+            self.upper.apply(index, points, normals)
+        if self.footprints is not None:
+            self.footprints.apply(self.tracks["rig_moves"][index], points)
+        return points, normals
+
+    def pose(self, index, shoulder=True):
+        points, normals = self.predict(index, shoulder)
+        if self.controls is not None:
+            self.controls.apply(self, index, points, normals, shoulder)
+        if self.abdominal is not None:
+            self.abdominal.apply(points, normals)
         return points, normals
 
     def indices(self, keys, bellies, tendons, focus=""):
@@ -1073,7 +1160,7 @@ class Skin:
         return tuple(groups)
 
 
-def register(tracks, stop, path=ATLAS):
+def register(tracks, stop, path=ATLAS, *, defer=False):
     """Build a disposable skin for one trial. No file is written to the project."""
     from scipy.spatial import cKDTree
     from scipy.sparse import coo_matrix, diags
@@ -1114,10 +1201,13 @@ def register(tracks, stop, path=ATLAS):
         weights = .55 * weights + .45 * (adj @ weights)
     rows = _attachment_weights(atlas, ids, weights, xyz, bones, allowed, shared_insertions=True)
     rows.extend(_thigh_weights(atlas, ids, weights, xyz, bones, src))
-    rows.extend(_forearm_weights(atlas, ids, weights, xyz, bones, src))
+    forearm = _forearm_weights(atlas, ids, weights, xyz, bones, src)
+    rows.extend(forearm)
     fitted = np.zeros_like(xyz)
     directions = np.zeros_like(normal)
     fit = _NeutralFit(tracks, atlas, src)
+    from .lab_tissue import limb_patches
+    patches = limb_patches(atlas, ids, xyz, weights, bones) if fit.shared else {}
     for j, body in enumerate(bones):
         idx = np.flatnonzero(weights[:, j])
         if not len(idx):
@@ -1132,7 +1222,15 @@ def register(tracks, stop, path=ATLAS):
     girdle = _Girdle.prepare(tracks, atlas, ids, xyz, fitted, weights, rows, fitter=fit)
     anchors = _knee_anchors(rows, bones, fitted)
     offsets = _thigh_motion(atlas, ids, bones, weights)
+    offsets.update(_forearm_motion(forearm, weights))
     supports = femur_relief(fit, atlas, ids, bones, weights)
+    anchors.update(_calf_anchors(rows, bones, fitted, weights, supports))
+    binding = weights.copy()
     shoulders = _ShoulderMotion.prepare(rows, weights, fitted, faces, girdle, anchors, offsets, supports)
-    return Skin(atlas, tracks, _operators(weights), transforms, directions, fitted, owners, faces,
-                atlas["face_tendon"][face_ids], shoulders, girdle)
+    skin = Skin(atlas, tracks, _operators(weights), transforms, directions, fitted, owners, faces,
+                atlas["face_tendon"][face_ids], shoulders, girdle, limb_patches=patches)
+    from . import lab_abdominal, lab_upper_routes, lab_deform
+    skin.abdominal = lab_abdominal.prepare(skin)
+    skin.upper = lab_upper_routes.prepare(skin, stop)
+    skin.controls = lab_deform.prepare(skin, ids, xyz, binding, bones, stop, defer)
+    return None if stop.is_set() else skin

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+import time
 
 import toml
 
@@ -45,6 +46,21 @@ def fresh(name: str) -> ProjectWorkspace:
     return w
 
 
+def _publish_project(staged: Path, target: Path) -> None:
+    """A newly copied directory can briefly be locked on Windows."""
+    delays = (.05, .1, .2, .4, .8)
+    for attempt in range(len(delays) + 1):
+        if target.exists():
+            raise FileExistsError(f"已存在同名项目，请换一个名称。\n{target.name}")
+        try:
+            staged.rename(target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
 def copy_project(name: str, source: Path, *, demo: bool = False) -> ProjectWorkspace:
     w = fresh(name)
     if source.resolve() in w.project_dir.resolve().parents:
@@ -70,7 +86,7 @@ def copy_project(name: str, source: Path, *, demo: bool = False) -> ProjectWorks
                 config["pose"]["parallel_workers_pose"] = 1
                 config["kinematics"]["parallel_workers_kinematics"] = 1
             path.write_text(toml.dumps(config), encoding="utf-8")
-        new.rename(w.project_dir)
+        _publish_project(new, w.project_dir)
     return w
 
 
@@ -104,7 +120,7 @@ def new_trial(src: ProjectWorkspace, name: str, reuse: bool) -> ProjectWorkspace
                 cfg["calibration"]["calibration_type"] = "convert"
                 cfg["calibration"].setdefault("convert", {})["convert_from"] = "anipose"
             (folder / "Config.toml").write_text(toml.dumps(cfg), encoding="utf-8")
-        folder.rename(out.project_dir)
+        _publish_project(folder, out.project_dir)
     return out
 
 

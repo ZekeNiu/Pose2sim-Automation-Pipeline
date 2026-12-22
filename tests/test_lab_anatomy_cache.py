@@ -11,6 +11,19 @@ import pytest
 from pose2sim_pipeline_gui import lab_anatomy, lab_anatomy_cache as cache, lab_replay as replay, paths
 
 
+def test_control_cache_replaces_old_trial_but_preserves_unrelated_file(tmp_path):
+    entries = [cache.Cache(tmp_path, cache.CONTROL_MAGIC + bytes([i])*32) for i in range(4)]
+    for i, entry in enumerate(entries[:3]):
+        entry.write({"delta": np.full((2, 3, 3), i, "i2")})
+        assert (entry.read()["delta"] == i).all()
+    assert sum(entry.read() is not None for entry in entries) == 2
+    unrelated = entries[0].slots[0]
+    unrelated.write_bytes(b"unrelated")
+    entries[3].write({"delta": np.zeros((1, 1, 3), "i2")})
+    assert entries[3].read() is not None
+    assert unrelated.read_bytes() == b"unrelated"
+
+
 @pytest.fixture
 def trial(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"

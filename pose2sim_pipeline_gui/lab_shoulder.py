@@ -109,16 +109,30 @@ def _rotate_girdle(phase, gh, ac, sc):
     return scap, clav
 
 
-def _phase(torso, arm, mirror):
-    # Reject axial rotation, trunk lean and contralateral movement as
-    # drivers. Posterior extension alone is not an overhead elevation.
-    down = -(torso[:, :, :3].transpose(0, 2, 1) @ arm[:, :, 1:2])[..., 0] * mirror
+def _phase(torso, arm, mirror, clavicle):
+    # Measure the arm in its own thorax, mirroring left into right.
+    relative = torso[:, :, :3].transpose(0, 2, 1) @ arm[:, :, :3]
+    relative = relative * mirror[:, None] * mirror[None, :]
+    down = -relative[:, :, 1]
     elevation = np.arctan2(np.hypot(down[:, 0], down[:, 2]), -down[:, 1])
-    t = np.clip(np.rad2deg(elevation) / 120., 0., 1.)
+    # Reserve some of the closed AC trajectory for the final overhead
+    # sector. A hard stop at 120 degrees left all remaining excursion to
+    # the humerus. Ease into the upper limit only at full elevation.
+    t = elevation / np.pi
     anterior = np.hypot(np.maximum(down[:, 0], 0), np.maximum(down[:, 2], 0))
     plane = anterior / np.maximum(np.hypot(down[:, 0], down[:, 2]), 1e-9)
-    t *= plane + (1 - plane) * np.clip((t - .5) * 4., 0., 1.)
-    return t * t * (3 - 2 * t)
+    t *= plane + (1 - plane) * np.clip((t - 1/3) * 6., 0., 1.)
+    t += .4 * t * (1 - t)
+    t = t * t * (3 - 2 * t)
+    # Bound the display prior within the same tested AC closure trajectory.
+    # The fitted SC->AC ray distinguishes forward from lateral elevation.
+    lateral = _unit((clavicle * mirror)[[0, 2]])
+    forward = lateral[::-1] * [1., -1.]
+    plane_bias = down[:, [0, 2]] @ (lateral - forward) / np.sqrt(2.)
+    # Sine of twist around the neutral shaft after removing swing. Twist
+    # becomes indeterminate at full elevation, so taper it beforehand.
+    twist = (relative[:, 0, 2] - relative[:, 2, 0]) / np.maximum(1 + relative[:, 1, 1], .25)
+    return t + t * (1 - t) * (.16 * plane_bias + .10 * twist)
 
 
 @lru_cache(maxsize=1)
@@ -189,7 +203,7 @@ def shoulder_motion(tracks, atlas=None):
                 quality[side]["rib_clearance_m"] = gap
                 if gap < .001:
                     continue
-            phase = _phase(torso, arm, m)
+            phase = _phase(torso, arm, m, ac - sc)
             scap, clav = _rotate_girdle(phase, gh * m, ac * m, sc * m)
             scap = scap * m[:, None] * m[None, :]
             clav = clav * m[:, None] * m[None, :]

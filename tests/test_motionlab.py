@@ -26,6 +26,34 @@ def isolated(tmp_path, monkeypatch):
     return root
 
 
+@pytest.mark.parametrize("outcome", ["released", "occupied", "persistent"])
+def test_project_publication_handles_windows_lock(tmp_path, monkeypatch, outcome):
+    staged, target = tmp_path / "trial", tmp_path / "MotionLab_Demo"
+    staged.mkdir()
+    (staged / "input.txt").write_text("original")
+    rename = type(staged).rename
+    calls = []
+
+    def locked(path, destination):
+        calls.append(path)
+        if len(calls) == 1 or outcome == "persistent":
+            exc = PermissionError("locked")
+            exc.winerror = 5
+            raise exc
+        return rename(path, destination)
+
+    monkeypatch.setattr(type(staged), "rename", locked)
+    monkeypatch.setattr(lab_projects.time, "sleep", lambda _: target.mkdir() if outcome == "occupied" else None)
+    if outcome == "released":
+        lab_projects._publish_project(staged, target)
+        assert (target / "input.txt").read_text() == "original" and len(calls) == 2
+    else:
+        with pytest.raises(FileExistsError if outcome == "occupied" else PermissionError):
+            lab_projects._publish_project(staged, target)
+        assert (staged / "input.txt").read_text() == "original"
+        assert len(calls) == (1 if outcome == "occupied" else 6)
+
+
 def test_import_all_or_none(isolated, tmp_path, monkeypatch):
     def normalize(src, target):
         target.write_bytes(src.read_bytes())
