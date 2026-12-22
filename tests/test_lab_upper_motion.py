@@ -1,4 +1,4 @@
-"""A broad deltoid origin must stay on the scapula over the full ridge."""
+"""Display-only shoulder and posterior sheet constraints."""
 
 import numpy as np
 import pytest
@@ -11,19 +11,52 @@ from pose2sim_pipeline_gui.lab_atlas import (
 from pose2sim_pipeline_gui.lab_shoulder import shoulder_motion
 
 
+def test_deltoid_arc_keeps_radius_and_crosses_half_turn_continuously():
+    # Check the correction in a moving arm frame, including a crossing of
+    # the +/-180 degree quaternion branch and a stationary first pose.
+    angles = np.array([0., 90., 179., 180., 181.])
+    arm = Rotation.from_euler("y", angles * .3, degrees=True).as_matrix()
+    parent = arm @ Rotation.from_euler("z", angles, degrees=True).as_matrix()
+    turn = _Girdle._turn(arm, parent)
+    radius = np.tile([.05, 0., 0.], (3, 1))
+    w = np.array([[0.], [.5], [1.]])
+    girdle = _Girdle({}, (), {}, ((slice(None), radius, w, turn),))
+    for i, angle in enumerate(angles):
+        points = (1 - w) * (radius @ arm[i].T) + w * (radius @ parent[i].T)
+        girdle.apply(i, radius, points)
+        expected = Rotation.from_euler("z", w[:, 0] * angle, degrees=True).apply(radius)
+        np.testing.assert_allclose(points, expected @ arm[i].T, atol=1.e-7)
+
+
+def test_back_relief_is_local_bounded_and_preserves_attachments():
+    ribs = np.array([[x, y, z] for x in (-.1, .1) for y in (1., 1.3) for z in (-.1, .1)])
+    original = np.array([[-.093, 1.1, 0.], [-.135, 1.1, 0.], [-.097, 1.1, 0.]])
+    points = original.copy()
+    sheets = [(slice(None), np.array([1., 1., 0.]))]
+    for missing in (None, np.zeros((5, 3))):
+        _Girdle._back_relief(missing, points, sheets)
+        np.testing.assert_array_equal(points, original)
+    _Girdle._back_relief(ribs, points, sheets)
+    assert 0. < original[0, 0] - points[0, 0] <= .007
+    np.testing.assert_array_equal(points[1:], original[1:])
+    np.testing.assert_array_equal(points[:, 1:], original[:, 1:])
+
+
 @pytest.mark.parametrize("side", ("r", "l"))
-def test_deltoid_origin_is_a_patch_not_a_point(side):
+@pytest.mark.parametrize("head,parent", (("Scapular spinal", "Scapula"), ("Acromial", "Scapula"),
+                                         ("Clavicular", "Clavicle")))
+def test_deltoid_origin_is_a_patch_not_a_point(side, head, parent):
     with np.load(ATLAS, allow_pickle=False) as archive:
         atlas = dict(archive)
-    key = "Scapular spinal part of deltoid muscle." + side
+    key = head + " part of deltoid muscle." + side
     i = list(atlas["keys"]).index(key)
-    j = list(atlas["keys"]).index("Scapula." + side)
+    j = list(atlas["keys"]).index(parent + "." + side)
     first, last = atlas["vertex_bounds"][i]
     xyz = atlas["vertices"][first:last]
     faces = atlas["faces"][slice(*atlas["face_bounds"][i])] - first
-    scapula = atlas["vertices"][slice(*atlas["vertex_bounds"][j])]
-    near = cKDTree(scapula).query(xyz)[0] <= .005
-    assert near.sum() > 30
+    surface = atlas["vertices"][slice(*atlas["vertex_bounds"][j])]
+    near = cKDTree(surface).query(xyz)[0] <= .005
+    assert near.sum() > (30 if head == "Scapular spinal" else 10)
     bones = ["torso", "humerus_" + side]
     weights = np.zeros((len(xyz), 2), np.float32)
     weights[:, 0] = 1.
@@ -45,7 +78,7 @@ def test_deltoid_origin_is_a_patch_not_a_point(side):
     patch = _ShoulderMotion.prepare(rows, weights, fitted, faces, girdle)
     motion, quality = shoulder_motion(tracks)
     assert quality[side]["usable"]
-    expected = motion["scapula_" + side][0]
+    expected = motion[parent.lower() + "_" + side][0]
     arm = fitted @ rot.T + moves[0, 1, :, 3]
     for enabled in (True, False):
         posed = arm.copy()

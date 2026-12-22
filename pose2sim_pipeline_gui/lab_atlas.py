@@ -193,7 +193,12 @@ def _shoulder_weights(atlas, names, starts, weights, xyz, bones, allowed):
                         continue
                     surface = atlas["vertices"][slice(*atlas["vertex_bounds"][match[0]])]
                     near = cKDTree(surface).query(p)[0] <= .005
-                    depth = (p - p[anchor]) @ (end - p[anchor])
+                    direction = end - p[anchor]
+                    if "Scapular spinal" in name:
+                        # Across the broad posterior head, grade the weights
+                        # halfway between the fibre line and the arm shaft.
+                        direction = direction - np.linalg.norm(direction) * axis
+                    depth = (p - p[anchor]) @ direction
                     ridge = max(0., depth[near].max(initial=0.))
                     span = .92 * depth.max() - ridge
                     depth -= ridge
@@ -204,6 +209,14 @@ def _shoulder_weights(atlas, names, starts, weights, xyz, bones, allowed):
                     continue
                 t = np.clip(depth / span, 0., 1.)
                 influence = (1 - t)**2 * (1 + 2*t)
+                if "Clavicular part of deltoid" in name:
+                    # The clavicular fibres descend across the anterior
+                    # humerus. Keep the belly on the arm past the head.
+                    influence = influence**3
+                elif "Scapular spinal part of deltoid" in name:
+                    # The posterior insertion extends along the lateral
+                    # shaft. Avoid drawing this band through the humerus.
+                    influence = influence**1.4
             else:
                 # Chest, latissimus and cuff. Some atlas markers describe the
                 # scapular slip, not the humeral insertion. Use the centre of
@@ -360,6 +373,51 @@ def _thigh_weights(atlas, ids, weights, xyz, bones, src):
     return rows
 
 
+def _thigh_motion(atlas, ids, bones, weights):
+    """Split rotation and attachment translation after the neutral fit.
+
+    All profiles preserve the two rigid endpoints. Only a partial weight
+    changes. A rotating midsection follows the arc of a flexing joint,
+    while the remaining translation keeps the belly close to its carrier.
+    """
+    offsets = {}
+    counts = np.diff(atlas["vertex_bounds"][ids]).ravel()
+    pelvis = bones.index("pelvis")
+    for i, lo, count in zip(ids, np.cumsum(counts) - counts, counts):
+        side = atlas["sides"][i]
+        if side not in ("r", "l") or atlas["regions"][i] != "下肢" or "tibia_" + side not in bones:
+            continue
+        name = atlas["names_en"][i].lower()
+        femur, tibia = bones.index("femur_" + side), bones.index("tibia_" + side)
+        w = weights[lo:lo + count]
+        if "iliotibial" in name:
+            # The outer sheet needs rotation at both ends of the transition.
+            offsets[lo, tibia] = w[:, tibia] ** 1.5
+        elif re.search("biceps femoris|semimembranosus|semitendinosus", name):
+            p = w[:, pelvis]
+            offsets[lo, pelvis] = p - .6 * p * (1 - p)
+            # Delay biceps femoris rotation toward the shin. Applying the
+            # same profile medially would push semimembranosus into the tibia.
+            if "biceps femoris" in name:
+                distal = w[:, tibia] ** 2
+                w[:, femur] += w[:, tibia] - distal
+                w[:, tibia] = distal
+        elif "tensor fasciae" in name:
+            p = w[:, pelvis]
+            shift = .8 * p * (1 - p)
+            w[:, femur] += shift
+            w[:, pelvis] -= shift
+        elif "gluteus maximus" in name:
+            # Bring intermediate weights closer together without moving
+            # either the sacral or trochanteric attachment zones.
+            p = w[:, pelvis]
+            middle = np.maximum(p - .1, 0) * np.maximum(.85 - p, 0)
+            shift = .85 * middle * (.5 - p)
+            w[:, pelvis] += shift
+            w[:, femur] -= shift
+    return offsets
+
+
 def _knee_anchors(rows, bones, fitted):
     """Keep the distal footprint oriented with the shin in deep flexion.
 
@@ -461,9 +519,52 @@ class _Girdle:
     deltas: dict
     bindings: tuple
     anchors: dict
+    turns: tuple = ()
+
+    @staticmethod
+    def _turn(arm, parent):
+        """Continuous relative angles and their two Rodrigues operators."""
+        from scipy.spatial.transform import Rotation
+
+        rotation = arm[:, :, :3]
+        q = Rotation.from_matrix(rotation.transpose(0, 2, 1) @ parent[:, :, :3]).as_quat()
+        if q[0, 3] < 0:
+            q[0] *= -1
+        q[1:] *= np.cumprod(np.where((q[1:] * q[:-1]).sum(1) < 0, -1, 1))[:, None]
+        norm = np.linalg.norm(q[:, :3], axis=1)
+        angle = 2 * np.arctan2(norm, q[:, 3])
+        x, y, z = (q[:, :3] / np.maximum(norm[:, None], 1.e-9)).T
+        zero = np.zeros_like(x)
+        skew = np.stack((zero, -z, y, z, zero, -x, -y, x, zero), 1).reshape(-1, 3, 3)
+        # A near-complete turn has no unique axis. Fade to the chord there.
+        fade = 1 - _ramp((angle / np.pi - 1.1) / .5)
+        first = (rotation @ skew) * fade[:, None, None]
+        return angle.astype("f4"), first.astype("f4"), (first @ skew).astype("f4")
+
+    @staticmethod
+    def _back_relief(ribs, fitted, sheets):
+        """Ease the posterior sheet around the subject's rib envelope at rest."""
+        from scipy.spatial import ConvexHull, QhullError
+
+        if not sheets or ribs is None or len(ribs) < 4:
+            return
+        try:
+            planes = ConvexHull(ribs).equations
+        except (QhullError, ValueError):
+            return
+        centre = (ribs.min(0) + ribs.max(0))[[0, 2]] * .5
+        for part, support in sheets:
+            points = fitted[part]
+            radial = points[:, [0, 2]] - centre
+            radius = np.linalg.norm(radial, axis=1)
+            gap = (points @ planes[:, :3].T + planes[:, 3]).max(axis=1)
+            # A convex envelope bridges gaps between ribs. Use a bounded,
+            # smooth offset, never a hard projection onto that envelope.
+            lift = .007 * _ramp((.016 - gap) / .024) * support
+            points[:, [0, 2]] += radial * (lift / np.maximum(radius, .01))[:, None]
 
     @classmethod
-    def prepare(cls, tracks, atlas, ids, xyz, fitted, weights, rows):
+    def prepare(cls, tracks, atlas, ids, xyz, fitted, weights, rows, *, fitter=None):
         from .lab_shoulder import shoulder_moves, shoulder_neutral
 
         if "rig_neutral" not in tracks:
@@ -488,7 +589,8 @@ class _Girdle:
                 name = "Clavicular head of pectoralis major muscle"
             contacts[name + "." + parent[-1]] = (key, point)
         counts = np.diff(atlas["vertex_bounds"][ids]).ravel()
-        bindings, anchors = [], {}
+        bindings, anchors, turns, sheets = [], {}, [], []
+        rotations = {}
         for i, lo, hi in zip(ids, np.cumsum(counts) - counts, np.cumsum(counts)):
             contact = contacts.get(atlas["keys"][i])
             if contact is None:
@@ -499,10 +601,17 @@ class _Girdle:
             distance = np.linalg.norm(local - point, axis=1)
             if distance.min() > .025:
                 continue
+            deltoid = False
             if lo in parts and parts[lo][1] == torso:
                 influence = weights[part, torso]
                 if "deltoid" in atlas["names_en"][i]:
+                    deltoid = True
                     anchors[lo, torso] = fitted[part]
+                    arm = parts[lo][0]
+                    if fitter is not None:
+                        # Start at the fitted humerus, so this head receives
+                        # the clavicle/scapula transform exactly once.
+                        fitted[part] = fitter.segment(bones[arm], local, np.zeros_like(local))[0]
             elif lo in parts and re.search("spinatus|scapularis|Teres", atlas["names_en"][i]):
                 influence = 1 - weights[part, parts[lo][1]]
             else:
@@ -514,10 +623,12 @@ class _Girdle:
                     # The scapular slip does not carry the broad sheet over
                     # the spine. Keep medial fibres with the rib cage.
                     medial = abs(point[2]) - np.abs(local[:, 2])
-                    influence *= 1 - _ramp((medial - .008) / .056)
+                    influence *= 1 - _ramp((medial - .005) / .043)
+                    influence *= 1 - _ramp((point[1] - local[:, 1] - .01) / .075)
                     # Follow the humeral insertion across its width, then
                     # fade its rotation to a shared translation on the back.
                     arm = parts[lo][1]
+                    sheets.append((part, weights[part, torso] * (1 - influence)))
                     centre = fitted[part][np.argmax(weights[part, arm])]
                     diff = fitted[part] - centre
                     gain = .016 / np.sqrt(.016**2 + np.sum(diff**2, axis=1))
@@ -529,12 +640,32 @@ class _Girdle:
             fit = local @ matrix[:, :3].T + matrix[:, 3]
             fitted[part] += (fit - fitted[part]) * influence
             bindings.append((part, key, influence))
-        return cls(deltas, tuple(bindings), anchors)
+            if deltoid:
+                if key not in rotations:
+                    parent = tracks["rig_moves"][:, torso] + deltas[key]
+                    rotations[key] = cls._turn(tracks["rig_moves"][:, arm], parent)
+                radius = (fitted[part] - tracks["rig_neutral"][arm, :, 3]).astype("f4")
+                if "Scapular spinal" in atlas["names_en"][i]:
+                    # Wrap the distal posterior fibres around the humeral
+                    # shaft. Retain only a fifth of the axial distance so
+                    # they transition gently without a long swing.
+                    radius[:, 1] -= .8 * np.minimum(radius[:, 1], 0.)
+                turns.append((part, radius, influence, rotations[key]))
+        cls._back_relief(tracks.get("rig_ribs"), fitted, sheets)
+        return cls(deltas, tuple(bindings), anchors, tuple(turns))
 
     def apply(self, index, neutral, points):
         for part, key, influence in self.bindings:
             delta = self.deltas[key][index]
             points[part] += influence * (neutral[part] @ delta[:, :3].T + delta[:, 3])
+        # Linear skinning traverses a chord through the humeral head.
+        # Add only arc minus chord. Both attached ends remain unchanged.
+        for part, radius, w, (angles, first, second) in self.turns:
+            angle = angles[index]
+            phase = angle * w
+            a = np.sin(phase) - w * np.sin(angle)
+            b = (1 - np.cos(phase)) - w * (1 - np.cos(angle))
+            points[part] += a * (radius @ first[index].T) + b * (radius @ second[index].T)
 
 
 @dataclass
@@ -543,25 +674,30 @@ class _ShoulderMotion:
     vertices: np.ndarray
     triangles: np.ndarray
     incidence: object
+    supports: tuple = ()
 
     @classmethod
-    def prepare(cls, rows, weights, fitted, faces, girdle=None, anchors=None):
+    def prepare(cls, rows, weights, fitted, faces, girdle=None, anchors=None, offsets=None, supports=()):
         """Separate rigid carrier motion from local attachment displacement."""
         from scipy.sparse import csr_matrix
 
         if not rows:
             return None
         active = np.zeros(len(fitted), bool)
+        for support in supports:
+            active[support.indices] = True
         if girdle is not None:
             for part, _, _ in girdle.bindings:
                 active[part] = True
         bindings = []
         for part, carrier, target, anchor in rows:
-            influence = weights[part, target].copy()
+            influence = (offsets or {}).get((part.start, target))
+            if influence is None:
+                influence = weights[part, target].copy()
             # The neutral fit used both bones. During movement a second
             # rotation of the entire belly would sweep it off the limb.
             weights[part, carrier] += influence
-            weights[part, target] = 0.
+            weights[part, target] -= influence
             active[part] = True
             patch = (anchors or {}).get((part.start, target))
             if patch is None and girdle is not None:
@@ -577,13 +713,15 @@ class _ShoulderMotion:
         local = np.searchsorted(vertices, triangles.ravel())
         incidence = csr_matrix((np.ones(len(local), np.float32), (local, np.repeat(np.arange(len(triangles)), 3))),
                                shape=(len(vertices), len(triangles)))
-        return cls(tuple(bindings), vertices, np.ascontiguousarray(triangles.T, dtype=np.intp), incidence)
+        return cls(tuple(bindings), vertices, np.ascontiguousarray(triangles.T, dtype=np.intp), incidence, supports)
 
     def apply(self, moves, points, normals):
         for part, carrier, target, anchor, influence in self.bindings:
             delta = moves[target] - moves[carrier]
             shift = delta @ anchor if anchor.ndim == 1 else anchor @ delta.T
             points[part] += influence * shift
+        for support in self.supports:
+            support.apply(moves, points)
         # Gather one scalar component at a time to avoid a large strided
         # (faces, 3, 3) temporary for the triangle cross products.
         def edges(column):
@@ -939,6 +1077,7 @@ def register(tracks, stop, path=ATLAS):
     """Build a disposable skin for one trial. No file is written to the project."""
     from scipy.spatial import cKDTree
     from scipy.sparse import coo_matrix, diags
+    from .lab_femur import femur_relief
     if tracks is None or stop.is_set() or not available(tracks):
         return None
     with np.load(path, allow_pickle=False) as package:
@@ -990,8 +1129,10 @@ def register(tracks, stop, path=ATLAS):
     fit.abdominal_wall(atlas["names_en"][ids], np.diff(starts).ravel(), xyz, normal, fitted, directions)
     directions /= np.maximum(np.linalg.norm(directions, axis=1, keepdims=True), 1e-8)
     transforms = _quaternions(tracks["rig_moves"], bones)
-    girdle = _Girdle.prepare(tracks, atlas, ids, xyz, fitted, weights, rows)
+    girdle = _Girdle.prepare(tracks, atlas, ids, xyz, fitted, weights, rows, fitter=fit)
     anchors = _knee_anchors(rows, bones, fitted)
-    shoulders = _ShoulderMotion.prepare(rows, weights, fitted, faces, girdle, anchors=anchors)
+    offsets = _thigh_motion(atlas, ids, bones, weights)
+    supports = femur_relief(fit, atlas, ids, bones, weights)
+    shoulders = _ShoulderMotion.prepare(rows, weights, fitted, faces, girdle, anchors, offsets, supports)
     return Skin(atlas, tracks, _operators(weights), transforms, directions, fitted, owners, faces,
                 atlas["face_tendon"][face_ids], shoulders, girdle)

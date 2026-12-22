@@ -4,7 +4,11 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from pose2sim_pipeline_gui.lab_atlas import ATLAS, _knee_anchors, _ShoulderMotion, _source_bones, _thigh_weights
+from pose2sim_pipeline_gui.lab_atlas import (
+    ATLAS, _knee_anchors, _ShoulderMotion, _source_bones, _thigh_motion, _thigh_weights,
+)
+from pose2sim_pipeline_gui.lab_bone_atlas import load_bones
+from pose2sim_pipeline_gui.lab_femur import _field, FemurRelief
 
 
 @pytest.mark.parametrize("side", ["r", "l"])
@@ -43,3 +47,57 @@ def test_distal_footprint_rotates_with_tibia(side, name):
     rigid = fitted.copy()
     motion.apply(transforms, rigid, normals)
     np.testing.assert_array_equal(rigid, fitted)
+
+
+@pytest.mark.parametrize("side", ["r", "l"])
+def test_femur_support_rotates_with_fitted_bone_and_preserves_fixed_vertices(side):
+    vertices, faces, _ = load_bones()["Femur." + side]
+    vertices = vertices * [1.1, .88, 1.03]
+    origin, step, field = _field(vertices, faces)
+    assert np.isfinite(field).all()
+    # Exercise a point in the interior and a protected duplicate at the
+    # exact same location, plus an outside point and an unrelated sheet.
+    size = np.linalg.norm(field, axis=0)
+    index = np.unravel_index(size.argmax(), size.shape)
+    ref = origin + step * np.array(index)
+    p = np.array([ref, ref, vertices.min(0) - .1, ref])
+    support = FemurRelief(1, np.arange(3), np.array([[1], [0], [1]]), origin, step, field)
+    moves = np.tile(np.eye(3, 4), (2, 1, 1))
+    moved = p.copy()
+    support.apply(moves, moved)
+    assert .001 < np.linalg.norm(moved[0] - p[0]) < .035
+    np.testing.assert_array_equal(moved[1:], p[1:])
+    rot = Rotation.from_euler("xyz", [125., 41., -18.], degrees=True).as_matrix()
+    translation = [.7, -.38, .52]
+    moves[1] = np.column_stack((rot, translation))
+    world = p @ rot.T + translation
+    support.apply(moves, world)
+    np.testing.assert_allclose(world, moved @ rot.T + translation, atol=1.e-7)
+    assert _field(np.zeros_like(vertices), faces) is None
+
+
+def test_thigh_motion_only_redistributes_partial_weights_after_fitting():
+    with np.load(ATLAS, allow_pickle=False) as archive:
+        atlas = dict(archive)
+    src = _source_bones(atlas)
+    bones = list(src)
+    keys = ["Gluteus maximus muscle.l", "Long head of biceps femoris.r",
+            "Tensor fasciae latae.r", "Iliotibial tract.l"]
+    ids = np.array([list(atlas["keys"]).index(key) for key in keys])
+    pieces = [atlas["vertices"][slice(*atlas["vertex_bounds"][i])] for i in ids]
+    xyz = np.concatenate(pieces)
+    weights = np.zeros((len(xyz), len(bones)), np.float32)
+    rows = _thigh_weights(atlas, ids, weights, xyz, bones, src)
+    original = weights.copy()
+    offsets = _thigh_motion(atlas, ids, bones, weights)
+    np.testing.assert_allclose(weights.sum(axis=1), 1, atol=2.e-7)
+    assert np.all(weights >= 0)
+    rigid = original.max(axis=1) == 1
+    assert rigid.any()
+    np.testing.assert_array_equal(weights[rigid], original[rigid])
+    assert len(offsets) == 2
+    for part, carrier, target, anchor in rows:
+        delta = offsets[part.start, target]
+        w = weights[part, target]
+        assert np.all((delta >= 0) & (delta <= w)) and np.any((delta > 0) & (delta < w))
+        np.testing.assert_array_equal(delta[w == 1], w[w == 1])

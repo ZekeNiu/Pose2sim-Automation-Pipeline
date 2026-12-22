@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 
 if sys.platform == "win32":
     import locale
