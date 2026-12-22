@@ -35,7 +35,8 @@ def _cache(path, source, skin):
         here = Path(__file__).parent
         digest = sha256(base.key)
         for name in ("lab_anatomy.py", "lab_atlas.py", "lab_shoulder.py", "lab_upper_routes.py", "lab_abdominal.py",
-                     "lab_femur.py", "lab_foot.py", "lab_bone_contact.py", "lab_bone_atlas.py",
+                     "lab_femur.py", "lab_foot.py", "lab_neck.py", "lab_spine.py",
+                     "lab_bone_contact.py", "lab_bone_atlas.py",
                      "lab_deform.py", "lab_constraints.py",
                      "lab_tissue.py", "lab_route_guides.py", "lab_kernel.py", "lab_envelope.py", "atlas/anatomy_atlas.npz",
                      "atlas/bone_atlas.npz"):

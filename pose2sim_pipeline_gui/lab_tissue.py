@@ -6,6 +6,7 @@ only connected patches of the same piece and never merges adjacent sheets.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 
 import numpy as np
@@ -367,6 +368,11 @@ def _struts(points, groups, kinds, tendon):
     return np.asarray(ties, dtype="i4").reshape(-1, 2), np.asarray(volumes, dtype="i4").reshape(-1, 4)
 
 
+def query_workers(rows):
+    """Leave capacity for replay and avoid splitting small query batches."""
+    return max(1, min(4, (os.cpu_count() or 1)//2, rows//8192))
+
+
 def _embedding(vertices, groups, control, members, fixed, scale):
     """Partition of unity with a physical fade at immobile footprints.
 
@@ -377,12 +383,14 @@ def _embedding(vertices, groups, control, members, fixed, scale):
     coords = np.column_stack((vertices, groups * 4.))
     cells = np.column_stack((control, members * 4.))
     movable = np.flatnonzero(~fixed)
+    workers = query_workers(len(movable))
     clearance = np.ones(len(movable))
     if fixed.any():
-        dist = cKDTree(coords[fixed]).query(coords[movable], k=1, distance_upper_bound=.032*scale)[0]
+        dist = cKDTree(coords[fixed]).query(coords[movable], k=1, distance_upper_bound=.032*scale,
+                                          workers=workers)[0]
         clearance = np.minimum(1., dist/(.032*scale))
         clearance = clearance**2 * (3-2*clearance)
-    dist, near = cKDTree(cells).query(coords[movable], k=13)
+    dist, near = cKDTree(cells).query(coords[movable], k=13, workers=workers)
     # Supports with fewer than 12 controls have zero weight at missing neighbours.
     near = np.minimum(near, len(cells)-1)
     radius = np.minimum(np.maximum(.032 * scale, dist[:, 0]+.014*scale), dist[:, -1]+1.e-8)

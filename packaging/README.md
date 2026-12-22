@@ -15,7 +15,7 @@ python -B -X utf8 packaging\test_setup.py
 
 `test_setup.py` 使用全新的临时安装目录、工作区和精简 PATH。脚本以 `/S /PORTABLE` 静默安装，跳过注册表和系统快捷方式，检查启动器、真实 OpenSim 模型、示例视频、Caliscope、桌面窗口和工作区保留，并验证环境管理菜单和联合校准选项。最后运行卸载程序并清理临时测试目录。加 `--keep` 可保留安装副本。加 `--model-home <目录>` 可使用已校验的平衡档模型执行完整示例，目录应为 `hub` 的上一级。
 
-要生成便于直接运行的本机免注册副本，使用 `python -B -X utf8 packaging\test_setup.py --portable --portable-name MotionLab-0.9.1`。程序写入 `outputs/_installer/MotionLab-0.9.1` 并保留验证过的目录，入口为 `MotionLab.exe`。已有同名目录时会停止，避免覆盖旧副本。
+要生成便于直接运行的本机免注册副本，使用 `python -B -X utf8 packaging\test_setup.py --portable --portable-name MotionLab-0.9.2`。程序写入 `outputs/_installer/MotionLab-0.9.2` 并保留验证过的目录，入口为 `MotionLab.exe`。已有同名目录时会停止，避免覆盖旧副本。
 
 构建机有 Visual Studio 2022 或更新版的 MSVC x64 工具时，打包器将 `geometry.cpp` 编译为本机显示加速库，并将它列入安装、卸载清单。MSVC 仅用于构建。找不到工具链时使用 NumPy 与 SciPy 实现。运行速度随构建方式而异，发布验证应记录实际加载的实现。
 

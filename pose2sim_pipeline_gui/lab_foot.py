@@ -103,25 +103,31 @@ def _landmarks(points):
 
 
 def _closest(p, tri):
-    """Closest point including all boundary segments and degenerate triangles."""
+    """Closest points including all boundary segments and degenerate triangles."""
+    p = np.asarray(p)
+    points = p.reshape(-1, 1, 3)
     a, b, c = tri.transpose(1, 0, 2)
     n = np.cross(b-a, c-a)
 
     def dot(u, v):
-        return np.einsum("ij,ij->i", u, v)
+        return np.einsum("...i,...i->...", u, v)
 
-    good = dot(n, n) > 1.e-30
+    n2 = dot(n, n)
+    good = np.broadcast_to(n2 > 1.e-30, (len(points), len(a))).copy()
     candidates = []
     for v, w in ((a, b), (b, c), (c, a)):
         e = w-v
-        good &= dot(np.cross(e, p-v), n) >= 0
-        t = np.clip(dot(p-v, e) / np.maximum(dot(e, e), 1.e-30), 0., 1.)
-        candidates.append(v + t[:, None]*e)
-    normal = n[good]
-    h = dot(p-a[good], normal) / dot(normal, normal)
-    candidates.append(p - h[:, None]*normal)
-    xyz = np.vstack(candidates)
-    return xyz[np.argmin(dot(p-xyz, p-xyz))]
+        good &= dot(np.cross(e, points-v), n) >= 0
+        t = np.clip(dot(points-v, e) / np.maximum(dot(e, e), 1.e-30), 0., 1.)
+        candidates.append(v + t[..., None]*e)
+    h = dot(points-a, n) / np.maximum(n2, 1.e-30)
+    candidates.append(points - h[..., None]*n)
+    xyz = np.concatenate(candidates, axis=1)
+    diff = points-xyz
+    distance = dot(diff, diff)
+    # Exclude invalid projections without changing the edge/face tie order.
+    distance[:, -len(a):][~good] = np.inf
+    return xyz[np.arange(len(points)), distance.argmin(axis=1)].reshape(p.shape)
 
 
 def _smooth(x, centers, delta):
@@ -139,19 +145,23 @@ def _clearance(x, surfaces):
     for tri in surfaces.values():
         lo, hi = tri.min(axis=(0, 1)), tri.max(axis=(0, 1))
         inside = x[np.all((x > lo+.002) & (x < hi-.002), axis=1)]
-        if not len(inside):
-            continue
-        # Require an almost complete signed solid angle. This also avoids
-        # treating a nearby gap between separate bones as an interior.
-        d = tri[None]-inside[:, None, None]
-        a, b, c = (d/np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1.e-12)).transpose(2, 0, 1, 3)
-        angle = np.arctan2((a*np.cross(b, c)).sum(axis=2), 1+(a*b+b*c+c*a).sum(axis=2))
-        for p in inside[np.abs(angle.sum(axis=1)) > .95*2*np.pi]:
-            v = _closest(p, tri) - p
-            depth = np.linalg.norm(v)
-            if depth > .002:
-                centers.append(p)
-                delta.append(v*(1-.002/depth))
+        # Limit point/triangle temporaries even when many points overlap.
+        batch = max(1, 16384//len(tri))
+        for start in range(0, len(inside), batch):
+            points = inside[start:start+batch]
+            # Require an almost complete signed solid angle. This also avoids
+            # treating a nearby gap between separate bones as an interior.
+            d = tri[None]-points[:, None, None]
+            a, b, c = (d/np.maximum(np.linalg.norm(d, axis=-1, keepdims=True), 1.e-12)).transpose(2, 0, 1, 3)
+            angle = np.arctan2((a*np.cross(b, c)).sum(axis=2), 1+(a*b+b*c+c*a).sum(axis=2))
+            p = points[np.abs(angle.sum(axis=1)) > .95*2*np.pi]
+            if not len(p):
+                continue
+            for center, v in zip(p, _closest(p, tri)-p):
+                depth = np.linalg.norm(v)
+                if depth > .002:
+                    centers.append(center)
+                    delta.append(v*(1-.002/depth))
     if centers:
         x += _smooth(x, np.array(centers), np.array(delta))
     return x

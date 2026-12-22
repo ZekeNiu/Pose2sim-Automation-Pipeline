@@ -5,6 +5,7 @@ shares the same neutral registration and poses as the shoulder bone layer.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 import re
@@ -944,14 +945,28 @@ def _attachment_weights(atlas, ids, weights, xyz, bones, allowed, *, shared_inse
 
 
 def _weights(xyz, allowed, trees, bones, stop):
+    from .lab_tissue import query_workers
+
     # Distances in the original, unposed atlas avoid proximity to a passing limb.
     dist = np.full((len(xyz), len(bones)), np.inf, np.float32)
-    for j, key in enumerate(bones):
+
+    def query(j):
         if stop.is_set():
             return
         indices = np.flatnonzero(allowed[:, j])
         if indices.size:
-            dist[indices, j] = trees[key].query(xyz[indices], eps=.02)[0]
+            # Each worker writes a separate column, with one serial tree query.
+            dist[indices, j] = trees[bones[j]].query(xyz[indices], eps=.02)[0]
+
+    workers = min(query_workers(len(xyz)), len(bones))
+    if workers <= 1:
+        for j in range(len(bones)):
+            query(j)
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="atlas") as pool:
+            list(pool.map(query, range(len(bones))))
+    if stop.is_set():
+        return None
     if not np.isfinite(dist.min(axis=1)).all():
         raise ValueError("图谱中有未配对的骨段。")
     # Soft transitions over roughly the local soft tissue depth.
@@ -1318,10 +1333,14 @@ def register(tracks, stop, path=ATLAS, *, defer=False, rig=None):
     fit.abdominal_wall(atlas["names_en"][ids], np.diff(starts).ravel(), xyz, normal, fitted, directions)
     if rig is not None:
         from .lab_foot import register_feet
+        from .lab_spine import register_spine
         register_feet(rig, tracks, atlas, ids, xyz, fitted, weights, bones, patches)
+        register_spine(rig, tracks, atlas, ids, xyz, fitted, directions, faces, owners, weights=weights)
     directions /= np.maximum(np.linalg.norm(directions, axis=1, keepdims=True), 1e-8)
     transforms = _quaternions(tracks["rig_moves"], bones)
     girdle = _Girdle.prepare(tracks, atlas, ids, xyz, fitted, weights, rows, fitter=fit)
+    from .lab_neck import register as register_neck
+    register_neck(fit, atlas, ids, xyz, fitted, weights, bones, girdle)
     anchors = _broad_anchors(rows, bones, fitted, patches, atlas, ids, faces, owners)
     anchors.update(_knee_anchors(rows, bones, fitted))
     offsets = _thigh_motion(atlas, ids, bones, weights)

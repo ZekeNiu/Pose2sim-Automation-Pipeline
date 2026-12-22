@@ -161,3 +161,29 @@ def test_surface_projection_includes_edges_and_degenerate_faces():
     tri = np.array([[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], np.zeros((3, 3))])
     np.testing.assert_allclose(foot._closest(np.array([.2, .3, 1.]), tri), [.2, .3, 0.])
     np.testing.assert_allclose(foot._closest(np.array([1., 1., 0.]), tri), [.5, .5, 0.])
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+def test_batched_projection_keeps_scalar_ties_and_degenerate_edges(dtype):
+    # At the origin the first triangle's interior and the collapsed second
+    # triangle are equidistant. The original search visits all edges first.
+    tri = np.array([[[-2, -2, 1], [2, -2, 1], [0, 2, 1]], [[0, 0, -1]]*3], dtype=dtype)
+    p = np.array([[0, 0, 0], [0, 0, 2], [3, -3, 1], [0, -3, 1]], dtype=dtype)
+    expected = np.array([[0, 0, -1], [0, 0, 1], [2, -2, 1], [0, -2, 1]], dtype=dtype)
+    result = foot._closest(p, tri)
+    assert result.dtype == p.dtype and result.shape == p.shape
+    np.testing.assert_array_equal(result, expected)
+    for point, answer in zip(p, expected):
+        np.testing.assert_array_equal(foot._closest(point, tri), answer)
+    assert foot._closest(p[:0], tri).shape == (0, 3)
+
+
+def test_clearance_across_point_batches():
+    vertices = np.array([[0., 0., 0.], [.1, 0., 0.], [0., .1, 0.], [0., 0., .1]])
+    tri = vertices[[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]]
+    # Mostly outside the tetrahedron, but within its bounding box.
+    points = np.tile([.08, .08, .08], (4100, 1))
+    points[[0, -1]] = [[.01, .02, .03], [.05, .015, .01]]
+    adjusted = foot._clearance(points.copy(), {"bone": tri})
+    np.testing.assert_allclose(adjusted[[0, -1]], [[.002, .02, .03], [.05, .015, .002]])
+    np.testing.assert_array_equal(adjusted[1:-1], points[1:-1])
