@@ -1,5 +1,7 @@
 # 发现记录
 
+下文是早期环境和集成核验的历史记录。版本、路径与操作约定仅适用于记录时的工作。当前运行要求见[项目说明](README.md)，后续选型见[开发约定](AGENTS.md)。
+
 - 当前目录初始只有 `projects/` 和 `outputs/`。
 - 当前目录初始不是 Git 仓库。
 - `D:\Application\Anaconda\envs\sports3d` 已安装 `pose2sim 0.10.43`。
