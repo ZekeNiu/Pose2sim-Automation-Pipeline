@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MotionLab · 阶段清单</title>
+<style>{{STYLE}}</style>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M12 16V3m-5 5 5-5 5 5"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M12 3v13l-5-5m5 5 5-5"/></symbol>
+  <symbol id="find" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.9"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v.2"/></symbol>
+  <symbol id="target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4"/></symbol>
+  <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></symbol>
+  <symbol id="tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+</svg>
+<header>
+  <div class="brand">
+    <!-- The same stride, raised arm and head as the desktop mark in lab_brand.py. -->
+    <svg viewBox="0 0 128 128" aria-hidden="true">
+      <rect width="128" height="128" rx="31" fill="#20221f"/>
+      <path d="M14 96C37 93 51 79 58 63C63 61 66 63 69 70C57 94 36 99 14 96" fill="#adb0a5"/>
+      <path d="M18 58C31 36 48 30 67 38C78 42 83 38 89 29C93 44 78 52 68 50C65 50 62 52 59 57C74 55 83 62 87 76C94 88 99 96 111 101C96 103 85 97 79 81C75 69 66 68 44 71C38 72 36 67 40 61C43 55 48 49 52 46C43 43 31 49 18 58" fill="#fcfcf5"/>
+      <circle cx="68" cy="21" r="10" fill="#e4c790"/>
+    </svg>MotionLab
+  </div>
+  <div class="tools">
+    <span class="crumb">产品规划 <span> / </span> <strong>阶段清单</strong></span>
+    <label class="search"><svg><use href="#find"/></svg><input type="search" id="query" placeholder="搜索场景、细项或编号" aria-label="搜索场景、细项或编号"></label>
+    <button id="export" class="primary"><svg><use href="#down"/></svg>导出清单</button>
+  </div>
+</header>
+<main>
+  <aside>
+    <nav aria-label="按阶段浏览">
+      <button id="all"><svg><use href="#grid"/></svg>全部阶段</button>
+      <div class="caption">按阶段浏览</div>
+      <div id="stages"></div>
+    </nav>
+    <div class="local">
+      <button id="import"><svg><use href="#up"/></svg>导入勾选</button>
+      <button id="help"><svg><use href="#info"/></svg>使用说明</button>
+      <input type="file" id="file" accept=".md,.txt" hidden>
+      <p role="status" id="saveNote"></p>
+    </div>
+  </aside>
+  <div class="mobile">
+    <select id="phase" aria-label="选择阶段"><option value="">全部阶段</option></select>
+    <button id="mobileImport">导入勾选</button>
+    <button id="mobileHelp" aria-label="使用说明"><svg><use href="#info"/></svg></button>
+  </div>
+  <section class="sheet" aria-label="阶段清单">
+    <div class="hero">
+      <div class="intro">
+        <div class="eyebrow"><svg><use href="#target"/></svg><span id="context">当前建议</span></div>
+        <h1 id="title"></h1>
+        <p id="intro"></p>
+        <button class="more" id="plan" aria-expanded="false" aria-controls="steps">查看验证步骤<svg><use href="#chevron"/></svg></button>
+      </div>
+      <svg class="scene" viewBox="0 0 360 156" aria-hidden="true">
+        <defs>
+          <pattern id="plane" width="36" height="16" patternUnits="userSpaceOnUse"><path d="M0 8 18 0 36 8 18 16Z" fill="none" stroke="#d7d6cf" stroke-width=".6"/></pattern>
+          <radialGradient id="fade"><stop offset=".4" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+          <mask id="level"><ellipse cx="180" cy="120" rx="185" ry="35" fill="url(#fade)"/></mask>
+          <g id="phone" stroke="#464741" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M0 0v21L-16 68m16-47 15 47M0 21v42" fill="none" stroke-width="1.8"/>
+            <path d="M-4 14h8M-15 67l-2 3m32-3 2 3" stroke-width="2.4"/>
+            <path d="M-7-14l14-3V7L-7 10Z" fill="#f7f7f2" stroke-width="1.7"/>
+            <path d="M-7-14l-3-1V9l3 1m-3-25 14-3 3 1" fill="none"/>
+            <circle cx="3" cy="-12" r="1.6" fill="#57574e"/>
+            <path d="M-9-2v4l5-1m12-6v4L5 0" fill="none" stroke-width="2.5"/>
+          </g>
+        </defs>
+        <path fill="url(#plane)" mask="url(#level)" d="M0 85h360v71H0z"/>
+        <path d="m41 50 124-24 55 100-179-76M319 50 195 26l-52 100 176-76" fill="#bdbbaa" fill-opacity=".055" stroke="#aead9e" stroke-width="1" stroke-dasharray="3 4"/>
+        <use href="#phone" transform="translate(42 56)"/>
+        <use href="#phone" transform="translate(318 56) scale(-1 1)"/>
+        <ellipse cx="180" cy="125" rx="59" ry="7" fill="#323022" opacity=".05"/>
+        <g fill="none" stroke="#bbb8a8" stroke-linecap="round">
+          <path d="M148 18h-9v9m0 85v9h9m64 0h9v-9m0-85v-9h-9"/>
+          <path d="M94 93q55 9 94-9t60-3M102 101q74 6 104-11" stroke="#b19968" opacity=".6"/>
+          <path d="M96 66h21m-10-7h17m103-13h20" stroke-dasharray="5 3"/>
+        </g>
+        <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M172 70 164 94 130 88 125 96" stroke="#95958c" stroke-width="8"/>
+          <path d="m187 30-7 14-8 26" stroke="#393a35" stroke-width="11"/>
+          <path d="m180 42-22-2-16 14" stroke="#777870" stroke-width="7"/>
+          <path d="M184 42l13 19 21-12" stroke="#474842" stroke-width="7"/>
+          <path d="M172 70l28 10-12 32 11 9" stroke="#343531" stroke-width="10"/>
+          <path d="m193 30 4-4-2-9-9-3" stroke="#343531" stroke-width="6"/>
+          <circle cx="191" cy="22" r="8.6" fill="#343531"/>
+          <path d="m142 54 16-14 23 2 16 19 21-12m-37-7-9 28 28 10-12 32 11 9m-27-51-8 24-34-6" stroke="#fcfaf0" stroke-width="1.25"/>
+          <g fill="#e4c790" stroke="#3b3c34" stroke-width="1.4">
+            <circle cx="158" cy="40" r="3"/><circle cx="181" cy="42" r="3.7"/><circle cx="197" cy="61" r="3.1"/>
+            <circle cx="172" cy="70" r="4"/><circle cx="200" cy="80" r="3.5"/><circle cx="188" cy="112" r="3"/>
+            <circle cx="164" cy="94" r="3"/><circle cx="130" cy="88" r="2.7"/>
+          </g>
+        </g>
+      </svg>
+    </div>
+    <div id="steps" hidden></div>
+    <div class="toolbar">
+      <div class="tabs" role="group" aria-label="清单视图">
+        <button data-view="goals">场景目标</button>
+        <button data-view="items">核对细项</button>
+        <button data-view="quality">共同检查</button>
+      </div>
+      <div id="filters">
+        <label class="filter"><svg><use href="#sliders"/></svg>
+          <select id="filter" aria-label="筛选条目">
+            <option value="all">全部状态</option><option value="todo">未勾选</option>
+            <option value="checked">已勾选</option>
+            <option>已具备</option><option>部分可用</option><option>待验证</option>
+            <option>待实现</option><option>按需</option><option>待确认</option><option value="proof">验收项</option>
+          </select><svg><use href="#chevron"/></svg>
+        </label>
+      </div>
+    </div>
+    <div class="summary"><span id="hits" aria-live="polite"></span><button id="clear" hidden>清除筛选</button></div>
+    <div id="list"></div>
+    <div id="empty" hidden><strong>没有匹配的条目</strong><p>请更换关键词或清除筛选。</p></div>
+  </section>
+</main>
+<dialog id="guide" aria-labelledby="guideTitle">
+  <h2 id="guideTitle">使用说明</h2>
+  <p>先选场景目标，展开看现状与验收办法。点击关联编号可查看核对细项。共同检查随每次工作复核。</p>
+  <p>右侧状态来自生成时的项目记录。左侧勾选初始沿用清单，之后由你管理。个人勾选不会改变项目验收结论，也不代表项目完成百分比。</p>
+  <p>个人记录保存在当前浏览器。可读取的旧版勾选按原编号保留在核对细项中。导出包含全部目标和细项，导入时只更新文件中明确列出的编号。</p>
+  <p>更换设备、移动文件或清理浏览器前请导出备份。项目当前进度见<a href="../docs/阶段功能清单.md">正式清单</a>。</p>
+  <form method="dialog"><button class="primary">知道了</button></form>
+</dialog>
+<div id="notice" role="status" hidden></div>
+<script type="application/json" id="data">{{DATA}}</script>
+<script>{{SCRIPT}}</script>
+</body>
+</html>
