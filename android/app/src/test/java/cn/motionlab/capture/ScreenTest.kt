@@ -68,7 +68,7 @@ class ScreenTest {
         val sizes = listOf(412 to 892, 892 to 412, 320 to 568, 640 to 320)
         for ((w, h) in sizes) {
             view.image.setImageBitmap(fixture(w > h))
-            val modes = listOf("scan", "ready", "recording", "lost", "saved", "error")
+            val modes = listOf("scan", "idle", "ready", "recording", "lost", "saved", "error")
             for (mode in modes) {
                 val scan = mode == "scan"
                 val lost = mode == "lost"

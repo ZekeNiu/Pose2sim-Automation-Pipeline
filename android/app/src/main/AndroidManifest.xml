@@ -10,7 +10,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application
-        android:label="动衡采集"
+        android:label="@string/brand"
         android:icon="@drawable/ic_capture"
         android:theme="@style/Capture"
         android:allowBackup="false"

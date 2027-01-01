@@ -47,7 +47,7 @@ def pair_dialog(page):
     link.open()
     networks = _networks()
     dialog, layout = prompt(page, "添加手机", 450)
-    layout.addWidget(note("电脑和手机接入同一 Wi-Fi 或热点。在手机上打开「动衡采集」，扫描下方二维码。每个码仅可配对一部手机。"))
+    layout.addWidget(note("电脑和手机接入同一 Wi-Fi 或热点。在手机上打开「MotionLab」，扫描下方二维码。每个码仅可配对一部手机。"))
     network = combo(networks)
     image = label("")
     image.setFixedHeight(286)
@@ -217,6 +217,7 @@ class Tile(QWidget):
         self.heading.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.more = btn("•••", self.menu, kind="flat")
         self.more.setAccessibleName(f"{title}的设置")
+        self.more.setToolTip("录像参数、识别手机与机位管理")
         self.image = Image()
         self.status = label("", "status", True)
         self.mode = label("", "muted")
@@ -366,7 +367,7 @@ class Tile(QWidget):
             desc += f"　当前 {cfg['measuredFps']:.1f}"
         elif desc and not match:
             desc = "请求  " + desc
-        self.mode.setToolTip(parameters(cfg))
+        self.mode.setToolTip(parameters(cfg) + ("\n在「••• → 录像参数」调整镜头、分辨率和帧率。" if d and not locked else ""))
         self.mode.setText(desc)
         self.mode.setVisible(bool(desc))
 
@@ -598,7 +599,7 @@ class CapturePage(QWidget):
                                  btn("识别", lambda k=d: self.control.link.send(k, type="identify"), kind="flat"),
                                  btn("取消配对", lambda k=d: (dialog.close(), self.run(lambda: self.forget(k))), kind="flat")))
         if not peers:
-            layout.addWidget(note("尚未配对。请先在手机安装「动衡采集」，再添加手机。"))
+            layout.addWidget(note("尚未配对。请先在手机安装「MotionLab」，再添加手机。"))
         layout.addWidget(box(btn("添加手机", lambda: (dialog.close(), self.add.click())), None, btn("关闭", dialog.close)))
         dialog.exec()
 
@@ -610,6 +611,7 @@ class CapturePage(QWidget):
         dlg, layout = prompt(self, "录像参数", 460)
         before = self.configs.get(d, config(caps[0]))
         picker = combo([(f"{c.get('name', c['lens'])}　{mode_text(c)}", i) for i, c in enumerate(caps)])
+        picker.setAccessibleName("镜头、分辨率与帧率")
         picker.setCurrentIndex(next((i for i, c in enumerate(caps) if all(before.get(k) == c[k] for k in KEYS)), 0))
         flags = {key: check(title, before.get(key, False)) for key, title in (
             ("lockFocus", "锁定对焦"), ("lockExposure", "锁定曝光"), ("stabilize", "视频防抖"), ("audio", "录音"))}

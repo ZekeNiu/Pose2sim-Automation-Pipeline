@@ -20,6 +20,7 @@ class MainActivity : Activity(), ServiceConnection {
     private var overlay: AlertDialog? = null
     private var launched = false
     private var pendingScan = false
+    private var visible = false
     private var identifyUntil = 0L
     private val handler = Handler(Looper.getMainLooper())
     private val periodic = object : Runnable {
@@ -37,9 +38,6 @@ class MainActivity : Activity(), ServiceConnection {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
-            window.insetsController?.setSystemBarsAppearance(
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
         }
         phone = PhoneView(this)
         phone.main.setOnClickListener {
@@ -56,6 +54,12 @@ class MainActivity : Activity(), ServiceConnection {
         phone.image.setOnClickListener { brightness() }
         phone.menu.setOnClickListener { menu() }
         setContentView(phone)
+        // PhoneWindow.getInsetsController() needs the decor installed by setContentView.
+        if (Build.VERSION.SDK_INT >= 30) {
+            val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(lightBars, lightBars)
+        }
         bindService(Intent(this, CaptureService::class.java), this, Context.BIND_AUTO_CREATE)
     }
 
@@ -85,7 +89,7 @@ class MainActivity : Activity(), ServiceConnection {
                 .setPositiveButton("取消配对") { _, _ -> s.disconnect(forget = true) }.show()
         }
         val entries = actions.keys.toTypedArray()
-        overlay = AlertDialog.Builder(this).setTitle("动衡采集  ${BuildConfig.VERSION_NAME}")
+        overlay = AlertDialog.Builder(this).setTitle("${getString(R.string.brand)}  ${BuildConfig.VERSION_NAME}")
             .setItems(entries) { _, i ->
                 if (s.state !in filming) actions[entries[i]]?.invoke()
             }.setNegativeButton("关闭", null).show()
@@ -124,7 +128,7 @@ class MainActivity : Activity(), ServiceConnection {
         val s = (binder as CaptureService.LocalBinder).service
         service = s
         s.refresh = ::render
-        s.frame = { bitmap -> phone.image.setImageBitmap(bitmap) }
+        if (visible) s.frame = phone.image::setImageBitmap
         s.identify = {
             identifyUntil = SystemClock.elapsedRealtime() + 3_000
             render()
@@ -136,6 +140,18 @@ class MainActivity : Activity(), ServiceConnection {
     }
 
     override fun onServiceDisconnected(name: ComponentName) { service = null }
+
+    override fun onStart() {
+        super.onStart()
+        visible = true
+        service?.frame = phone.image::setImageBitmap
+    }
+
+    override fun onStop() {
+        visible = false
+        service?.frame = null
+        super.onStop()
+    }
 
     override fun onResume() {
         super.onResume()

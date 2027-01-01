@@ -5,6 +5,31 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class SampleTimesTest {
+    @Test fun queuedKeyframesBeforeTargetAreSkippedAndRetriesAreBounded() {
+        val times = SampleTimes(true)
+        var requests = 0
+        fun accept(us: Long, key: Boolean) = times.acceptVideo(us, key, 100_000_000L) { requests++ }
+        for (us in listOf(10_000L, 20_000L, 30_000L, 90_000L, 100_000L, 116_667L)) times.sensor(us * 1000L)
+        assertEquals(false, accept(10_000, true))
+        assertEquals(0, requests)
+        assertEquals(false, accept(20_000, true))
+        assertEquals(false, accept(30_000, true))
+        assertEquals(3, times.earlyKeys)
+        assertEquals(30_000_000L, times.lastEarlyNs)
+        assertEquals(false, accept(90_000, false))
+        assertEquals(0, requests)
+        assertEquals(false, accept(100_000, false))
+        assertEquals(1, requests)
+        assertEquals(100_000_000L, times.retryAtSensorNs)
+        assertEquals(false, accept(116_667, false))
+        assertEquals(1, requests)
+        times.sensor(133_333_000L)
+        assertEquals(true, accept(133_333, true))
+        assertEquals(0L, times.sample(133_333))
+        assertEquals(true, accept(150_000, false))
+        assertEquals(true, SampleTimes(false).acceptVideo(10_000, true, 100_000_000L) { error("unknown clock") })
+    }
+
     @Test fun timestampQuantizationDoesNotAccumulateDrift() {
         var sum = 0L
         var prev = 0L

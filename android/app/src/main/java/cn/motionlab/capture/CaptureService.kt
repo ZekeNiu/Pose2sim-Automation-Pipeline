@@ -6,13 +6,10 @@ import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.*
-import com.google.zxing.*
-import com.google.zxing.common.HybridBinarizer
-import com.google.zxing.qrcode.QRCodeReader
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -30,6 +27,9 @@ class CaptureService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val images = Executors.newSingleThreadExecutor()
     private val decoding = AtomicBoolean()
+    private val drawing = AtomicBoolean()
+    @Volatile private var lastImage = 0L
+    @Volatile private var scanner: PairScanner? = null
     private val identity by lazy { Identity(this) }
     internal val library by lazy { Recordings(File(filesDir, "captures"), identity.device) }
     private var recorder: Recorder? = null
@@ -37,7 +37,7 @@ class CaptureService : Service() {
     @Volatile private var caps = JSONArray()
     @Volatile private var current = JSONObject().put("state", "idle").put("capture", "")
     @Volatile private var peer: Endpoint? = null
-    @Volatile private var scanning = false
+    private val scanning get() = scanner != null
     @Volatile private var generation = 0
     private var previewOpen = false
     private var closing = false
@@ -47,7 +47,7 @@ class CaptureService : Service() {
     private var foreground = false
 
     internal var refresh: (() -> Unit)? = null
-    internal var frame: ((Bitmap) -> Unit)? = null
+    @Volatile internal var frame: ((Bitmap) -> Unit)? = null
     internal var identify: (() -> Unit)? = null
     internal var note = "尚未连接"
         private set
@@ -107,7 +107,7 @@ class CaptureService : Service() {
         val show = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, "capture").setSmallIcon(R.drawable.ic_capture)
-            .setContentTitle("动衡采集").setContentText(text)
+            .setContentTitle(getString(R.string.brand)).setContentText(text)
             .setContentIntent(show).setOngoing(true).build()
     }
 
@@ -129,7 +129,8 @@ class CaptureService : Service() {
                 val copy = JSONObject(data.toString())
                 main.post { if (generation == gen) consume(copy) }
             },
-            { jpeg -> if (generation == gen) process(jpeg, gen) },
+            { frame != null || link?.wantsPreview == true },
+            { bitmap, nv21, w, h -> if (generation == gen) process(bitmap, nv21, w, h, gen) },
             { _, _, _ -> main.post { if (generation == gen) changed() } }
         )
         recorder = camera
@@ -142,6 +143,9 @@ class CaptureService : Service() {
         val old = previous.optString("capture")
         if (old.isEmpty()) return
         val directory = library.find(old)
+        // A confirmed return belongs to a previous visit. Do not show its recording
+        // settings or a perpetual "正在核对原片" in the freshly connected viewfinder.
+        if (previous.optString("state") == "saved" && directory != null && library.received(directory)) return
         if (previous.optString("state") in inFlight) {
             if (directory != null && library.complete(directory)) {
                 previous.put("state", "saved").put("message", "录制曾中断，请核对原片")
@@ -162,24 +166,38 @@ class CaptureService : Service() {
             .put("audio", false).put("stabilize", false).put("lockFocus", false).put("lockExposure", false))
     }
 
-    private fun process(jpeg: ByteArray, gen: Int) {
-        if (!scanning) link?.frame(jpeg)
-        if (!decoding.compareAndSet(false, true) || images.isShutdown) return
+    private fun process(bitmap: Bitmap, nv21: ByteArray, width: Int, height: Int, gen: Int) {
+        // Keep at most one UI update and one scan/network job in flight. The local
+        // view never waits for a JPEG, the network or a QR decode.
+        if (frame != null && drawing.compareAndSet(false, true)) {
+            main.post {
+                try { if (gen == generation) frame?.invoke(bitmap) }
+                finally { drawing.set(false) }
+            }
+        }
+        val scan = scanner
+        val remote = link
+        if (scan == null && remote?.wantsPreview != true) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastImage < (if (scan == null) 200 else 110) ||
+            images.isShutdown || !decoding.compareAndSet(false, true)) return
+        lastImage = now
+        val luma = if (scan == null) null else nv21.copyOf(width * height)
         images.execute {
             try {
-                val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return@execute
-                main.post { if (generation == gen) frame?.invoke(bitmap) }
-                if (!scanning) return@execute
-                val destination = runCatching {
-                    val pixels = IntArray(bitmap.width * bitmap.height)
-                    bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                    val source = RGBLuminanceSource(bitmap.width, bitmap.height, pixels)
-                    val found = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(source)))
-                    Endpoint.parse(JSONObject(found.text))
-                }.getOrNull() ?: return@execute
+                if (scan == null) {
+                    if (remote != null && remote === link && remote.wantsPreview) {
+                        val bytes = ByteArrayOutputStream()
+                        if (bitmap.compress(Bitmap.CompressFormat.JPEG, 75, bytes)) remote.frame(bytes.toByteArray())
+                    }
+                    return@execute
+                }
+                val destination = scan.read(checkNotNull(luma), width, height, now) { enlarge ->
+                    main.post { if (scanner === scan && gen == generation) recorder?.scanZoom(enlarge) }
+                } ?: return@execute
                 main.post {
-                    if (gen == generation && scanning) {
-                        scanning = false
+                    if (gen == generation && scanner === scan) {
+                        scanner = null
                         restore(destination)
                         attach(destination)
                     }
@@ -193,7 +211,7 @@ class CaptureService : Service() {
     private fun beginScan() {
         detach()
         current = JSONObject().put("state", "idle").put("capture", "")
-        scanning = true
+        scanner = PairScanner()
         note = "对准电脑上「添加手机」的配对码"
         preview()
         changed()
@@ -366,7 +384,7 @@ class CaptureService : Service() {
         recorder = null
         previewOpen = false
         current = JSONObject().put("state", "idle").put("capture", "")
-        scanning = false
+        scanner = null
         foreground = false
         lastNotice = ""
         stopForeground(STOP_FOREGROUND_REMOVE)

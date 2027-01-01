@@ -1,116 +1,140 @@
 package cn.motionlab.capture
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
-import android.graphics.Matrix
-import android.graphics.Rect
-import android.graphics.YuvImage
-import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.SystemClock
 import android.util.Size
-import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 
-/** Consume every buffer immediately. Copy at most five previews per second. */
+/** The bitmap is an independent snapshot. The NV21 bytes are borrowed only during onPreview. */
 internal class CameraPreview(
     val size: Size,
     private val handler: Handler,
     private val rotation: () -> Int,
-    private val onPreview: (ByteArray) -> Unit
+    private val wanted: () -> Boolean,
+    private val onPreview: (Bitmap, ByteArray, Int, Int) -> Unit
 ) : AutoCloseable {
+    private val pixels = PreviewPixels(size.width, size.height)
     private val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
     val surface = reader.surface
-    private var last = 0L
-    private val jpegWorker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newSingleThreadExecutor()
+    private var nextNs = 0L
     @Volatile private var converting = false
     @Volatile private var retired = false
 
     init {
         reader.setOnImageAvailableListener({ source ->
-            if (!retired) runCatching {
-                val now = SystemClock.elapsedRealtime()
-                val nv21 = source.acquireLatestImage()?.use { frame ->
-                    if (converting || now - last < 200) return@use null
-                    last = now
-                    copy(frame)
-                }
-                // Do not let JPEG compression or a slow consumer block the camera's
-                // YUV drain. Only one preview is in flight, including display time.
-                if (nv21 != null && !retired) {
-                    converting = true
-                    jpegWorker.execute {
-                        try {
-                            val bytes = ByteArrayOutputStream()
-                            val yuv = YuvImage(nv21, ImageFormat.NV21, size.width, size.height, null)
-                            if (yuv.compressToJpeg(Rect(0, 0, size.width, size.height), 75, bytes)) {
-                                val data = orient(bytes.toByteArray(), rotation())
-                                if (!retired) onPreview(data)
-                            }
-                        } catch (_: Exception) {
-                            // A retired preview consumer must never terminate a recording.
-                        } finally {
-                            converting = false
-                        }
+            if (retired) return@setOnImageAvailableListener
+            try {
+                // Drain even when hidden or busy. No Image is retained across threads.
+                val frame = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+                frame.use {
+                    val now = SystemClock.elapsedRealtimeNanos()
+                    if (converting || now < nextNs || !wanted()) return@setOnImageAvailableListener
+                    // Keep the 30 Hz cadence with a little tolerance for arrival jitter.
+                    nextNs = maxOf(nextNs + 33_333_333L, now + 28_000_000L)
+                    frame.planes.forEachIndexed { index, plane ->
+                        pixels.copyPlane(index, plane.buffer, plane.rowStride, plane.pixelStride)
                     }
                 }
+                converting = true
+                worker.execute(::publish)
+            } catch (_: Exception) {
+                // A failed copy or closing reader must not stop the camera.
             }
         }, handler)
     }
 
-    private fun copy(frame: Image): ByteArray {
-        val w = size.width
-        val h = size.height
-        val out = ByteArray(w * h * 3 / 2)
-        for ((index, plane) in frame.planes.withIndex()) {
-            val width = if (index == 0) w else w / 2
-            val height = if (index == 0) h else h / 2
-            val stride = if (index == 0) 1 else 2
-            val data = plane.buffer
-            val start = data.position()
-            var dst = when (index) {
-                0 -> 0
-                1 -> w * h + 1
-                else -> w * h
-            }
-            for (y in 0 until height) {
-                val row = start + plane.rowStride * y
-                if (stride == 1 && plane.pixelStride == 1) {
-                    data.position(row)
-                    data.get(out, dst, width)
-                    dst += width
-                } else {
-                    for (x in 0 until width) {
-                        out[dst] = data.get(row + x * plane.pixelStride)
-                        dst += stride
-                    }
-                }
-            }
-        }
-        return out
-    }
-
-    private fun orient(data: ByteArray, degrees: Int): ByteArray {
-        if (degrees == 0) return data
-        val frame = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return data
-        val rotated = Bitmap.createBitmap(frame, 0, 0, frame.width, frame.height,
-            Matrix().apply { setRotate(degrees.toFloat()) }, false)
-        return try {
-            val output = ByteArrayOutputStream()
-            rotated.compress(Bitmap.CompressFormat.JPEG, 80, output)
-            output.toByteArray()
+    private fun publish() {
+        try {
+            if (retired) return
+            val bitmap = pixels.snapshot(rotation())
+            if (retired) bitmap.recycle()
+            else onPreview(bitmap, pixels.nv21, size.width, size.height)
+        } catch (_: Exception) {
+            // A retired preview consumer must never terminate a recording.
         } finally {
-            rotated.recycle()
-            frame.recycle()
+            converting = false
         }
     }
 
     override fun close() {
         retired = true
-        jpegWorker.shutdown()
+        worker.shutdown()
         reader.setOnImageAvailableListener(null, null)
-        handler.post { reader.close() }
+        if (!handler.post { reader.close() }) reader.close()
     }
+}
+
+/** One reusable NV21 and ARGB buffer per preview stream. */
+internal class PreviewPixels(private val w: Int, private val h: Int) {
+    init { require(w > 0 && h > 0 && w % 2 == 0 && h % 2 == 0) }
+    val nv21 = ByteArray(w * h * 3 / 2)
+    private val colors = IntArray(w * h)
+    private var row = ByteArray(w)
+
+    fun copyPlane(index: Int, data: ByteBuffer, rowStride: Int, pixelStride: Int) {
+        require(index in 0..2 && pixelStride > 0)
+        val step = if (index == 0) 1 else 2
+        val columns = w / step
+        val span = (columns - 1) * pixelStride + 1
+        val start = data.position()
+        // The last row may end immediately after its last pixel.
+        require(rowStride >= span && data.remaining() >= (h / step - 1) * rowStride + span)
+        if (span > row.size) row = ByteArray(span)
+        var dst = if (index == 0) 0 else w * h + (2 - index) // V before U
+        for (y in 0 until h / step) {
+            data.position(start + rowStride * y)
+            if (step == 1 && pixelStride == 1) {
+                data.get(nv21, dst, w)
+                dst += w
+            } else {
+                data.get(row, 0, span)
+                for (x in 0 until columns) {
+                    nv21[dst] = row[x * pixelStride]
+                    dst += step
+                }
+            }
+        }
+        data.position(start)
+    }
+
+    fun snapshot(rotation: Int): Bitmap {
+        val start: Int
+        val across: Int
+        val down: Int
+        when (rotation) {
+            0 -> { start = 0; across = 1; down = w }
+            90 -> { start = h - 1; across = h; down = -1 }
+            180 -> { start = w * h - 1; across = -1; down = -w }
+            270 -> { start = (w - 1) * h; across = -h; down = 1 }
+            else -> error("Invalid camera rotation")
+        }
+        // Limited-range BT.601 for display only. Each adjacent pair shares chroma.
+        var src = 0
+        for (y in 0 until h) {
+            var uv = w * h + (y / 2) * w
+            var dst = start + y * down
+            repeat(w / 2) {
+                val v = (nv21[uv++].toInt() and 255) - 128
+                val u = (nv21[uv++].toInt() and 255) - 128
+                val r = 409 * v
+                val g = -100 * u - 208 * v
+                val b = 516 * u
+                repeat(2) {
+                    val light = 298 * ((nv21[src++].toInt() and 255) - 16).coerceAtLeast(0) + 128
+                    colors[dst] = (255 shl 24) or (channel(light + r) shl 16) or
+                        (channel(light + g) shl 8) or channel(light + b)
+                    dst += across
+                }
+            }
+        }
+        val sideways = rotation == 90 || rotation == 270
+        return Bitmap.createBitmap(colors, if (sideways) h else w, if (sideways) w else h, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun channel(value: Int) = (value shr 8).coerceIn(0, 255)
 }

@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics as CC
@@ -40,7 +41,8 @@ import java.util.concurrent.Executor
 internal class Recorder(
     private val context: Context,
     private val onState: (JSONObject) -> Unit,
-    private val onPreview: (ByteArray) -> Unit,
+    private val previewWanted: () -> Boolean,
+    private val onPreview: (Bitmap, ByteArray, Int, Int) -> Unit,
     private val onFile: (String, File, File) -> Unit
 ) : AutoCloseable {
     private val manager = checkNotNull(context.getSystemService(CameraManager::class.java))
@@ -97,6 +99,10 @@ internal class Recorder(
                 publish("idle")
             }
         }
+    }
+
+    fun scanZoom(enlarge: Boolean) {
+        handler.post { active?.setScanZoom(enlarge) }
     }
 
     override fun close() {
@@ -186,6 +192,8 @@ internal class Recorder(
                 .put("previewWidth", p?.size?.width ?: 0).put("previewHeight", p?.size?.height ?: 0)
                 .put("previewGeometry", if (p == null) "none" else "shared_request_unverified_crop")
                 .put("failedCaptures", failedCaptures)
+                .put("earlyKeyframes", times.earlyKeys).put("lastEarlyKeyNs", times.lastEarlyNs)
+                .put("keyRetrySensorNs", times.retryAtSensorNs)
                 .put("sensorTimeSource", if (profile.realtime) "realtime" else "unknown")
                 .put("sensorBounds", profile.characteristics[CC.SENSOR_INFO_ACTIVE_ARRAY_SIZE]?.flattenToString())
                 .put("encoder", profile.encoder).put("targetBitrate", profile.bitrate)
@@ -296,7 +304,7 @@ internal class Recorder(
             }
             val size = profile.preview
             if (size != null && !omitPreview) {
-                val stream = CameraPreview(size, Handler(previewWorker.looper), ::rotation, onPreview)
+                val stream = CameraPreview(size, Handler(previewWorker.looper), ::rotation, previewWanted, onPreview)
                 preview = stream
                 outputs.add(OutputConfiguration(stream.surface))
             } else if (previewOnly) {
@@ -325,15 +333,35 @@ internal class Recorder(
             }
         }
 
-        private fun request(trigger: Boolean = false): Q {
+        // Scan requests are confined to a preview-only session. Preparing a take creates
+        // a fresh session with the device's normal field of view.
+        fun setScanZoom(enlarge: Boolean) {
+            if (!previewOnly || Build.VERSION.SDK_INT < 30) return
+            val current = session ?: return
+            runCatching {
+                val range = profile.characteristics[CC.CONTROL_ZOOM_RATIO_RANGE] ?: return
+                if (range.upper <= 1f || !range.contains(1f)) return
+                val zoom = if (enlarge) minOf(2f, range.upper) else 1f
+                repeatingId = current.setRepeatingRequest(request(zoom = zoom), results, handler)
+            }.onFailure {
+                if (!enlarge) {
+                    // Restore the unmodified preview if the device rejects an explicit ratio.
+                    safely { repeatingId = current.setRepeatingRequest(request(), results, handler) }
+                }
+            }
+        }
+
+        private fun request(trigger: Boolean = false, zoom: Float? = null): Q {
             val builder = checkNotNull(camera).createCaptureRequest(
                 if (previewOnly) CameraDevice.TEMPLATE_PREVIEW else CameraDevice.TEMPLATE_RECORD)
             input?.let { builder.addTarget(it) }
             preview?.let { builder.addTarget(it.surface) }
             val cc = profile.characteristics
+            if (previewOnly && zoom != null && Build.VERSION.SDK_INT >= 30) builder.set(Q.CONTROL_ZOOM_RATIO, zoom)
             builder.set(Q.CONTROL_AE_TARGET_FPS_RANGE, profile.rate)
             if (profile.lockExposure) builder.set(Q.CONTROL_AE_LOCK, locked && wantAE)
             val mode = when {
+                previewOnly && Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE in profile.afModes -> Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 wantFocus && Q.CONTROL_AF_MODE_AUTO in profile.afModes -> Q.CONTROL_AF_MODE_AUTO
                 Q.CONTROL_AF_MODE_CONTINUOUS_VIDEO in profile.afModes -> Q.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                 Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE in profile.afModes -> Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE
@@ -411,12 +439,9 @@ internal class Recorder(
                     if (sample) {
                         lastOutputMs = SystemClock.elapsedRealtime()
                         val file = clip
-                        // A prior preview keyframe may still be queued when a scheduled
-                        // start fires. Reject it only with a comparable sensor clock.
-                        val tick = if (file != null && times.count == 0L && key)
-                            times.match(info.presentationTimeUs) else 0L
-                        val beforeTarget = tick > 0L && tick < startTargetNs
-                        if (file != null && (times.count > 0L || (key && !beforeTarget))) {
+                        if (file != null && times.acceptVideo(info.presentationTimeUs, key, startTargetNs) {
+                                if (state == "starting") requestKeyframe()
+                            }) {
                             val data = checkNotNull(codec.getOutputBuffer(index))
                             data.limit(info.offset + info.size).position(info.offset)
                             file.writeVideo(data.slice(), info.presentationTimeUs, key)

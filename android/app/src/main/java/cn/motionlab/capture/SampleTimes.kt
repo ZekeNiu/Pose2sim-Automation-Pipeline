@@ -23,6 +23,12 @@ internal class SampleTimes(private val realtime: Boolean) {
         private set
     var count = 0L
         private set
+    var earlyKeys = 0
+        private set
+    var lastEarlyNs = 0L
+        private set
+    var retryAtSensorNs = 0L
+        private set
     val frameRate get() = if (count > 1) (count - 1) * 1_000_000.0 /
         (checkNotNull(lastUs) - checkNotNull(firstUs)) else 0.0
     val source get() = if (firstNs > 0 && lastNs > 0) "sensor_realtime" else "unknown"
@@ -38,6 +44,26 @@ internal class SampleTimes(private val realtime: Boolean) {
 
     fun match(us: Long): Long =
         recent.singleOrNull { abs(us * 1000L - it) < 1000L } ?: 0L
+
+    // A sync-frame request can reach a queued input that predates the target.
+    // Wait until the encoder has actually passed the target before asking once
+    // more. An immediate retry can just select another queued pre-target frame.
+    fun acceptVideo(us: Long, key: Boolean, targetNs: Long, requestAgain: () -> Unit): Boolean {
+        if (count > 0L) return true
+        if (!key && (earlyKeys == 0 || retryAtSensorNs != 0L)) return false
+        val tick = match(us)
+        if (!key) {
+            if (tick > 0L && tick >= targetNs) {
+                retryAtSensorNs = tick
+                requestAgain()
+            }
+            return false
+        }
+        if (tick == 0L || tick >= targetNs) return true
+        lastEarlyNs = tick
+        earlyKeys++
+        return false
+    }
 
     fun sample(us: Long): Long {
         require(us >= 0 && (lastUs == null || us > checkNotNull(lastUs))) { "录像时间戳没有递增" }

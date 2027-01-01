@@ -197,11 +197,13 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         previewText.show(when {
             ui.identifying -> ui.identity
             state == "error" -> "取景已停止"
-            ui.scanning -> "对准电脑上的配对码"
+            ui.scanning -> ""
             !ui.active -> "相机已关闭"
             noPreview -> "当前规格无实时预览"
             running && !ui.connected -> "连接中断  ·  本机录像"
             state == "recording" -> "已写入 ${data.optLong("frames")} 帧"
+            state == "idle" && ui.connected -> "取景中  ·  尚未录像"
+            state == "idle" -> "等待电脑连接"
             spec.isNotEmpty() && state != "saved" -> spec
             else -> "手机取景"
         })
@@ -233,7 +235,7 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         title.show(titleText)
         detail.show(when {
             state == "error" -> issue.ifBlank { ui.connection }
-            ui.scanning -> "连接同一局域网，在电脑「视频」页选择「现场采集 → 添加手机」。"
+            ui.scanning -> "在同一网络的电脑上点「现场采集 → 添加手机」。将配对码放在框中央，太小时请靠近。"
             !ui.active -> if (ui.connection == "尚未连接") "连接电脑后即可扫码配对。" else ui.connection
             lost -> ui.connection
             state == "ready" -> "等待电脑开始录像，请保持取景稳定。"
@@ -242,7 +244,7 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
             state == "starting" -> "正在等待第一帧写入。"
             state == "stopping" -> "请保持应用在前台。"
             state == "preparing" -> "正在试录并核实录像参数。"
-            else -> "在电脑分配机位，然后准备录像。"
+            else -> "在电脑分配机位，点机位旁的「••• → 录像参数」设置帧率和分辨率。"
         })
         detail.setTextColor(if (lost || state == "error") ochre else ink)
         indicator.show(when {
