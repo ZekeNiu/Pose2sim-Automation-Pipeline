@@ -48,13 +48,14 @@ from .lab_metrics import paired_model
 from .analysis_run import recover_analysis, run_analysis
 from .lab_projects import (
     fresh,
-    new_trial,
     copy_project,
     demo_project,
     trial_dirs,
     videos,
 )
 from .lab_canvas import CameraView
+from .lab_trial_view import populate_projects, retake, review_recordings, show_trial
+from .trial_recordings import next_trial
 from .lab_results import Results, ForceControls, ForceInputs
 from .lab_studio import Studio
 from .paths import WORKSPACE_ROOT, CODE_ROOT, PROJECTS_DIR, SPORTS3D_PYTHON, ensure_workspace
@@ -291,8 +292,11 @@ class LabWindow(QMainWindow):
         self.required(self.project_play, replayable, "请先生成轨迹或配套的运动文件和模型")
         reports = bool(selected and next(self.workspace.output_dir.rglob("*关节活动度.html"), None))
         self.required(self.project_report, mot or reports, "请先生成运动文件或分析报告")
-        for item in [self.edit_top, self.edit_video, self.review_video, self.open_video]:
+        for item in [self.edit_top, self.edit_video, self.review_video]:
             self.required(item, paths, "请先导入录像")
+        self.required(self.open_video, selected and (paths or self.has_originals), "请先导入录像")
+        for item in (self.retake_btn, self.video_retake, self.manage_recordings, self.add_recordings, self.project_review):
+            self.required(item, selected and not self.batch, "请单独导入需要编辑的试次" if selected else "请先选择项目")
         self.required(self.preview_camera, has_capture, "请先添加设备或填写地址")
         for j, valid in enumerate([True, replayable or has_project_video, paths, mot]):
             self.required(
@@ -318,6 +322,9 @@ class LabWindow(QMainWindow):
         has_config = selected and (self.workspace.project_dir / "Config.toml").is_file()
         ready = selected and (len(paths) >= 2 or mot)
         reason = "请至少导入两路录像，或使用已有运动文件"
+        if selected and not self.recordings_ready and not mot:
+            ready = False
+            reason = "请在视频页核对录像与机位"
         self.required(self.original_btn, ready and has_config, reason if not ready else "请先保存设置")
         self.required(self.compute_btn, ready, reason)
         self.required(self.reload_all, len(paths) >= 2, "重新计算至少需要两路原片")
@@ -565,9 +572,9 @@ class LabWindow(QMainWindow):
     def project_page(self):
         self.list = QListWidget()
         self.list.setStyleSheet(
-            "QListWidget{border:0;background:white;padding:0;} QListWidget::item{height:43px;border-radius:7px;padding-left:8px;} QListWidget::item:selected{background:#eeeee9;color:#171714;} QListWidget::item:hover:!selected{background:#f7f7f5;}"
+            "QListWidget{border:0;background:white;padding:0;} QListWidget::item{height:61px;border-radius:7px;padding-left:8px;} QListWidget::item:selected{background:#eeeee9;color:#171714;} QListWidget::item:hover:!selected{background:#f7f7f5;}"
         )
-        self.list.itemClicked.connect(lambda item: self.choose_name(item.text()))
+        self.list.itemClicked.connect(lambda item: self.choose_name(item.data(Qt.UserRole)))
         self.list.itemDoubleClicked.connect(lambda item: self.go(2))
         self.project_title = label("打开一个项目", "heading")
         self.description = note("从包含视频的工作区继续，也可先复制官方示例体验。")
@@ -575,17 +582,22 @@ class LabWindow(QMainWindow):
         self.summary = note("")
         self.project_play = btn("回放", self.preview, "play")
         self.project_report = btn("查看报告", self.view_report, "open")
+        self.retake_btn = btn("新建补拍", lambda: retake(self))
+        self.project_review = btn("核对录像与机位", lambda: review_recordings(self), primary=True)
+        self.related = btn("关联试次", None)
         self.project_detail = col(
-            self.project_title,
+            box((self.project_title, 1), self.related),
             self.description,
             (box(*self.thumbs), 1),
             self.summary,
             line(),
             box(
                 btn("新试次", self.create_trial, "add"),
+                self.retake_btn,
                 None,
                 self.project_play,
                 self.project_report,
+                self.project_review,
             ),
             gap=15,
         )
@@ -612,9 +624,11 @@ class LabWindow(QMainWindow):
         )
 
     def refresh_picker(self):
-        self.list.clear()
         names = sorted(list_projects(), key=lambda n: (PROJECTS_DIR / n).stat().st_mtime, reverse=True)
-        self.list.addItems(names)
+        self.project_names = names
+        self.sheets = populate_projects(self.list, [PROJECTS_DIR / n for n in names])
+        if self.workspace and self.workspace.name in names:
+            self.list.setCurrentRow(names.index(self.workspace.name))
 
     def choose_name(self, name):
         if not name or self.busy:
@@ -668,9 +682,6 @@ class LabWindow(QMainWindow):
     def reload_project(self):
         w = self.workspace
         self.refresh_picker()
-        matches = self.list.findItems(w.name, Qt.MatchExactly)
-        if matches:
-            self.list.setCurrentItem(matches[0])
         status = w.status()
         self.batch = status.is_batch
         self.setup.load(
@@ -684,7 +695,8 @@ class LabWindow(QMainWindow):
             self.trials.addItem(f"单次测试　·　{len(videos(t))} 机位" if t == w.project_dir else t.name, str(t))
         self.trials.blockSignals(False)
         self.project_stack.setCurrentIndex(1)
-        self.project_title.setText(w.name)
+        self.project_title.setText(self.project_title.fontMetrics().elidedText(w.name, Qt.ElideMiddle, 330))
+        self.project_title.setToolTip(w.name)
         self.description.setText(status.kind + "　 ·　 " + status.recommended_action)
         self.show_calibration_source(status)
         self.analysis_status.setText("\n".join(status.summary_lines()))
@@ -706,12 +718,16 @@ class LabWindow(QMainWindow):
         files = videos(self.trial)
         if self.trial == self.workspace.project_dir:
             self.trials.setItemText(self.trials.currentIndex(), f"单次测试　·　{len(files)} 机位")
-        self.summary.setText(
-            f"当前试次　{self.trial.name}　　 {len(files)} 个机位　　 {len(list((self.trial / 'kinematics').glob('*.mot')))} 份运动文件"
-        )
-        self.files.setPlainText(
-            "\n".join(f"{i + 1:02d}　 {p.name}" for i, p in enumerate(files)) or "还没有正式录像"
-        )
+        relations = show_trial(self)
+        count = len(list((self.trial / 'kinematics').glob('*.mot')))
+        summary = f"当前试次　{self.trial.name}　　{self.recording_status.text()}　　{count} 份运动文件"
+        lines = (self.summary.fontMetrics().elidedText(s, Qt.ElideMiddle, 530) for s in (summary, *relations))
+        self.summary.setText("\n".join(lines))
+        self.summary.setToolTip(summary + "\n" + self.files.toPlainText())
+        if not self.recordings_ready and not self.batch:
+            detail = self.recording_status.toolTip() or self.files.toPlainText()
+            self.description.setText(self.description.fontMetrics().elidedText(detail.splitlines()[0], Qt.ElideRight, 520))
+        self.add_recordings.setText("添加同次录像" if self.has_originals else "导入正式录像")
         self.force.refresh(self.trial)
         self.estimate_force.setChecked(False)
         self.estimate_force.setEnabled(bool(files))
@@ -721,12 +737,15 @@ class LabWindow(QMainWindow):
         self.studio.cache.clear()
         self.studio.reload()
         self.update_controls()
+        previews = self.recording_previews or [(p.stem, p) for p in files]
         for i in range(2):
+            caption = "暂无画面"
             image = None
-            if i < len(files):
+            if i < len(previews):
                 import cv2
 
-                cap = cv2.VideoCapture(str(files[i]))
+                caption, source = previews[i]
+                cap = cv2.VideoCapture(str(source))
                 try:
                     ok, image = cap.read()
                     if not ok:
@@ -734,8 +753,8 @@ class LabWindow(QMainWindow):
                 finally:
                     cap.release()
             for w in [self.thumbs[i], self.video_thumbs[i]]:
-                w.show_frame(f"{i + 1:02d}   {files[i].stem}" if image is not None else "暂无画面", image)
-                w.setVisible(i == 0 or len(files) > 1)
+                w.show_frame(caption, image)
+                w.setVisible(i == 0 or len(previews) > 1)
 
     def need(self):
         if not self.workspace:
@@ -762,7 +781,7 @@ class LabWindow(QMainWindow):
             reuse = w.status().has_calibration_toml and confirm(
                 self, "复用相机参数", "机位、镜头、分辨率和方向均未改变时可继续。选择取消将只复制分析参数。"
             )
-            self.choose_name(new_trial(w, name, reuse).name)
+            self.choose_name(next_trial(w, name, reuse).name)
             self.go(3 if reuse else 2)
 
     def import_project(self):
@@ -787,7 +806,12 @@ class LabWindow(QMainWindow):
         self.video_thumbs = [CameraView(), CameraView()]
         self.files = QPlainTextEdit()
         self.files.setReadOnly(True)
-        self.files.setMaximumHeight(108)
+        self.files.setMaximumHeight(124)
+        self.files.setAccessibleName("原片来源与机位核对结果")
+        self.recording_status = label("", "heading")
+        self.manage_recordings = btn("核对录像与机位", lambda: review_recordings(self))
+        self.add_recordings = btn("导入正式录像", lambda: self.media("videos"), "folder", True)
+        self.video_retake = btn("新建补拍", lambda: retake(self))
         self.addresses = QPlainTextEdit()
         self.addresses.setPlaceholderText("0\n1\n或每行一条 rtsp:// 局域网视频地址")
         self.addresses.setMaximumHeight(125)
@@ -805,9 +829,10 @@ class LabWindow(QMainWindow):
         self.cameras.addWidget(
             col(
                 (box(*self.video_thumbs, gap=14), 1),
+                box((self.recording_status, 1), self.manage_recordings, self.video_retake),
                 self.files,
                 box(
-                    btn("导入正式录像", lambda: self.media("videos"), "folder", True),
+                    self.add_recordings,
                     self.review_video,
                     self.edit_video,
                     None,
@@ -856,7 +881,7 @@ class LabWindow(QMainWindow):
 
     def open_originals(self):
         source = self.trial / "source/videos"
-        self.open_path(source if source.is_dir() and any(source.glob("cam*")) else self.trial / "videos")
+        self.open_path(source if videos(source.parent) else self.trial / "videos")
 
     def reset_sync(self):
         self.cam_sync.setChecked(False)
@@ -908,28 +933,21 @@ class LabWindow(QMainWindow):
         }
         files = QFileDialog.getOpenFileNames(
             self,
-            "选择全部机位文件",
+            "选择同一次动作的录像" if kind == "videos" else "选择全部机位文件",
             "",
             masks.get(kind, "资料 (*.mp4 *.mov *.avi *.mkv *.png *.jpg *.jpeg *.tiff)"),
         )[0]
         if not files:
             return
+        if kind == "videos":
+            review_recordings(self, [Path(p) for p in files])
+            return
         paths = ordered_inputs(self, files)
         if not paths:
             return
-        if kind == "videos" and (videos(w.project_dir) or w.status().has_pose or w.status().has_kinematics):
-            if not confirm(
-                self, "已有录像", "新录像会作为独立试次导入。请选择新名称并核对机位，原试次会保留。"
-            ):
-                return
-            self.create_trial()
-            if self.workspace is w:
-                return
-            w = self.workspace
         if kind == "external" and any((w.project_dir / "calibration" / p.name).exists() for p in paths):
             raise ValueError("存在同名校准文件，请先更名或使用新试次。")
         importer = {
-            "videos": w.import_trial_videos,
             "intrinsics": w.import_intrinsics,
             "extrinsics": w.import_extrinsics,
             "external": w.import_external_calibration,

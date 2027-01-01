@@ -14,7 +14,7 @@ import time
 import toml
 
 from .paths import WORKSPACE_ROOT, assert_under_workspace, sanitize_project_name
-from .workspace import ANALYSIS_RESULT_DIRS, ANALYSIS_RESULT_FILES, ProjectWorkspace, VIDEO_EXTENSIONS
+from .workspace import ANALYSIS_RESULT_DIRS, ANALYSIS_RESULT_FILES, ProjectWorkspace, TRIAL_RECORD, VIDEO_EXTENSIONS
 
 
 def videos(trial: Path) -> list[Path]:
@@ -23,7 +23,7 @@ def videos(trial: Path) -> list[Path]:
 
 
 def trial_dirs(project: Path) -> list[Path]:
-    trials = [project] if videos(project) or (project / "kinematics").exists() else []
+    trials = [project] if videos(project) or (project / "kinematics").exists() or (project / TRIAL_RECORD).is_file() else []
     for path in sorted(project.glob("*")):
         if path.name.startswith(".") or path.name in {
             "source",
@@ -32,7 +32,8 @@ def trial_dirs(project: Path) -> list[Path]:
             "forcepose",
         }:
             continue
-        if path.is_dir() and (videos(path) or (path / "kinematics").exists() or (path / "pose-3d").exists()):
+        if path.is_dir() and (videos(path) or (path / TRIAL_RECORD).is_file()
+                              or (path / "kinematics").exists() or (path / "pose-3d").exists()):
             trials.append(path)
     return trials or [project]
 
@@ -65,8 +66,8 @@ def copy_project(name: str, source: Path, *, demo: bool = False) -> ProjectWorks
     w = fresh(name)
     if source.resolve() in w.project_dir.resolve().parents:
         raise ValueError("无法将目录复制到其自身。")
-    if not (source / "Config.toml").is_file() and not videos(source):
-        raise ValueError("请选择包含 Config.toml 或 videos 的项目文件夹。")
+    if not (source / "Config.toml").is_file() and not videos(source) and not (source / TRIAL_RECORD).is_file():
+        raise ValueError("请选择包含配置、机位记录或工作录像的项目文件夹。")
     with tempfile.TemporaryDirectory(dir=WORKSPACE_ROOT) as tmp:
         new = Path(tmp) / "trial"
         shutil.copytree(source, new)
@@ -95,7 +96,7 @@ def demo_project(name="MotionLab_Demo"):
     return copy_project(name, source, demo=True)
 
 
-def new_trial(src: ProjectWorkspace, name: str, reuse: bool) -> ProjectWorkspace:
+def new_trial(src: ProjectWorkspace, name: str, reuse: bool, *, prepare=None) -> ProjectWorkspace:
     """A sibling trial is also readable by the original single-project pipeline."""
     out = fresh(name)
     if src.status().is_batch:
@@ -120,6 +121,8 @@ def new_trial(src: ProjectWorkspace, name: str, reuse: bool) -> ProjectWorkspace
                 cfg["calibration"]["calibration_type"] = "convert"
                 cfg["calibration"].setdefault("convert", {})["convert_from"] = "anipose"
             (folder / "Config.toml").write_text(toml.dumps(cfg), encoding="utf-8")
+        if prepare:
+            prepare(folder)
         _publish_project(folder, out.project_dir)
     return out
 

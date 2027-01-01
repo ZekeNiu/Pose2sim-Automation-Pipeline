@@ -26,6 +26,7 @@ from .video import VideoInfo, extract_calibration_video_frames, inspect_video, n
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".m4v", ".webm"}
+TRIAL_RECORD = Path("source/videos/recordings.json")
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 ANALYSIS_RESULT_DIRS = ["pose", "pose-sync", "pose-associated", "pose-3d", "kinematics"]
 ANALYSIS_RESULT_FILES = ["logs.txt", "opensim.log"]
@@ -178,9 +179,11 @@ class ProjectWorkspace:
             active = {p for p in current.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS}
             if active == set(expected):
                 return [inspect_video(path) for path in expected]
+        if (self.project_dir / TRIAL_RECORD).exists():
+            raise ValueError(f"试次「{self.name}」已有机位记录。请在 MotionLab 的「视频 → 核对录像与机位」中添加或修正。")
         self.create()
         infos: list[VideoInfo] = []
-        with tempfile.TemporaryDirectory(dir=self.project_dir) as tmp:
+        with tempfile.TemporaryDirectory(dir=self.project_dir, prefix=".import-") as tmp:
             stage = Path(tmp)
             raw = stage / "source" / "videos"
             active = stage / "videos"
@@ -196,23 +199,27 @@ class ProjectWorkspace:
                 infos.append(replace(info_after, rotation=info_before.rotation,
                                      path=self.project_dir / "videos" / output.name))
             (raw / ".imported").touch()
-            archive = self.project_dir / "source/_archive" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            moves = []
-            try:
-                for replacement in (raw, active):
-                    relative = replacement.relative_to(stage)
-                    target = self.project_dir / relative
+            self.publish_videos(stage)
+        return infos
+
+    def publish_videos(self, stage: Path) -> None:
+        """Exchange the whole import, including its original files and assignment record."""
+        archive = self.project_dir / "source/_archive" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        moves = []
+        try:
+            for relative in (Path("source/videos"), Path("videos")):
+                target = self.project_dir / relative
+                if target.exists():
                     backup = (archive if any(target.iterdir()) else stage / "previous") / relative
                     backup.parent.mkdir(parents=True, exist_ok=True)
                     target.rename(backup)
                     moves.append((backup, target))
-                    replacement.rename(target)
-                    moves.append((target, replacement))
-            except OSError:
-                for src, dest in reversed(moves):
-                    src.rename(dest)
-                raise
-        return infos
+                (stage / relative).rename(target)
+                moves.append((target, stage / relative))
+        except OSError:
+            for src, dest in reversed(moves):
+                src.rename(dest)
+            raise
 
     def import_intrinsics(self, files: list[Path]) -> list[Path]:
         return self._import_calibration_media("intrinsics", files)
