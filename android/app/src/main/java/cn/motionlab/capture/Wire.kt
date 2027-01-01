@@ -136,6 +136,17 @@ internal class Wire(endpoint: Endpoint, connect: (Socket, String, Int) -> Unit) 
     }
 
     fun timeout(ms: Int) { socket.soTimeout = ms }
+    var mediaSession: String? = null
+        private set
+
+    fun sendFrame(frame: MonitorFrame) {
+        val header = frame.meta.toString().toByteArray()
+        require(header.size in 2..8192 && frame.bytes.size in 1..1048576)
+        val output = socket.outputStream
+        val sizes = java.nio.ByteBuffer.allocate(8).putInt(header.size).putInt(frame.bytes.size)
+        output.write(sizes.array() + header)
+        output.write(frame.bytes)
+    }
     @Synchronized fun send(json: JSONObject) {
         socket.outputStream.write((json.toString() + "\n").toByteArray())
     }
@@ -155,14 +166,19 @@ internal class Wire(endpoint: Endpoint, connect: (Socket, String, Int) -> Unit) 
         throw IOException("Control message too large")
     }
 
-    fun login(peer: Endpoint, device: String, model: String, os: String, transfer: Boolean): Endpoint {
+    fun login(peer: Endpoint, device: String, model: String, os: String, transfer: Boolean,
+              media: String? = null): Endpoint {
         val hello = message("hello").put("v", 1).put("device", device)
             .put("name", model).put("model", model).put("os", os)
             .put(if (peer.paired) "token" else "pair", peer.credential)
-            .put("channel", if (transfer) "transfer" else "control")
+            .put("channel", if (media != null) "media" else if (transfer) "transfer" else "control")
+            .put("session", media)
         send(hello)
         val answer = read()
         require(answer.getString("type") == "welcome")
+        mediaSession = answer.optString("session").takeIf {
+            answer.optInt("media") == 1 && it.matches(Regex("[a-f0-9]{32}"))
+        }
         return peer.copy(credential = answer.optString("token", peer.credential), wifi = null).also { require(it.paired) }
     }
 

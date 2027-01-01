@@ -28,6 +28,16 @@ class CaptureService : Service() {
     private val images = Executors.newSingleThreadExecutor()
     private val decoding = AtomicBoolean()
     private val drawing = AtomicBoolean()
+    private val monitor = Monitor()
+    private val power by lazy { getSystemService(PowerManager::class.java) }
+    @Volatile private var thermal = PowerManager.THERMAL_STATUS_NONE
+    @Volatile private var controls = JSONObject()
+    @Volatile private var viewConfig: JSONObject? = null
+    @Volatile private var response = ""
+    @Volatile internal var dim = false
+        private set
+    internal val mirror get() = (if (state in inFlight) current.optJSONObject("config")
+        else viewConfig)?.optBoolean("mirror") == true
     @Volatile private var lastImage = 0L
     @Volatile private var scanner: PairScanner? = null
     private var invitation: Endpoint? = null
@@ -146,8 +156,9 @@ class CaptureService : Service() {
                 main.post { if (generation == gen) consume(copy) }
             },
             { !paused && ((!hidden && frame != null) || link?.wantsPreview == true) },
-            { bitmap, nv21, w, h, view ->
-                if (generation == gen && !paused) process(bitmap, nv21, w, h, view, gen)
+            { (!hidden && frame != null) || (link?.wantsPreview == true && link?.binary != true) },
+            { bitmap, nv21, w, h, view, meta, evidence ->
+                if (generation == gen && !paused) process(bitmap, nv21, w, h, view, gen, meta, evidence)
             },
             { _, _, _ -> main.post { if (generation == gen) changed() } },
             { focus -> main.post {
@@ -155,10 +166,12 @@ class CaptureService : Service() {
                     focusState = focus
                     changed()
                 }
-            } }
+            } },
+            { if (generation == gen) link else null }
         )
         recorder = camera
         caps = camera.capabilities().getJSONArray("caps")
+        controls = camera.controls()
         require(caps.length() > 0)
     }
 
@@ -192,10 +205,11 @@ class CaptureService : Service() {
             .put("audio", false).put("stabilize", false).put("lockFocus", false).put("lockExposure", false))
     }
 
-    private fun process(bitmap: Bitmap, nv21: ByteArray, width: Int, height: Int, view: FocusFrame, gen: Int) {
+    private fun process(bitmap: Bitmap?, nv21: ByteArray, width: Int, height: Int, view: FocusFrame,
+                        gen: Int, meta: JSONObject, evidence: PreviewEvidence) {
         // Keep at most one UI update and one scan/network job in flight. The local
         // view never waits for a JPEG, the network or a QR decode.
-        if (!hidden && frame != null && drawing.compareAndSet(false, true)) {
+        if (bitmap != null && !hidden && frame != null && drawing.compareAndSet(false, true)) {
             main.post {
                 try { if (gen == generation && !paused && !hidden) frame?.invoke(bitmap, view) }
                 finally { drawing.set(false) }
@@ -204,6 +218,14 @@ class CaptureService : Service() {
         val scan = scanner
         val remote = link
         if (scan == null && remote?.wantsPreview != true) return
+        if (scan == null && remote != null && remote.binary) {
+            if (meta.optString("capture") != (if (state in inFlight) id else "")) return
+            if (meta.optString("requestedPreview") == "source" && meta.optString("capture").isNotEmpty()
+                && !remote.forceJpeg) return
+            monitor.offer(remote, nv21, width, height, meta,
+                thermal >= PowerManager.THERMAL_STATUS_SEVERE || meta.optBoolean("protect"), evidence)
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         if (now - lastImage < (if (scan == null) 200 else 110) ||
             images.isShutdown || !decoding.compareAndSet(false, true)) return
@@ -214,7 +236,8 @@ class CaptureService : Service() {
                 if (scan == null) {
                     if (remote != null && remote === link && remote.wantsPreview) {
                         val bytes = ByteArrayOutputStream()
-                        if (bitmap.compress(Bitmap.CompressFormat.JPEG, 75, bytes) && !paused) remote.frame(bytes.toByteArray())
+                        if (bitmap?.compress(Bitmap.CompressFormat.JPEG, 75, bytes) == true && !paused)
+                            remote.frame(bytes.toByteArray())
                     }
                     return@execute
                 }
@@ -276,6 +299,7 @@ class CaptureService : Service() {
         val incoming = data.optString("capture")
         if (incoming.isEmpty()) {
             if (paused || !previewOpen) return
+            viewConfig = data.optJSONObject("config")
             val wasOpening = cameraOpening
             cameraOpening = false
             if (data.optString("state") == "error") {
@@ -321,7 +345,13 @@ class CaptureService : Service() {
 
     private fun statusPacket(): JSONObject {
         val out = JSONObject(current.toString())
+        thermal = power.currentThermalStatus
         return out.put("type", "status").put("caps", caps)
+            .put("remote", true).put("controls", controls).put("commandResult", response)
+            .put("hidden", hidden).put("dim", dim).put("thermal", thermal)
+            .put("viewConfig", viewConfig).put("focusMessage", focusState?.message)
+            .put("previewSent", link?.videoSent).put("previewNetworkSkips", link?.videoSkips)
+            .put("previewEncoderSkips", monitor.skipped)
             .put("paused", paused).put("cameraOpening", cameraOpening)
             .put("previewFailed", previewFailed)
             .put("focusState", focusState?.state)
@@ -340,6 +370,7 @@ class CaptureService : Service() {
                 peer = target
                 note = text
                 if (target == null && state == "recording") note += "，本机继续录像"
+                if (target != null && state == "saved" && !previewOpen) preview()
                 changed()
             } },
             { obj -> received { control(obj) } },
@@ -357,6 +388,11 @@ class CaptureService : Service() {
             return
         }
         if (cmd == "identify") { identify?.invoke(); return }
+        if (cmd == "camera" || cmd == "focus") {
+            response = runCatching { remote(cmd, obj) }.getOrDefault("未能应用，请检查手机和所选参数")
+            changed()
+            return
+        }
         if (cmd == "resumeCamera") {
             if (paired && paused && !scanning && state !in inFlight) resumeCamera()
             return
@@ -375,6 +411,9 @@ class CaptureService : Service() {
                     current = JSONObject().put("state", "preparing").put("capture", requested).put("prepareRxNs", received)
                     identity.remember(current, owner.pin)
                     previewOpen = false
+                    viewConfig = null
+                    monitor.reset()
+                    link?.clearPreview()
                     focusState = null
                     val settings = obj.getJSONObject("config")
                     settings.put("capture", requested).put("device", identity.device)
@@ -413,6 +452,48 @@ class CaptureService : Service() {
                     .put("message", "未能开始，请检查手机存储空间、拍摄参数和连接后重试"))
             }
         }
+    }
+
+    private fun remote(cmd: String, obj: JSONObject): String {
+        if (!active || !paired || scanning) return "请先连接手机"
+        if (cmd == "focus") {
+            val stateNow = focusState ?: return "相机尚未就绪"
+            val frame = FocusFrame(obj.getLong("session"), obj.getInt("rotation"))
+            if (frame.session != stateNow.session || paused || cameraOpening || state in filming || state == "preparing")
+                return "取景已改变或正在录像，请重新核对画面"
+            if (obj.optBoolean("auto")) {
+                if (!stateNow.canAuto) return "当前无法恢复自动对焦"
+                recorder?.autoFocus(frame)
+            } else {
+                if (!stateNow.canTap) return "当前镜头不支持点按对焦"
+                val x = obj.getDouble("x").toFloat()
+                val y = obj.getDouble("y").toFloat()
+                require(x in 0f..1f && y in 0f..1f)
+                recorder?.focus(frame, x, y, obj.optBoolean("lock"),
+                    obj.optString("crop").takeIf { it.isNotBlank() && it != "null" },
+                    obj.optString("lens").takeIf { it.isNotBlank() && it != "null" }, obj.optBoolean("source"))
+            }
+            return "已请求对焦，请核对镜头回报"
+        }
+        val options = obj.getJSONObject("options")
+        if (options.has("dim")) dim = options.getBoolean("dim")
+        if (options.has("hidden") && !paused) hideLocal(options.getBoolean("hidden"))
+        if (options.has("pause")) {
+            if (state in inFlight) return "准备或录像中无法暂停相机"
+            if (options.getBoolean("pause")) pauseCamera() else resumeCamera()
+        }
+        if (options.has("lens")) {
+            if (state in inFlight || paused || cameraOpening) return "请在待机取景时调整参数"
+            if (recorder?.canPreview(options) != true) return "该组合无法取景，请确认镜头、帧率和曝光设置"
+            cameraOpening = true
+            previewOpen = true
+            focusState = null
+            link?.clearPreview()
+            monitor.reset()
+            recorder?.prepare(options.put("capture", "").put("device", identity.device).put("audio", false))
+            return "正在应用取景参数，请核对设备回报"
+        }
+        return "已收到相机操作，请核对手机状态"
     }
 
     private fun cancelPrepare() {
@@ -462,9 +543,14 @@ class CaptureService : Service() {
     }
 
     internal fun hideLocal(hide: Boolean) {
-        if (!active || paused || state !in inFlight) return
+        if (!active || paused || scanning) return
         hidden = hide
-        refresh?.invoke()
+        changed()
+    }
+
+    internal fun brightness() {
+        dim = !dim
+        changed()
     }
 
     internal fun retry(id: String) {
@@ -496,6 +582,7 @@ class CaptureService : Service() {
             (peer ?: identity.load())?.let { identity.remember(idle, it.pin) }
         }
         val old = link
+        monitor.reset()
         link = null
         old?.close()
         peer = null
@@ -517,6 +604,7 @@ class CaptureService : Service() {
         paused = false
         previewFailed = false
         hidden = false
+        dim = false
         focusState = null
         current = JSONObject().put("state", "idle").put("capture", "")
         scanner = null
@@ -537,6 +625,7 @@ class CaptureService : Service() {
             recorder?.close()
         }
         images.shutdown()
+        monitor.close()
         super.onDestroy()
     }
 }

@@ -192,14 +192,22 @@ class StickView(Orbit, QWidget):
 
             def project(v):
                 a, b, _ = rot @ (v - center)
-                return QPointF(w / 2 + a * scale, h / 2 - b * scale)
+                return QPointF(w / 2 + a * scale, h / 2 - b * scale) + getattr(self, "pan", QPointF())
 
             p.setPen(pen("#e7e7e1", 1))
-            for i in np.arange(-1, 1.01, 0.25):
+            for i in np.arange(-1, 1.01, 0.25) if getattr(self, "show_ground", True) else ():
                 for a, b in (([i, 0, -1], [i, 0, 1]), ([-1, 0, i], [1, 0, i])):
                     p.drawLine(
                         project(center * np.array([1, 0, 1]) + a), project(center * np.array([1, 0, 1]) + b)
                     )
+            if getattr(self, "axes", False):
+                origin = QPointF(51, h-48)
+                for j, color in enumerate(("#983f32", "#20654a", "#365f91")):
+                    dx, dy, _ = rot[:, j]
+                    end = origin+QPointF(float(dx)*29, -float(dy)*29)
+                    p.setPen(pen(color, 1.5))
+                    p.drawLine(origin, end)
+                    p.drawText(end+QPointF(3, 2), "XYZ"[j])
             pts = {k: project(v) for k, v in data.items()}
             for a, b in LINKS:
                 if a not in pts or b not in pts:

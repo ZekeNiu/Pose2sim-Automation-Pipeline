@@ -321,7 +321,7 @@ class CaptureStore:
                 file.rename(file.with_name(f"{item['name']}.{uuid4().hex}.bad"))
                 raise ValueError(f"{item['name']} 与手机原件不一致，请重新回传。")
         paths.workspace_path(folder / "raw_pts.jsonl")
-        meta, report = capture_media.check_phone(folder, capture, device)
+        meta, report = capture_media.check_phone(folder, capture, device, events=slot.get("events", ()))
         requested = data["data"].get("configs", {}).get(device, {})
         if requested:
             if any(requested.get(k) != report[k] for k in ("width", "height")):
@@ -355,9 +355,33 @@ class CaptureStore:
         """Reconcile an interrupted file verification or journalled publication."""
         data = self.status(capture)
         for device, slot in data["devices"].items():
+            if device in data["data"].get("local", {}) and not slot["files"]:
+                folder = _folder(capture, device)
+                if (folder / "meta.json").is_file():
+                    self.finish_local(capture, device)
+                continue
             if slot["state"] != "published" and slot["files"] and slot["received"] == slot["total"]:
                 self.finish(capture, device)
         return self.status(capture)
+
+    def finish_local(self, capture, device):
+        """Local writers already own the inbox files. Apply the same checks as an upload."""
+        data = self.status(capture)
+        slot = _slot(data, device)
+        if device not in data["data"].get("local", {}):
+            raise ValueError("该机位未登记为电脑采集。")
+        if slot["state"] == "published":
+            return data
+        folder = _folder(capture, device)
+        manifest = []
+        for name in _LIMITS:
+            file = paths.workspace_path(folder / name)
+            manifest.append(dict(name=name, size=file.stat().st_size, sha256=recordings._digest(file)))
+        self.offer(capture, device, manifest)
+        with self._change(capture, mirror=True) as updated:
+            row = _slot(updated, device)
+            row.update(received=row["total"], message="电脑录像已封装，正在核对")
+        return self.finish(capture, device)
 
     def import_files(self, capture, device, folder: Path):
         """Use the same digest and publication checks for a USB export."""
@@ -418,8 +442,11 @@ class CaptureStore:
         if not ready:
             return
         existing = {row.camera for row in previous.recordings}
+        def origin(device):
+            kind = "电脑录像" if device in data["data"].get("local", {}) else "手机录像"
+            return f"{kind} {capture[:8]} / {device[:8]}"
         missing = [recordings.Recording(_folder(capture, device) / "video.mp4", data["cameras"][device],
-                                        f"手机录像 {capture[:8]} / {device[:8]}", slot["files"][0]["sha256"])
+                                        origin(device), slot["files"][0]["sha256"])
                    for device, slot in ready.items() if data["cameras"][device] not in existing]
         if missing and recordings.protected(w, previous):
             raise ValueError("项目已有受保护的输入或结果，请核对后手动处理。")

@@ -112,7 +112,8 @@ def _solve_position(rows, centers, views, depths):
 
 
 def triangulate(
-    cameras: dict[str, Camera], points: dict[str, Points2D], reprojection_limit: float
+    cameras: dict[str, Camera], points: dict[str, Points2D], reprojection_limit: float,
+    *, diagnostics: dict | None = None,
 ) -> tuple[Points3D, float | None]:
     """Undistort and solve each keypoint by DLT, rejecting negative depth and outliers."""
     import cv2
@@ -128,15 +129,19 @@ def triangulate(
             if np.isfinite(xy).all():
                 block = xy[:, None] * camera.extrinsic[2] - camera.extrinsic[:2]
                 block *= camera.matrix[[0, 1], [0, 1]][:, None]
-                observations.setdefault(key, []).append((block, camera.center, camera.extrinsic[2]))
+                observations.setdefault(key, []).append((block, camera.center, camera.extrinsic[2], name))
 
     result, errors = {}, []
     for key, observations_for_key in observations.items():
         n = len(observations_for_key)
+        if diagnostics is not None:
+            diagnostics[key] = {"views": [v[3] for v in observations_for_key], "reason": "缺少第二视角"}
         if n < 2:
             continue
-        rows, centers, depths = map(np.asarray, zip(*observations_for_key))
+        rows, centers, depths, names = zip(*observations_for_key)
+        rows, centers, depths = map(np.asarray, (rows, centers, depths))
         all_views = tuple(range(n))
+        inliers = all_views
         fit = _solve_position(rows, centers, all_views, depths)
         if n > 2 and (fit is None or max(fit[1]) > reprojection_limit):
             # Each pair proposes a hypothesis. Only accept a strict majority of cameras.
@@ -155,10 +160,22 @@ def triangulate(
                 rank = (-len(keep), np.mean(residuals**2))
                 if max(residuals) <= reprojection_limit and (best_rank is None or rank < best_rank):
                     fit, best_rank = (candidate[0], residuals), rank
+                    inliers = keep
         if fit is not None and max(fit[1]) <= reprojection_limit:
             x, y, z = fit[0]
             result[key] = (float(y), float(z), float(x))
             errors.extend(fit[1])
+            if diagnostics is not None:
+                rays = fit[0] - centers[list(inliers)]
+                rays /= np.linalg.norm(rays, axis=1)[:, None]
+                cosine = np.min(np.abs(rays @ rays.T))
+                diagnostics[key] = {
+                    "views": [names[j] for j in inliers],
+                    "reprojection_px": [float(v) for v in fit[1]],
+                    "intersection_deg": math.degrees(math.acos(min(1., float(cosine)))),
+                }
+        elif diagnostics is not None:
+            diagnostics[key]["reason"] = "交会角不足" if fit is None else "深度或重投影误差不合格"
     return result, float(np.sqrt(np.mean(np.square(errors)))) if errors else None
 
 

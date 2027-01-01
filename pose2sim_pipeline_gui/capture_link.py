@@ -17,7 +17,7 @@ import ssl
 import threading
 import time
 
-from . import paths
+from . import capture_preview, paths
 
 PORT = 49382
 ID = re.compile(r"[a-f0-9]{32}")
@@ -146,6 +146,10 @@ class Link:
         self.port = port
         self.events = SimpleQueue()
         self.images = {}
+        self.frames = {}
+        self.media = {}
+        self.media_sessions = {}
+        self.subscribed = set()
         self.controls = {}
         self.transfers = {}
         self.lock = threading.RLock()
@@ -180,6 +184,7 @@ class Link:
 
     async def _serve(self, bind):
         context, self.pin = _context(self.folder)
+        self.upload_gate = asyncio.Semaphore(2)
         self.done = asyncio.Event()
         server = await asyncio.start_server(self._client, bind, self.port, ssl=context,
                                             ssl_handshake_timeout=6, limit=750000, family=socket.AF_INET)
@@ -198,8 +203,11 @@ class Link:
             finally:
                 if discovery:
                     discovery.close()
-                for writer in (*self.controls.values(), *self.transfers.values()):
+                for writer in (*self.controls.values(), *self.transfers.values(), *self.media.values()):
                     writer.close()
+                self.frames.clear()
+                self.images.clear()
+                self.subscribed.clear()
 
     def close(self):
         self.cancel_pairing()
@@ -238,14 +246,14 @@ class Link:
             self.loop.call_soon_threadsafe(self._drop, device)
 
     def _drop(self, d):
-        for table in (self.controls, self.transfers):
+        for table in (self.controls, self.transfers, self.media):
             if d in table:
                 table[d].close()
 
     def _authenticate(self, hello):
         d = hello.get("device")
         if (hello.get("type") != "hello" or hello.get("v") != 1 or not isinstance(d, str)
-                or not ID.fullmatch(d) or hello.get("channel") not in ("control", "transfer")):
+                or not ID.fullmatch(d) or hello.get("channel") not in ("control", "transfer", "media")):
             raise ValueError("设备标识或协议版本不符。")
         with self.lock:
             peer = self.peers.get(d, {})
@@ -267,11 +275,28 @@ class Link:
                 if not isinstance(token, str) or not token or not hmac.compare_digest(
                         peer.get("digest", ""), hashlib.sha256(token.encode()).hexdigest()):
                     raise ValueError("配对已失效，请重新扫码。")
+            if hello["channel"] == "media":
+                session = self.media_sessions.get(d)
+                if not session or hello.get("session") != session or d not in self.subscribed:
+                    raise ValueError("监看会话已结束。")
             return d, token
 
     def send(self, device, **message):
         if self.loop:
+            if message.get("type") == "preview":
+                self.loop.call_soon_threadsafe(self._subscribe, device, bool(message.get("enabled")))
             self.loop.call_soon_threadsafe(self._send, device, _wire(message))
+
+    def _subscribe(self, device, enabled):
+        if enabled:
+            self.subscribed.add(device)
+        else:
+            self.subscribed.discard(device)
+            old = self.media.pop(device, None)
+            if old:
+                old.close()
+            self.images.pop(device, None)
+            self.frames.pop(device, None)
 
     def _send(self, d, payload):
         writer = self.controls.get(d)
@@ -298,12 +323,22 @@ class Link:
             d, token = self._authenticate(hello)
             if hello["channel"] == "transfer":
                 table = self.transfers
+            elif hello["channel"] == "media":
+                table = self.media
             if d in table:
                 table[d].close()
             table[d] = writer
-            writer.write(_wire(dict(type="welcome", token=token)))
+            reply = dict(type="welcome", token=token)
+            if table is self.controls:
+                self._subscribe(d, False)
+                self.media_sessions[d] = secrets.token_hex(16)
+                reply.update(media=1, session=self.media_sessions[d])
+            writer.write(_wire(reply))
             if table is self.transfers:
-                await self._transfer(d, reader, writer)
+                async with self.upload_gate:
+                    await self._transfer(d, reader, writer)
+            elif table is self.media:
+                await capture_preview.receive(self, d, reader, writer)
             else:
                 self.events.put(("online", d, {}))
                 await self._control(d, reader, writer)
@@ -319,7 +354,8 @@ class Link:
             if d and table.get(d) is writer:
                 del table[d]
                 if table is self.controls:
-                    self.images.pop(d, None)
+                    self._subscribe(d, False)
+                    self.media_sessions.pop(d, None)
                     self.events.put(("offline", d, {}))
             writer.close()
 
@@ -328,7 +364,7 @@ class Link:
             while not writer.is_closing():
                 writer.write(_wire(dict(type="ping", t0=time.perf_counter_ns())))
                 await writer.drain()
-                await asyncio.sleep(.65)
+                await asyncio.sleep(.32)
 
         timer = asyncio.create_task(ping())
         try:
@@ -339,7 +375,7 @@ class Link:
                 kind = msg.get("type")
                 if kind == "preview":
                     jpeg = base64.b64decode(msg["jpeg"], validate=True)
-                    if len(jpeg) <= 350000:
+                    if len(jpeg) <= 350000 and d in self.subscribed and d not in self.media:
                         self.images[d] = (time.monotonic(), jpeg)
                 elif kind in ("status", "pong"):
                     msg["_host"] = time.perf_counter_ns()
@@ -367,6 +403,10 @@ class Link:
                     raise ValueError("传输块大小异常。")
                 n = await asyncio.to_thread(self.store.write, capture, d, msg["name"], msg["offset"],
                                             chunk, msg["sha256"])
+                # Never occupy the entire link while cameras are active. The phone
+                # still pauses its own pending uploads at the next prepare command.
+                if self.subscribed:
+                    await asyncio.sleep(len(chunk) / 2_000_000)
                 reply = dict(type="ack", offset=n)
             elif kind == "finish" and capture:
                 await asyncio.to_thread(self.store.finish, capture, d)

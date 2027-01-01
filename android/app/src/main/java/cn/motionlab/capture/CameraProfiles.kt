@@ -13,7 +13,7 @@ import android.util.Size
 import org.json.JSONObject
 import kotlin.math.abs
 
-internal data class AvcEncoder(val name: String, val bitrate: Int)
+internal data class AvcEncoder(val name: String, val bitrate: Int, val codec: String = "avc")
 
 /** Candidates only. Preparation checks the real stream combination and cadence. */
 internal data class CameraProfile(
@@ -27,6 +27,7 @@ internal data class CameraProfile(
 ) {
     val fps get() = rate.upper
     val encoder get() = encoders.first().name
+    val codec get() = encoders.first().codec
     val bitrate get() = encoders.first().bitrate
     val preview get() = previews.firstOrNull()
     val afModes get() = characteristics[CC.CONTROL_AF_AVAILABLE_MODES] ?: intArrayOf()
@@ -51,6 +52,9 @@ internal data class CameraProfile(
             config.optInt("height") == size.height && config.optInt("fps") == fps
 
     fun alternateEncoder() = if (encoders.size > 1) copy(encoders = encoders.drop(1)) else null
+
+    fun forCodec(codec: String): CameraProfile? =
+        encoders.filter { it.codec == codec }.takeIf { it.isNotEmpty() }?.let { copy(encoders = it) }
 
     fun alternatePreview(previewOnly: Boolean): CameraProfile? {
         if (previews.isEmpty() || (previewOnly && previews.size == 1)) return null
@@ -124,25 +128,31 @@ internal fun boundedProfiles(groups: List<List<CameraProfile>>, limit: Int = 40 
 }
 
 internal fun cameraProfiles(manager: CameraManager): List<CameraProfile> {
-    val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.mapNotNull { info ->
-        if (!info.isEncoder || !info.isHardwareAccelerated || info.isAlias) return@mapNotNull null
-        val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }
-            .getOrNull() ?: return@mapNotNull null
-        if (MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats)
-            return@mapNotNull null
-        info.name to (caps.videoCapabilities ?: return@mapNotNull null)
+    val hardware = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter {
+        it.isEncoder && it.isHardwareAccelerated && !it.isAlias
+    }
+    val encoders = listOf("avc", "hevc").associateWith { codec ->
+        hardware.mapNotNull { info ->
+            val caps = runCatching { info.getCapabilitiesForType("video/$codec") }
+                .getOrNull() ?: return@mapNotNull null
+            if (MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats)
+                return@mapNotNull null
+            info.name to (caps.videoCapabilities ?: return@mapNotNull null)
+        }
     }
     // Identical size/rate pairs on different lenses share the encoder capability query.
     val cache = mutableMapOf<Pair<Size, Int>, List<AvcEncoder>>()
     fun candidates(size: Size, fps: Int) = cache.getOrPut(size to fps) {
         val target = (size.width.toDouble() * size.height * fps * 0.165).toInt()
             .coerceIn(5_000_000, 70_000_000)
-        encoders.mapNotNull { (name, caps) ->
-            runCatching {
-                if (caps.areSizeAndRateSupported(size.width, size.height, fps.toDouble()))
-                    AvcEncoder(name, caps.bitrateRange.clamp(target)) else null
-            }.getOrNull()
-        }.take(2)
+        encoders.flatMap { (codec, implementations) ->
+            implementations.mapNotNull { (name, caps) ->
+                runCatching {
+                    if (caps.areSizeAndRateSupported(size.width, size.height, fps.toDouble()))
+                        AvcEncoder(name, caps.bitrateRange.clamp(target), codec) else null
+                }.getOrNull()
+            }.take(2)
+        }.takeIf { it.firstOrNull()?.codec == "avc" } ?: emptyList()
     }
     val lenses = manager.cameraIdList.mapNotNull { lens ->
         runCatching { lens to manager.getCameraCharacteristics(lens) }.getOrNull()

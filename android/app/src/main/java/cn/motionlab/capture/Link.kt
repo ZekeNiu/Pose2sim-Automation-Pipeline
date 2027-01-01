@@ -11,6 +11,8 @@ import java.io.Closeable
 import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import kotlin.concurrent.thread
 
@@ -27,6 +29,18 @@ internal class Link(private val context: Context,
     @Volatile private var join: WifiJoin? = null
     @Volatile private var control: Wire? = null
     @Volatile private var upload: Wire? = null
+    @Volatile private var video: Wire? = null
+    @Volatile private var videoWriting = 0L
+    @Volatile var forceJpeg = false
+        private set
+    @Volatile var sync = true
+    @Volatile var congestedUntil = 0L
+        private set
+    @Volatile var videoSkips = 0L
+        private set
+    @Volatile var videoSent = 0L
+        private set
+    private val packets = ArrayBlockingQueue<MonitorFrame>(3)
     @Volatile private var current: Endpoint? = null
     @Volatile private var enabled = false
     @Volatile private var update = true
@@ -97,6 +111,8 @@ internal class Link(private val context: Context,
                         heartbeat = SystemClock.elapsedRealtime()
                         current = welcome
                         enabled = false
+                        forceJpeg = false
+                        sync = true
                         update = true
                         onConnected(welcome, "已连接  ${welcome.host}")
                         while (running) {
@@ -106,7 +122,14 @@ internal class Link(private val context: Context,
                             when (obj.getString("type")) {
                                 "ping" -> wire.send(message("pong").put("t0", obj.getLong("t0"))
                                     .put("t1", t1).put("t2", SystemClock.elapsedRealtimeNanos()))
-                                "preview" -> enabled = obj.optBoolean("enabled")
+                                "preview" -> {
+                                    enabled = obj.optBoolean("enabled")
+                                    if (!enabled) clearPreview()
+                                }
+                                "syncPreview" -> {
+                                    if (obj.optBoolean("jpeg")) forceJpeg = true
+                                    sync = true
+                                }
                                 "retry" -> retry(obj.optString("capture"), welcome.pin)
                                 else -> onCommand(obj.put("_receivedNs", t1))
                             }
@@ -127,7 +150,8 @@ internal class Link(private val context: Context,
                     current = null
                     control = null
                     enabled = false
-                    preview.set(null)
+                    clearPreview()
+                    runCatching { video?.close() }
                     runCatching { upload?.close() }
                 }
                 if (running) {
@@ -137,13 +161,16 @@ internal class Link(private val context: Context,
                 }
             }
         }
-        // A stalled upload of a preview can otherwise block the writer and the pending ping reply.
+        // Old controllers still receive a throttled JPEG. New peers never write media on control.
         thread(name = "phone-watch") {
             while (running) {
                 Thread.sleep(1_000)
                 val wire = control
                 if (wire != null && current != null && SystemClock.elapsedRealtime() - heartbeat > 8_000)
                     runCatching { wire.close() }
+                val started = videoWriting
+                if (started > 0 && SystemClock.elapsedRealtime() - started > 900)
+                    runCatching { video?.close() }
             }
         }
         thread(name = "phone-status") {
@@ -160,12 +187,15 @@ internal class Link(private val context: Context,
                             // The desktop retains capabilities until the next connection.
                             // Never put a full mode table ahead of each clock reply.
                             val packet = status()
-                            if (announced === wire) packet.remove("caps")
+                            if (announced === wire) {
+                                packet.remove("caps")
+                                packet.remove("controls")
+                            }
                             wire.send(packet)
                             announced = wire
                             last = t
                         }
-                        if (enabled && t - lastPreview >= 200) {
+                        if (enabled && wire.mediaSession == null && t - lastPreview >= 200) {
                             preview.getAndSet(null)?.let { bytes ->
                                 wire.send(message("preview").put("jpeg", bytes.base64()))
                                 lastPreview = t
@@ -174,6 +204,47 @@ internal class Link(private val context: Context,
                     } catch (_: Exception) { runCatching { wire.close() } }
                 }
                 Thread.sleep(50)
+            }
+        }
+        thread(name = "phone-preview") {
+            while (running) {
+                val owner = current
+                val session = control?.mediaSession
+                if (!enabled || session == null || owner == null) {
+                    Thread.sleep(80)
+                    continue
+                }
+                try {
+                    Wire(owner, ::connect).use { wire ->
+                        video = wire
+                        wire.login(owner, identity.device, model, os, false, session)
+                        packets.clear()
+                        sync = true
+                        while (running && enabled && current == owner && control?.mediaSession == session) {
+                            val packet = packets.poll(150, TimeUnit.MILLISECONDS) ?: continue
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - packet.created > 110) {
+                                congested(now)
+                                continue
+                            }
+                            videoWriting = now
+                            packet.meta.put("previewSentNs", SystemClock.elapsedRealtimeNanos())
+                            wire.sendFrame(packet)
+                            videoSent++
+                            videoWriting = 0L
+                            if (SystemClock.elapsedRealtime() - now > 85)
+                                congestedUntil = now + 2500
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (running && enabled) {
+                        congested(SystemClock.elapsedRealtime())
+                        Thread.sleep(300)
+                    }
+                } finally {
+                    videoWriting = 0L
+                    video = null
+                }
             }
         }
         thread(name = "phone-return") {
@@ -220,7 +291,29 @@ internal class Link(private val context: Context,
 
     fun changed() { update = true }
     val wantsPreview get() = running && enabled && current != null
-    fun clearPreview() { preview.set(null) }
+    val binary get() = wantsPreview && control?.mediaSession != null
+    fun useJpeg() { forceJpeg = true }
+    fun clearPreview() {
+        preview.set(null)
+        packets.clear()
+        sync = true
+    }
+
+    private fun congested(now: Long) {
+        videoSkips += packets.size + 1
+        packets.clear()
+        congestedUntil = now + 2500
+        sync = true
+    }
+
+    fun offer(packet: MonitorFrame) {
+        if (!binary || video == null) return
+        if (packet.meta.optBoolean("key") && packets.isNotEmpty()) {
+            videoSkips += packets.size
+            packets.clear()
+        }
+        if (!packets.offer(packet)) congested(SystemClock.elapsedRealtime())
+    }
     fun frame(data: ByteArray) { if (enabled && data.size < 250_000) preview.set(data) }
 
     override fun close() {
@@ -232,12 +325,14 @@ internal class Link(private val context: Context,
     private fun closeChannels() {
         val oldControl = control
         val oldUpload = upload
+        val oldVideo = video
         current = null
         enabled = false
         clearPreview()
         thread(name = "phone-disconnect") {
             runCatching { oldControl?.close() }
             runCatching { oldUpload?.close() }
+            runCatching { oldVideo?.close() }
         }
     }
 }

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import json
 from queue import Empty
 from statistics import median
+import math
 import time
 from uuid import uuid4
 
@@ -18,7 +19,7 @@ from .capture_hotspot import Hotspot
 class Clock:
     """Four timestamps in nanoseconds. Offset is device minus host."""
     def __init__(self):
-        self.samples = deque(maxlen=24)
+        self.samples = deque(maxlen=384)
 
     def add(self, t0, t1, t2, t3):
         if not all(type(t) is int and 0 < t < 2**63 for t in (t0, t1, t2, t3)):
@@ -37,9 +38,27 @@ class Clock:
         if len(values) < 3:
             return {}
         best = sorted(values)[:3]
-        offset = median(v[1] for v in best)
+        # In each time bin the lowest RTT is least vulnerable to queueing. Estimate a
+        # rate only after enough elapsed time; unstable slopes remain explicitly unknown.
+        bins = {}
+        for sample in self.samples:
+            if 0 <= now - sample[-1] <= 120_000_000_000:
+                key = (now - sample[-1]) // 5_000_000_000
+                if sample[0] < 20_000_000 and (key not in bins or sample[0] < bins[key][0]):
+                    bins[key] = sample
+        trend = None
+        if len(bins) >= 5:
+            slopes = [(a[1]-b[1]) / (a[-1]-b[-1]) for a in bins.values() for b in bins.values()
+                      if a[-1] - b[-1] >= 15_000_000_000]
+            if len(slopes) >= 3:
+                fit = median(slopes)
+                if abs(fit) <= .001 and median(abs(s-fit) for s in slopes) <= .0001:
+                    trend = fit
+        offsets = [v[1] + round((now - v[-1]) * (trend or 0)) for v in best]
+        offset = median(offsets)
         return dict(offset=offset, rtt=best[0][0],
-                    uncertainty=max(abs(v[1] - offset) + v[0] // 2 for v in best),
+                    anchor_ns=now, drift_ppm=None if trend is None else trend*1e6,
+                    uncertainty=max(abs(delta - offset) + v[0] // 2 for v, delta in zip(best, offsets)),
                     samples=[v[2:] for v in values])
 
 
@@ -178,10 +197,13 @@ class Coordinator:
             raise ValueError("该项目已有一次采集记录，请点「拍下一次」。")
         return sheet
 
-    def prepare(self, w, cameras, configs):
+    def prepare(self, w, cameras, configs, *, local=None):
         if self.active:
             raise ValueError("请先结束上一次采集。")
-        sheet = self._check_target(w, cameras)
+        local = dict(local or {})
+        if cameras.keys() & local.keys():
+            raise ValueError("手机和电脑机位的设备编号重复。")
+        sheet = self._check_target(w, {**cameras, **local})
         for d, n in cameras.items():
             p = self.phone(d)
             if not p.online or p.status.get("state") not in ("idle", "saved", "error", "ready"):
@@ -191,7 +213,7 @@ class Coordinator:
             if not any(all(c[k] == configs[d].get(k) for k in KEYS) for c in profiles(p.status)):
                 raise ValueError(f"{sheet.plan[n-1]}不支持所选参数，请重新选择。")
         self.active = dict(id=uuid4().hex, project=w.name, key=trial_key(w), plan=list(sheet.plan),
-                           cameras=cameras, configs={d: configs[d] for d in cameras},
+                           cameras=dict(cameras), local=local, configs={d: dict(configs[d]) for d in cameras},
                            started=False, stop=False, terminal={}, recorded=[])
         self._save()
         self.warning = ""
@@ -203,6 +225,61 @@ class Coordinator:
         p = self.phone(d)
         return (not self.active and p.online and p.status.get("paused") is True
                 and p.status.get("cameraOpening") is not True and p.status.get("state") in ("idle", "saved", "error"))
+
+    def map_frame(self, d, sensor_ns):
+        """Map a verified REALTIME timestamp in the current connection; omit stale mappings."""
+        p = self.phone(d)
+        if not p.online or type(sensor_ns) not in (int, float) or not math.isfinite(sensor_ns):
+            return {}
+        now = time.perf_counter_ns()
+        clock = p.clock.estimate(now)
+        if not clock:
+            return {}
+        seconds = (sensor_ns - now - clock["offset"]) / 1e9
+        if not -5 <= seconds <= .5:
+            return {}
+        offset = clock["offset"] + round(seconds * (clock["drift_ppm"] or 0) * 1000)
+        return dict(host_ns=int(sensor_ns)-offset, offset_ns=offset, drift_ppm=clock["drift_ppm"],
+                    uncertainty_ns=clock["uncertainty"], segment=p.segment, rtt_ns=clock["rtt"])
+
+    def _remote(self, d):
+        p = self.phone(d)
+        if not p.online:
+            raise ValueError("手机离线，请重新连接后操作。")
+        if p.status.get("remote") is not True:
+            raise ValueError("当前手机端不支持远程调节，请在手机上操作或升级。")
+        return p.status
+
+    def focus(self, d, x=.5, y=.5, lock=False, auto=False, session=None, displayed=None):
+        status = self._remote(d)
+        current = getattr(self.link, "frames", {}).get(d)
+        if status.get("state") not in ("idle", "ready", "saved", "error") or camera_busy(status):
+            raise ValueError("请在待机或准备就绪时对焦。")
+        if not current or time.monotonic() - current[0] > .8:
+            raise ValueError("没有最近的预览，请恢复画面后再点按。")
+        meta = current[-1]
+        if (session is not None and session != meta["session"]) or (displayed is not None and any(
+                displayed.get(k) != meta.get(k) for k in ("rotation", "mirror", "source", "width", "height",
+                                                         "crop", "physicalLens", "zoomRatio"))):
+            raise ValueError("取景已改变，请重新点按。")
+        if not 0 <= x <= 1 or not 0 <= y <= 1:
+            raise ValueError("请点按画面内的位置。")
+        self.link.send(d, type="focus", session=meta["session"], rotation=meta["rotation"],
+                       x=float(1-x if meta.get("mirror") else x), y=float(y), lock=bool(lock),
+                       auto=bool(auto), crop=meta.get("crop"), lens=meta.get("physicalLens"),
+                       source=bool(meta.get("source")))
+
+    def camera(self, d, **options):
+        status = self._remote(d)
+        if not options:
+            raise ValueError("请先选择相机操作。")
+        if not set(options) <= {"dim", "hidden"} and (
+                d in self.active.get("cameras", {}) or status.get("state") not in ("idle", "saved", "error")):
+            raise ValueError("准备或录像中只能隐藏画面或调暗屏幕。")
+        if not set(options) <= {"dim", "hidden", "pause"}:
+            if not any(all(c[k] == options.get(k) for k in KEYS) for c in profiles(status)):
+                raise ValueError("相机不支持该镜头或录像规格。")
+        self.link.send(d, type="camera", options=options)
 
     def resume_camera(self, d):
         if not self.can_resume(d):
@@ -229,7 +306,10 @@ class Coordinator:
         requested = self.active["configs"][d]
         if not all(actual.get(k) == requested[k] for k in KEYS):
             return "参数不符，请取消准备并重新选择"
-        missing = [title for k, title in (("lockFocus", "对焦"), ("lockExposure", "曝光"))
+        if requested.get("codec", "avc") != actual.get("codec", "avc"):
+            return "录像编码与请求不符，请取消准备并重新选择"
+        missing = [title for k, title in (("lockFocus", "对焦"), ("lockExposure", "曝光"),
+                                          ("lockWhiteBalance", "白平衡"))
                    if requested.get(k) and actual.get(k) is not True]
         if missing:
             return "未确认锁定" + "和".join(missing) + "，请取消准备后重试或调整录像参数"
@@ -245,12 +325,14 @@ class Coordinator:
         for d, n in a["cameras"].items():
             if problem := self.readiness_issue(d):
                 raise ValueError(f"{a['plan'][n-1]}　{problem}")
-        sheet = self._check_target(w, a["cameras"])
+        local = a.get("local", {})
+        all_devices = {**a["cameras"], **local}
+        sheet = self._check_target(w, all_devices)
         if list(sheet.plan) != a["plan"]:
             raise ValueError("机位已变更，请重新准备。")
         peers = self.link.devices()
-        self.store.begin(w, a["id"], a["cameras"], configs=a["configs"],
-                         phones={d: peers[d] for d in a["cameras"]})
+        self.store.begin(w, a["id"], all_devices, configs=a["configs"],
+                         phones={d: peers[d] for d in a["cameras"]}, **({"local": local} if local else {}))
         a["started"] = True
         a["utc_ns"] = time.time_ns()
         self._save()
@@ -271,6 +353,7 @@ class Coordinator:
                     self.link.send(d, type="preview", enabled=enabled)
             if not enabled:
                 self.link.images.clear()
+                getattr(self.link, "frames", {}).clear()
 
     def _send_stop(self, d):
         p = self.phone(d)
@@ -324,8 +407,10 @@ class Coordinator:
         previous = p.status
         if camera_busy(msg) or camera_busy(previous):
             self.link.images.pop(d, None)
-        if "caps" not in msg and "caps" in previous:
-            msg["caps"] = previous["caps"]
+            getattr(self.link, "frames", {}).pop(d, None)
+        for k in ("caps", "controls"):
+            if k not in msg and k in previous:
+                msg[k] = previous[k]
         p.status = msg
         p.last = time.monotonic()
         p.online = True
@@ -388,6 +473,7 @@ class Coordinator:
                 p.online = False
             if not p.online or camera_busy(p.status):
                 self.link.images.pop(d, None)
+                getattr(self.link, "frames", {}).pop(d, None)
 
     def shutdown(self):
         if self.active and not self.started:

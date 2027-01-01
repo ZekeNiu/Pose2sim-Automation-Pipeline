@@ -78,10 +78,7 @@ class MainActivity : Activity(), ServiceConnection {
     }
 
     private fun brightness() {
-        val options = window.attributes
-        options.screenBrightness = if (options.screenBrightness == 0.15f) -1f else 0.15f
-        window.attributes = options
-        render()
+        service?.brightness()
     }
 
     private fun menu() {
@@ -120,6 +117,10 @@ class MainActivity : Activity(), ServiceConnection {
 
     private fun render() {
         val s = service ?: return
+        val desired = if (s.dim) 0.15f else -1f
+        if (window.attributes.screenBrightness != desired)
+            window.attributes = window.attributes.apply { screenBrightness = desired }
+        phone.image.scaleX = if (s.mirror) -1f else 1f
         if (s.state in filming && overlay?.isShowing == true) overlay?.dismiss()
         phone.display(PhoneStatus("${Build.MODEL} · ${s.library.device.take(4).uppercase()}",
             s.status, s.note, s.transfer, filesDir.usableSpace, s.active, s.scan, s.paired,

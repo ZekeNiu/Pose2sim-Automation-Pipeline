@@ -6,7 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Thread, Event
 
+import cv2
+import numpy as np
 import segno
 
 ANDROID = Path(__file__).resolve().parents[1]
@@ -56,10 +59,30 @@ def run():
             path = Path(temp) / "invite.bin"
             path.write_bytes(bytes(value for row in qr.matrix_iter(scale=max(1, 250 // qr.symbol_size()[0]))
                                    for value in row))
+            image = np.zeros((64, 96, 3), np.uint8)
+            image[:, :48, 1] = 230
+            (Path(temp) / "preview.jpg").write_bytes(cv2.imencode(".jpg", image)[1].tobytes())
+            seen, done = Event(), Event()
+            def monitor():
+                device = "d" * 32
+                while not done.wait(.005):
+                    if device in link.controls and device not in link.subscribed:
+                        link.send(device, type="preview", enabled=True)
+                    frame = link.frames.get(device)
+                    if frame and frame[1:3] == (128323001, 32) and frame[3].shape == (96, 64, 3):
+                        if frame[3][12, 10, 1] > 180 and frame[-1]["timeSource"] == "sensor_realtime":
+                            seen.set()
+                            link.send(device, type="stop", capture="e" * 32)
+                            return
+            watcher = Thread(target=monitor, daemon=True)
+            watcher.start()
             subprocess.run(["gradle.bat", "-p", ANDROID, ":app:testDebugUnitTest",
                             "--tests", "*.WireTest.desktopInteroperability", "--rerun-tasks",
-                            "--console=plain"], check=True,
+                            "--offline", "--console=plain"], check=True,
                            env=dict(os.environ, MOTIONLAB_TEST_INVITE=str(path)))
+            done.set()
+            watcher.join(1)
+            assert seen.is_set(), "The desktop did not decode the authenticated Kotlin preview"
             assert sink.done and sink.resumes == [0, 512 * 1024]
             events = []
             while not link.events.empty():
@@ -69,7 +92,7 @@ def run():
             link.close()
             if link.thread:
                 link.thread.join(5)
-        print("Kotlin/Windows test passed: Segno/ZXing QR, TLS pin, pairing, replay, status, interruption, resume, SHA-256")
+        print("Kotlin/Windows test passed: QR, TLS, pairing, binary preview, orientation, STOP, resume, SHA-256")
 
 
 if __name__ == "__main__":

@@ -801,6 +801,10 @@ class Studio(QWidget):
 
     def start_stream(self):
         mode = self.mode.currentData()
+        if mode == "camera":
+            self.host.open_monitor(project=True, sources=self.host.device_picker.capture_sources(),
+                                   with_data=self.save_csv.isChecked())
+            return
         if mode not in ("video", "camera"):
             return
         opts = self.host.preview_options(mode, self.trial, None, self.save_csv.isChecked())

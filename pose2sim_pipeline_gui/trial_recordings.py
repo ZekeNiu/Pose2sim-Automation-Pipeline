@@ -253,6 +253,7 @@ def protected(w, sheet):
     """Do not detach results or legacy media from the inputs they describe."""
     root = w.project_dir
     return bool((not sheet.trial_id and sheet.recordings)
+                or ((root / "source/realtime").is_dir() and not (root / "source/captures").is_dir())
                 or any((root / d).exists() for d in workspace.ANALYSIS_RESULT_DIRS)
                 or any((root / "source" / p).exists() for p in ("motionlab_inputs.json", "pose_editor.json", "pose_editor.pending"))
                 or next(w.output_dir.glob("*"), None))

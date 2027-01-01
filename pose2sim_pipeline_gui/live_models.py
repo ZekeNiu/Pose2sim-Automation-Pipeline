@@ -21,6 +21,10 @@ _MODELS = {
         55685444, "26f3a19e61304a600dfb82d1001d41d24343b89fc70a33ffc84657e0b0bf2ecf",
     ),
 }
+_LARGE_POSE = (
+    "rtmpose-x_simcc-body7_pt-body7-halpe26_700e-384x288-7fb6e239_20230606",
+    199918283, "21bdaefd1a9b7934160987e754d8eca191bc44cccbfa3ba2ef71142c6dd05a9a",
+)
 
 
 def _model_folder():
@@ -73,7 +77,7 @@ def _download(target, expected_size, expected_hash, stop_event, on_log):
         with urlopen(_BASE + target.stem + ".zip", timeout=30) as response:
             if not response.url.startswith("https://"):
                 raise ValueError("下载地址必须使用 HTTPS。")
-            _copy_limited(response, bundle, 160 * 1024 * 1024, stop_event, on_log)
+            _copy_limited(response, bundle, expected_size + 16 * 1024 * 1024, stop_event, on_log)
         with ZipFile(bundle) as archive:
             members = [m for m in archive.infolist() if Path(m.filename).name == "end2end.onnx"]
             if len(members) != 1 or members[0].file_size != expected_size:
@@ -91,15 +95,18 @@ def _download(target, expected_size, expected_hash, stop_event, on_log):
                 raise
 
 
-def ensure_live_models(download=False, on_log=None, stop_event=None) -> dict[str, Path]:
+def ensure_live_models(download=False, on_log=None, stop_event=None, *, large=False) -> dict[str, Path]:
     """Verify both files. Network access requires an explicit download=True."""
     folder = _model_folder()
     paths = {}
-    for key, (name, size, digest) in _MODELS.items():
+    models = dict(_MODELS, pose=_LARGE_POSE) if large else _MODELS
+    for key, (name, size, digest) in models.items():
         _check_cancelled(stop_event)
         path = folder / (name + ".onnx")
         if not path.exists():
             if not download:
+                if large and key == "pose":
+                    raise FileNotFoundError("缺少高精度模型 RTMPose-x。可先选择均衡模式。")
                 raise FileNotFoundError(f"缺少实时分析模型，请在环境页下载模型。文件位置为 {path}")
             if on_log:
                 on_log(f"正在从 OpenMMLab 下载 {name}…")

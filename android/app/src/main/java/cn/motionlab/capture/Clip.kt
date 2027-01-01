@@ -70,7 +70,8 @@ internal class Clip(
             }
         }
         check(csd.isNotEmpty())
-        val format = Format.Builder().setSampleMimeType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val format = Format.Builder().setSampleMimeType(encoded.getString(MediaFormat.KEY_MIME)
+            ?: MediaFormat.MIMETYPE_VIDEO_AVC)
             .setWidth(encoded.getInteger(MediaFormat.KEY_WIDTH))
             .setHeight(encoded.getInteger(MediaFormat.KEY_HEIGHT))
             .setFrameRate(config.getInt("fps").toFloat()).setInitializationData(csd).build()

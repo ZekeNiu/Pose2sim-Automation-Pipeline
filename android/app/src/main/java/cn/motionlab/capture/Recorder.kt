@@ -45,9 +45,11 @@ internal class Recorder(
     private val context: Context,
     private val onState: (JSONObject) -> Unit,
     private val previewWanted: () -> Boolean,
-    private val onPreview: (Bitmap, ByteArray, Int, Int, FocusFrame) -> Unit,
+    private val bitmapWanted: () -> Boolean,
+    private val onPreview: (Bitmap?, ByteArray, Int, Int, FocusFrame, JSONObject, PreviewEvidence) -> Unit,
     private val onFile: (String, File, File) -> Unit,
-    private val onFocus: (FocusState) -> Unit
+    private val onFocus: (FocusState) -> Unit,
+    private val sourceLink: () -> Link?
 ) : AutoCloseable {
     private companion object { val sessions = AtomicLong() }
     private val manager = checkNotNull(context.getSystemService(CameraManager::class.java))
@@ -69,20 +71,32 @@ internal class Recorder(
     }.apply { if (canDetectOrientation()) enable() }
 
     fun capabilities() = JSONObject().put("caps", JSONArray(profiles.map { it.describe() }))
+    fun controls() = JSONObject().apply {
+        for ((lens, modes) in profiles.groupBy { it.lens }) {
+            runCatching { lensControls(modes) }.getOrNull()?.let { put(lens, it) }
+        }
+    }
+
+    private fun selected(config: JSONObject) = runCatching {
+        profiles.firstOrNull { it.matches(config) }?.forCodec(config.optString("codec", "avc"))
+            ?.takeIf { it.accepts(config) }
+    }.getOrNull()
+
+    fun canPreview(settings: JSONObject) = selected(settings)?.preview != null
 
     fun prepare(settings: JSONObject) {
         // Do not keep the transport object or any credentials in the media sidecar.
         val keys = arrayOf("capture", "device", "width", "height", "lens", "fps",
-            "lockFocus", "lockExposure", "audio", "stabilize")
+            "lockFocus", "lockExposure", "audio", "stabilize") + controlKeys
         val config = JSONObject(settings, keys)
         handler.post {
             if (closing || active?.busy == true) return@post
             val capture = config.optString("capture")
-            val selected = profiles.firstOrNull { it.matches(config) }
+            val selected = selected(config)
             // The service normally selects a 30 fps viewfinder. If that mode cannot
             // preview, use a previewable mode on this lens for idle/scanning only.
-            val profile = if (capture.isEmpty() && selected != null && selected.preview == null)
-                profiles.firstOrNull { it.lens == selected.lens && it.preview != null } ?: selected
+            val profile = if (capture.isEmpty() && selected != null && selected.preview == null && controlKeys.none(config::has))
+                profiles.firstOrNull { it.lens == selected.lens && it.preview != null }?.forCodec("avc") ?: selected
             else selected
             active?.release()
             if (profile == null) {
@@ -120,8 +134,9 @@ internal class Recorder(
         handler.post { active?.takeIf { it.id.isEmpty() }?.release() }
     }
 
-    fun focus(frame: FocusFrame, x: Float, y: Float, lock: Boolean) {
-        handler.post { active?.focusAt(frame, x, y, lock) }
+    fun focus(frame: FocusFrame, x: Float, y: Float, lock: Boolean, crop: String? = null, lens: String? = null,
+              fromVideo: Boolean = false) {
+        handler.post { active?.focusAt(frame, x, y, lock, crop, lens, fromVideo) }
     }
 
     fun autoFocus(frame: FocusFrame) {
@@ -148,7 +163,8 @@ internal class Recorder(
 
     private inner class Take(
         val profile: CameraProfile,
-        val requested: JSONObject
+        val requested: JSONObject,
+        @Volatile private var protect: Boolean = false
     ) {
         val id = requested.optString("capture")
         private var state = "preparing"
@@ -176,6 +192,11 @@ internal class Recorder(
         private var applied = false
         private val optics = CameraEvidence(profile.lens, profile.characteristics)
         private val serial = sessions.incrementAndGet()
+        private val evidence = PreviewEvidence(serial, profile.lens, profile.realtime, requested)
+        private val share = requested.optString("previewCodec") == "source" && !previewOnly
+        private var sequence = 0L
+        private val wantWB = requested.optBoolean("lockWhiteBalance")
+        private var lostWB = false
         private val af = FocusRun()
         private val modes = profile.afModes
         private val continuous = when {
@@ -207,9 +228,11 @@ internal class Recorder(
             it[R.CONTROL_AE_LOCK] == true && it[R.CONTROL_AE_MODE] != R.CONTROL_AE_MODE_OFF &&
                 (it[R.CONTROL_AE_STATE] ?: R.CONTROL_AE_STATE_LOCKED) == R.CONTROL_AE_STATE_LOCKED
         } == true
-        private val locksReady get() = !pendingAuto && af.ready(wantFocus, wantAE, exposureLocked)
+        private val whiteLocked get() = lastResult?.get(R.CONTROL_AWB_LOCK) == true
+        private val locksReady get() = !pendingAuto && af.ready(wantFocus, wantAE, exposureLocked) && (!wantWB || whiteLocked)
 
         private fun rotation(): Int {
+            if (requested.has("rotation")) return requested.getInt("rotation")
             val cc = profile.characteristics
             val sensor = cc[CC.SENSOR_ORIENTATION] ?: 0
             val sign = if (cc[CC.LENS_FACING] == CC.LENS_FACING_FRONT) -1 else 1
@@ -234,6 +257,11 @@ internal class Recorder(
                     R.CONTROL_VIDEO_STABILIZATION_MODE_ON)
                 .put("opticalStabilization", result?.get(R.LENS_OPTICAL_STABILIZATION_MODE))
                 .put("exposureNs", result?.get(R.SENSOR_EXPOSURE_TIME))
+                .put("ev", result?.get(R.CONTROL_AE_EXPOSURE_COMPENSATION))
+                .put("awb", result?.get(R.CONTROL_AWB_MODE))
+                .put("lockWhiteBalance", whiteLocked).put("whiteBalanceLockLost", lostWB)
+                .put("zoom", if (Build.VERSION.SDK_INT >= 30) result?.get(R.CONTROL_ZOOM_RATIO) else null)
+                .put("codec", profile.codec).put("mirror", requested.optBoolean("mirror"))
                 .put("iso", result?.get(R.SENSOR_SENSITIVITY))
                 .put("focalLength", result?.get(R.LENS_FOCAL_LENGTH))
                 .put("physicalLens", result?.get(R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID))
@@ -263,6 +291,8 @@ internal class Recorder(
                     else if (wantAE && !config.getBoolean("lockExposure")) add("未确认曝光锁定")
                     if (lostFocus) add("录制期间对焦锁定曾中断")
                     else if (wantFocus && !af.confirmed) add("未确认对焦锁定")
+                    if (lostWB) add("录制期间白平衡锁定曾中断")
+                    else if (wantWB && !whiteLocked) add("未确认白平衡锁定")
                     if (wantStabilization && !config.getBoolean("stabilize")) add("未确认电子防抖")
                     if (preview == null && newState != "saved") add("当前规格仅录制，无实时预览")
                 }
@@ -309,13 +339,20 @@ internal class Recorder(
             if (active !== this) return
             if (!closing && state == "preparing" && next != null) {
                 release()
-                active = Take(next, requested)
+                active = Take(next, requested, protect)
                 active!!.open()
             } else fail(message)
         }
 
         private fun retryPreview(message: String) =
             retry(profile.alternatePreview(previewOnly), message)
+
+        private fun preferRecording(message: String) {
+            if (!previewOnly && !protect && !share && state == "preparing") {
+                protect = true
+                retry(profile, message)
+            } else retryPreview(message)
+        }
 
         @SuppressLint("MissingPermission")
         fun open() = safely {
@@ -334,7 +371,7 @@ internal class Recorder(
                 }
             })
             if (!previewOnly) later(8_000) {
-                if (state == "preparing") retryPreview("未获得稳定录像画面，请尝试较低帧率")
+                if (state == "preparing") preferRecording("未获得稳定录像画面，请尝试较低帧率")
             }
         }
 
@@ -354,7 +391,10 @@ internal class Recorder(
             if (size != null) {
                 try {
                     val stream = CameraPreview(size, Handler(previewWorker.looper),
-                        { FocusFrame(serial, rotation()) }, previewWanted, onPreview)
+                        { FocusFrame(serial, rotation()) }, previewWanted, bitmapWanted, evidence,
+                        { image, bytes, w, h, view, meta ->
+                            onPreview(image, bytes, w, h, view, meta.put("protect", protect), evidence)
+                        })
                     preview = stream
                     outputs.add(OutputConfiguration(stream.surface))
                 } catch (_: RuntimeException) {
@@ -393,7 +433,7 @@ internal class Recorder(
         private fun configureEncoder(): OutputConfiguration {
             val encoder = MediaCodec.createByCodecName(profile.encoder)
             codec = encoder
-            val media = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
+            val media = MediaFormat.createVideoFormat("video/${profile.codec}",
                 profile.size.width, profile.size.height)
             media.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -431,10 +471,11 @@ internal class Recorder(
             }
         }
 
-        private fun focusMap(): FocusMap? = runCatching {
+        private fun focusMap(fromVideo: Boolean = false): FocusMap? = runCatching {
             val result = lastResult ?: return null
             val cc = profile.characteristics
-            if (Build.VERSION.SDK_INT >= 30 && (result[R.CONTROL_ZOOM_RATIO] ?: 1f) != 1f) return null
+            if (Build.VERSION.SDK_INT >= 30 && (result[R.CONTROL_ZOOM_RATIO] ?: 1f) !=
+                requested.optDouble("zoom", 1.0).toFloat()) return null
             if (Build.VERSION.SDK_INT >= 31 && (result[R.SCALER_ROTATE_AND_CROP] ?: 0) !=
                 R.SCALER_ROTATE_AND_CROP_NONE) return null
             val rawSpace = cc[CC.DISTORTION_CORRECTION_AVAILABLE_MODES]?.any {
@@ -443,7 +484,8 @@ internal class Recorder(
             val array = if (rawSpace) cc[CC.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE]
                 else cc[CC.SENSOR_INFO_ACTIVE_ARRAY_SIZE]
             val bounds = array?.let { Rect(0, 0, it.width(), it.height()) } ?: return null
-            FocusMap(bounds, result[R.SCALER_CROP_REGION], preview?.size ?: profile.size, profile.size)
+            val viewSize = if (fromVideo) profile.size else preview?.size ?: profile.size
+            FocusMap(bounds, result[R.SCALER_CROP_REGION], viewSize, profile.size)
         }.getOrNull()
 
         private fun showFocus(hint: String = focusMessage) {
@@ -476,13 +518,18 @@ internal class Recorder(
             if (state == "ready" || state == "recording") publish(state)
         }
 
-        fun focusAt(frame: FocusFrame, x: Float, y: Float, lock: Boolean) {
+        fun focusAt(frame: FocusFrame, x: Float, y: Float, lock: Boolean, crop: String?, lens: String?,
+                    fromVideo: Boolean) {
             if (serial != frame.session || !editable || !supportsPoint || preview == null) return
             if (x !in 0f..1f || y !in 0f..1f) return
-            val map = focusMap() ?: return showFocus("取景正在调整，请稍后再点")
+            val map = focusMap(fromVideo) ?: return showFocus("取景正在调整，请稍后再点")
             val physical = lastResult?.get(R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+            if ((lens != null && physical != lens) || (crop != null &&
+                    crop != lastResult?.get(R.SCALER_CROP_REGION)?.flattenToString()))
+                return showFocus("焦段或取景范围已改变，请重新点按")
             val target = map.target(profile.lens, physical, frame.raw(x, y))
-            val area = map.area(target) ?: return showFocus("该位置超出录像范围，请靠近画面中央")
+            val area = (if (fromVideo) focusMap() else map)?.area(target)
+                ?: return showFocus("该位置超出录像范围，请靠近画面中央")
             heldPoint = if (lock) target else null
             beginFocus(area, lock || wantFocus)
         }
@@ -598,6 +645,7 @@ internal class Recorder(
             input?.let { builder.addTarget(it) }
             preview?.let { builder.addTarget(it.surface) }
             val cc = profile.characteristics
+            profile.applyControls(builder, requested, applied)
             if (previewOnly && zoom != null && Build.VERSION.SDK_INT >= 30) builder.set(Q.CONTROL_ZOOM_RATIO, zoom)
             builder.set(Q.CONTROL_AE_TARGET_FPS_RANGE, profile.rate)
             if (profile.lockExposure) builder.set(Q.CONTROL_AE_LOCK, applied && wantAE)
@@ -622,16 +670,26 @@ internal class Recorder(
             ) = safely {
                 val first = lastResult == null
                 val wasLocked = exposureLocked
+                val wasWhiteLocked = whiteLocked
                 lastResult = result
-                if (previewOnly && first) prepareFocus()
+                if (previewOnly && first) {
+                    if (wantAE || wantWB) later(450) {
+                        applied = true
+                        repeatingId = session.setRepeatingRequest(request(), this, handler)
+                    }
+                    prepareFocus()
+                    publish("idle")
+                }
                 focusResult(request, result)
-                if (previewOnly) return@safely
+                if (wantWB && wasWhiteLocked != whiteLocked) {
+                    if (busy && !whiteLocked) lostWB = true
+                    if (editable || state == "recording") publish(state)
+                }
                 if (wantAE && wasLocked != exposureLocked) {
                     if (busy && !exposureLocked) lostExposure = true
-                    if (state == "ready" || state == "recording") publish(state)
+                    if (editable || state == "recording") publish(state)
                 }
                 val ns = result[R.SENSOR_TIMESTAMP] ?: return@safely
-                times.sensor(ns)
                 val row = JSONObject().put("kind", "sensor")
                     .put("frame", result.frameNumber).put("sensor_ns", ns)
                     .put("exposure_ns", result[R.SENSOR_EXPOSURE_TIME])
@@ -643,9 +701,15 @@ internal class Recorder(
                     .put("af_mode", result[R.CONTROL_AF_MODE])
                     .put("ae_lock", result[R.CONTROL_AE_LOCK])
                     .put("ae_state", result[R.CONTROL_AE_STATE])
+                    .put("ev", result[R.CONTROL_AE_EXPOSURE_COMPENSATION])
+                    .put("awb", result[R.CONTROL_AWB_MODE])
+                    .put("awb_lock", result[R.CONTROL_AWB_LOCK])
                     .put("crop", result[R.SCALER_CROP_REGION]?.flattenToString())
                     .put("physicalLens", result[R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID])
                 optics.annotate(row, result)
+                evidence.add(ns, row)
+                if (previewOnly) return@safely
+                times.sensor(ns)
                 val file = clip
                 if (file != null) file.sensor(row)
                 else {
@@ -668,10 +732,38 @@ internal class Recorder(
             }
         }
 
+        // Optional non-blocking copy, only after any local write. Monitor problems must
+        // never change the recording codec's bitrate, keyframe timing or format.
+        private fun shareSample(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo, key: Boolean) {
+            val link = sourceLink()?.takeIf { it.binary && !it.forceJpeg } ?: return
+            val serialNo = sequence++
+            if (info.size !in 1..1_040_000 || profile.size.width.toLong()*profile.size.height > 4096L*2160 ||
+                SystemClock.elapsedRealtime() < link.congestedUntil) {
+                link.useJpeg()
+                return
+            }
+            val stream = format ?: return
+            val prefix = if (key) listOf("csd-0", "csd-1", "csd-2").mapNotNull {
+                stream.getByteBuffer(it)?.duplicate()
+            } else emptyList()
+            val bytes = java.nio.ByteBuffer.allocate(info.size + prefix.sumOf { it.remaining() })
+            prefix.forEach { bytes.put(it) }
+            val encoded = checkNotNull(codec.getOutputBuffer(index)).duplicate()
+            encoded.limit(info.offset + info.size).position(info.offset)
+            bytes.put(encoded)
+            val meta = evidence.encoded(info.presentationTimeUs, clip?.rotation ?: rotation())
+                .put("width", profile.size.width).put("height", profile.size.height)
+                .put("codec", profile.codec).put("key", key).put("sequence", serialNo)
+                .put("source", true).put("previewEncodedNs", SystemClock.elapsedRealtimeNanos())
+            link.offer(MonitorFrame(meta, bytes.array()))
+        }
+
         private var repeatingId = -1
         private val videoCallback = object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
             override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
+                if (state == "preparing" && !share && !protect)
+                    return preferRecording("手机无法同时编码录像和监看画面")
                 retry(profile.alternateEncoder(), "手机录像编码中断，请检查设备温度并尝试较低帧率")
             }
             override fun onOutputFormatChanged(codec: MediaCodec, media: MediaFormat) {
@@ -695,6 +787,8 @@ internal class Recorder(
                             file.writeVideo(data.slice(), info.presentationTimeUs, key)
                             if (file.confirmed && state == "starting") publish("recording")
                         }
+                        if (share) runCatching { shareSample(codec, index, info, key) }
+                            .onFailure { sourceLink()?.useJpeg() }
                     }
                 } finally {
                     codec.releaseOutputBuffer(index, false)
@@ -712,17 +806,17 @@ internal class Recorder(
             if (elapsed < 450_000) return
             if (!applied) {
                 applied = true
-                if (wantAE && profile.lockExposure)
+                if ((wantAE && profile.lockExposure) || wantWB)
                     repeatingId = checkNotNull(session).setRepeatingRequest(request(), results, handler)
                 prepareFocus()
             }
             if (elapsed < 1_100_000 || format == null || !sawKey) return
             probeRate = (probeCount - 1) * 1_000_000.0 / elapsed
             if (probeRate < profile.fps * 0.90) {
-                retryPreview("请求每秒 ${profile.fps} 帧，试录约 ${probeRate.toInt()} 帧。请改善照明或降低帧率")
+                preferRecording("请求每秒 ${profile.fps} 帧，试录约 ${probeRate.toInt()} 帧。请改善照明或降低帧率")
                 return
             }
-            if (af.state == "seeking" || (wantAE && !exposureLocked && elapsed < 2_500_000)) return
+            if (af.state == "seeking" || ((wantAE && !exposureLocked || wantWB && !whiteLocked) && elapsed < 2_500_000)) return
             val warning = risk(context.filesDir)
             if (warning != null) fail(warning) else {
                 publish("ready")

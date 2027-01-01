@@ -30,6 +30,8 @@ FRAMEWORK = {
     """,
     "media.MediaFormat": """
         public java.nio.ByteBuffer[] csd;
+        public String mime;
+        public String getString(String key) { return mime; }
         public java.nio.ByteBuffer getByteBuffer(String key) { return csd[key.equals("csd-0")?0:1]; }
         public int getInteger(String key) { return key.equals("width")?640:360; }
     """,
@@ -68,7 +70,8 @@ class MuxTest {
         try (DataInputStream src = new DataInputStream(new FileInputStream("packets"));
              DataInputStream mic = new DataInputStream(new FileInputStream("audio"))) {
             MediaFormat format = new MediaFormat();
-            format.csd = new ByteBuffer[]{get(src), get(src)};
+            format.mime = args[1];
+            format.csd = new ByteBuffer[]{get(src), format.mime.equals("video/avc") ? get(src) : null};
             clip.open(settings, format);
             long origin = 1123000011L, ts = origin;
             int sample = 0;
@@ -91,7 +94,7 @@ class MuxTest {
 """
 
 
-def build(tmp):
+def build(tmp, codec):
     tools = ROOT / "MotionLab-Local/build/android"
     java_home = next(tools.glob("zulu*-jdk17*"), Path(os.environ.get("JAVA_HOME", "")))
     jdk = java_home / "bin"
@@ -114,40 +117,48 @@ def build(tmp):
                    check=True, cwd=tmp)
     (tmp / "interrupted").mkdir()
     for target in (".", "interrupted"):
-        subprocess.run([jdk / "java.exe", "-cp", classpath, "MuxTest", target], check=True, cwd=tmp)
+        subprocess.run([jdk / "java.exe", "-cp", classpath, "MuxTest", target, "video/"+codec], check=True, cwd=tmp)
 
 
-def fixture(tmp):
+def fixture(tmp, codec):
     cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i"]
+    encoder, fmt = ("x265", "hevc") if codec == "hevc" else ("x264", "h264")
     subprocess.run([*cmd, "testsrc2=duration=4:size=640x360:rate=60", "-frames:v", "185",
-                    "-c:v", "libx264", "-preset", "ultrafast", "-x264-params",
-                    "bframes=0:scenecut=0:keyint=30:aud=1", "-f", "h264", "test.264"], check=True, cwd=tmp)
+                    "-c:v", "lib"+encoder, "-preset", "ultrafast", "-"+encoder+"-params",
+                    "bframes=0:scenecut=0:keyint=30:aud=1:open-gop=0", "-f", fmt, "test."+fmt],
+                   check=True, cwd=tmp)
     subprocess.run([*cmd, "anullsrc=r=48000:cl=mono", "-t", "4", "-c:a", "aac", "-f", "adts",
                     "test.aac"], check=True, cwd=tmp)
-    for name, dst in (("test.264", "packets"), ("test.aac", "audio")):
+    for name, dst in (("test."+fmt, "packets"), ("test.aac", "audio")):
         probe = subprocess.check_output(["ffprobe", "-v", "error", "-show_packets", "-of", "json", name], cwd=tmp)
         raw = (tmp / name).read_bytes()
         with (tmp / dst).open("wb") as output:
             def put(data):
                 output.write(struct.pack(">i", len(data)) + data)
-            if name == "test.264":
+            if dst == "packets" and codec == "hevc":
+                parts = re.split(rb"\x00\x00\x00?\x01", raw)[:6]
+                initial = [b"\x00\x00\x00\x01"+part for part in parts if part and part[0] >> 1 in (32, 33, 34)]
+                assert len(initial) == 3
+                put(b"".join(initial))
+            elif dst == "packets":
                 for csd in re.split(rb"\x00\x00\x00?\x01", raw)[:4]:
                     if csd and csd[0] & 31 in (7, 8):
                         put(b"\x00\x00\x00\x01" + csd)
             for index, packet in enumerate(json.loads(probe)["packets"]):
-                if name == "test.264":
+                if dst == "packets":
                     assert ("K" in packet["flags"]) == (index % 30 == 0)
                 i = int(packet["pos"])
                 # FFmpeg's AAC fixture has a 7-byte ADTS header, MediaCodec emits raw AAC.
                 put(raw[i + (7 if name == "test.aac" else 0):i + int(packet["size"])])
 
 
-def run(tmp):
-    fixture(tmp)
-    build(tmp)
+def run(tmp, codec):
+    fixture(tmp, codec)
+    build(tmp, codec)
     streams = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-count_frames",
                          "-show_streams", "-of", "json", "video.mp4"], cwd=tmp))["streams"]
     video, audio = streams
+    assert video["codec_name"] == ("hevc" if codec == "hevc" else "h264")
     assert video["nb_read_frames"] == "185"
     assert video["side_data_list"][0]["rotation"] == -90
     assert audio["codec_name"] == "aac" and int(audio["nb_read_frames"]) > 140
@@ -175,5 +186,6 @@ def run(tmp):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as temp:
-        run(Path(temp))
+    for codec in ("avc", "hevc"):
+        with tempfile.TemporaryDirectory() as temp:
+            run(Path(temp), codec)

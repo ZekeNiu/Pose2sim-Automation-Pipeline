@@ -2,6 +2,8 @@
 
 手机端应用包名为 `cn.motionlab.capture`，最低 Android 10（API 29），面向 API 36。相机模式由 Camera2 与硬件编码器共同决定，安装成功不能证明目标镜头和帧率可用。操作前在实际照明下准备录像，并核对回传文件。
 
+使用配套电脑端打开「实时监看」即可无项目取景。远程对焦、相机调节、监看编码、独立保存和异常恢复见[实时手机采集](../docs/实时手机采集.md)。
+
 ## 连接电脑
 
 在电脑「视频 → 现场采集 → 添加手机」中选择网络。打开手机 MotionLab，允许相机权限，扫描自己电脑上的二维码。已配对手机会尝试重连，可点「重新扫码」更换网络。每个码仅供一台手机配对，两分钟内有效。等这一台上线后再给下一台生成新码。
@@ -36,6 +38,7 @@
 & gradle.bat -p android :app:lintRelease --offline
 python -B android/tests/desktop_interop.py
 python -B android/tests/recording_interop.py
+python -B android/tests/monitor_benchmark.py --frames 120
 ```
 
 - `build.ps1` 运行单元测试、生成并验证签名 APK 和 SHA-256 文件，输出至 `MotionLab-Local/deliveries/MotionLab_<版本>/`。依赖就绪后可加 `-Offline`。Robolectric 可用环境变量 `MOTIONLAB_ROBOLECTRIC_SDK` 指定预先下载的测试 JAR 所在目录。
@@ -44,6 +47,8 @@ python -B android/tests/recording_interop.py
 - `WifiInviteTest` 检查普通码、含网络信息的配对码和密码隔离。`WifiJoinTest` 模拟授权、超时、取消、网络变化和连接释放。`CameraProfilesTest` 检查相机报告的录像规格与编码能力、预览宽高比和回退选择。
 - `FocusTest` 检查旋转与裁切后的对焦位置、重新对焦、过期回报和锁定失败。`CameraEvidenceTest` 检查静态资料与拍摄快照、缺失值、物理镜头和坐标系。合成数据无法证明设备实际执行了锁定，真机试拍后仍需逐帧核对。
 - `ScreenTest` 使用 Android API 35 原生绘制与合成画面，输出到 `android/app/build/phone-ui/`。检查横屏、竖屏、异常、断网及安全边距。一般单元测试跳过需电脑服务的用例，由 `desktop_interop.py` 单独启用，在回环地址验证配对、证书指纹、重放拒绝、断点恢复与哈希。
-- `recording_interop.py` 用合成变帧率视频和音频检查 Media3 封装与桌面读取。封装时间取整误差和模拟中断可解码帧数仅适用于该样本。相机、录音、厂商后台策略、热点互通及多机起止偏差需要真机独立验证。
+- `MonitorTest` 核对传感器时间关联、迟到回报、亮度和色度平面的步长、快门及白平衡约束。`desktop_interop.py` 还在独立视频连接中传送已知方向的 JPEG，同时在控制连接中接收停止请求。
+- `recording_interop.py` 用合成 H.264、H.265 变帧率视频和音频检查 Media3 封装与桌面读取。封装时间取整误差和模拟中断可解码帧数仅适用于该样本。相机、录音、厂商后台策略、热点互通及多机起止偏差需要真机独立验证。
+- `monitor_benchmark.py` 向本机回环地址发送预先编码的合成画面，分别记录单路、双路和四路从开始发送到电脑取得解码画面的时间。可在隔离测试环境安装 aiortc 并加 `--webrtc`，用相同 H.264 样本做单路回环对照。两者都不包括相机、编码、无线网络和实际屏幕显示的耗时。
 
 依赖版本见 [app/build.gradle](app/build.gradle)，随 APK 分发的第三方声明和许可见 [third-party.txt](app/src/main/assets/third-party.txt)。

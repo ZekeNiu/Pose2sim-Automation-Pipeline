@@ -86,6 +86,9 @@ def verify_setup(args, root: Path) -> None:
         "手机采集",
         "安装与迁移",
         "实时分析",
+        "实时手机采集",
+        "实时空间标定",
+        "实时运动数据",
         "Kineo说明",
         "校准集成与维护",
         "ForcePose接入说明",
@@ -207,6 +210,14 @@ window.video_mode(0)
 app.processEvents()
 assert window.video.isVisible()
 print("OK isolated mobile capture page and return to imported recordings")
+window.open_monitor()
+app.processEvents()
+assert window.monitor.isVisible() and not window.monitor.session.views
+assert not window.monitor.session.busy and not window.monitor.save_video.isChecked()
+window.monitor.close()
+app.processEvents()
+assert not window.monitor.isVisible()
+print("OK isolated quick monitor, no recording or camera selected")
 errors = []
 window.alert = errors.append
 def settle():

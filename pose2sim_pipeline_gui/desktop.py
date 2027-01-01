@@ -131,6 +131,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.callback = None
         self.cancel_fn = None
         self.gpu_status = "待检查"
+        self.monitor = None
         self.prefs = QSettings(str(WORKSPACE_ROOT / ".lab/settings.ini"), QSettings.IniFormat)
         self.nav = []
         for i, (title, sym) in enumerate(
@@ -149,7 +150,9 @@ class LabWindow(TrialFlow, QMainWindow):
         logo.setPixmap(icon("mark", "#21211f", 30).pixmap(30, 30))
         rail = col(
             box(logo, label("MotionLab", "brand"), None, gap=5),
-            26,
+            12,
+            btn("实时监看", self.open_monitor, "cam", True),
+            7,
             *self.nav,
             None,
             btn("   使用指南", self.guide, "book", kind="nav"),
@@ -232,9 +235,17 @@ class LabWindow(TrialFlow, QMainWindow):
             self.pages.addWidget(page)
         self.setup.cal_pages.currentChanged.connect(self.update_controls)
         self.edit_top = btn("关键点校对", self.edit_points, "edit", kind="flat")
+        self.live_notice = label("", "status")
+        self.live_notice.setSizePolicy(self.status.sizePolicy())
+        self.live_stop = btn("结束全部录像", self.end_live, "stop", True)
+        self.live_bar = box((self.live_notice,1), btn("返回监看",self.open_monitor,"cam"),self.live_stop)
+        self.live_bar.hide()
+        self.live_review = btn("实时数据", self.open_live_review, "pulse", kind="flat")
+        self.live_review.hide()
         sheet = col(
             box(self.title, self.cal_order, None, self.change_setup,
-                self.video_tabs, self.edit_top, self.actions, self.result_actions),
+                self.video_tabs, self.edit_top, self.live_review,self.actions, self.result_actions),
+            self.live_bar,
             self.mobile.global_bar,
             (self.pages, 1),
             self.console,
@@ -319,6 +330,8 @@ class LabWindow(TrialFlow, QMainWindow):
         device_option.setToolTip("" if has_capture else "请先在视频页添加设备")
         has_project_video = bool(paths or has_capture)
         has_data = bool(has_trc or mot or has_project_video)
+        has_live = bool(selected and (trial / "source/realtime").is_dir())
+        self.live_review.setVisible(has_live and i in (Page.VIDEO,Page.RESULTS))
         project = self.current_project if selected else ""
         self.breadcrumb.setText(
             (self.breadcrumb.fontMetrics().elidedText(project, Qt.ElideLeft, 290) if selected and i >= Page.LAYOUT else "本机工作区")
@@ -341,7 +354,7 @@ class LabWindow(TrialFlow, QMainWindow):
             self.breadcrumb.setToolTip(f"{project} / {name}")
         for j, b in enumerate(self.nav):
             permitted = j < Page.LAYOUT or (selected and (j < Page.ANALYSIS or has_data or
-                         (j == Page.RESULTS and self.report_available)))
+                         (j == Page.RESULTS and (self.report_available or has_live))))
             self.required(
                 b, permitted and not (self.batch and j == Page.LAYOUT),
                 "请先选择项目" if not selected else "批处理保留原有机位" if self.batch and j == Page.LAYOUT
@@ -430,7 +443,35 @@ class LabWindow(TrialFlow, QMainWindow):
         if n == 2:
             self.force.read_result()
 
+    def open_monitor(self, *, project=False, sources=(), with_data=False):
+        try:
+            if self.mobile.control is None:
+                raise ValueError("采集设置未能读取，请检查工作区中的采集记录。")
+            if self.monitor is None:
+                from .realtime_monitor import Monitor
+                self.monitor = Monitor(self)
+            self.monitor.enter(project, sources, with_data)
+        except (OSError, RuntimeError, ValueError, ImportError) as exc:
+            self.alert(str(exc))
+
+    def end_live(self):
+        if self.monitor and self.monitor.session.busy:
+            if self.monitor.session.armed:
+                self.monitor.run(self.monitor.session.stop)
+            else:
+                self.monitor.run(self.monitor.action)
+
+    def open_live_review(self):
+        from .realtime_monitor import open_review
+        try:
+            open_review(self,self.workspace)
+        except (OSError,ValueError,KeyError,ImportError) as exc:
+            self.message(exc)
+
     def preview(self, mode="trc"):
+        if mode == "camera":
+            self.open_monitor(project=True, sources=self.device_picker.capture_sources())
+            return
         path = stamp = coordinate = None
         if mode == "osim":
             path = self.reports.motion.currentData()
@@ -543,6 +584,11 @@ class LabWindow(TrialFlow, QMainWindow):
             self.cancel_fn()
 
     def closeEvent(self, event):
+        if self.monitor and self.monitor.session.busy:
+            self.message("实时采集尚未结束，请先停录或取消准备。")
+            self.open_monitor()
+            event.ignore()
+            return
         if self.busy:
             self.message("请先等待处理完成或取消任务。")
             event.ignore()
@@ -562,6 +608,8 @@ class LabWindow(TrialFlow, QMainWindow):
             if not confirm(self, "仍在回传手机原片", "退出会关闭临时采集网络并中断回传。重新建网并扫码后可以续传。", "仍然退出"):
                 event.ignore()
                 return
+        if self.monitor:
+            self.monitor.shutdown()
         if ctl:
             ctl.shutdown()
         self.mobile.timer.stop()
@@ -795,7 +843,7 @@ class LabWindow(TrialFlow, QMainWindow):
             scroll(
                 col(
                     box(btn("返回手机采集", lambda: self.video_mode(2), "prev", kind="flat"), None),
-                    note("关闭此预览会停止电脑录像。使用手机本地录像时，请返回手机采集。"),
+                    note("进入实时监看后可独立开始和结束录像。关闭监看窗口仍可在主窗口停录。"),
                     self.device_picker,
                     self.device_order,
                     self.addresses,
@@ -1135,7 +1183,7 @@ class LabWindow(TrialFlow, QMainWindow):
     def guide(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("MotionLab · 使用指南")
-        dialog.resize(860, 680)
+        dialog.resize(925, 680)
         layout = QVBoxLayout(dialog)
         view = QTextBrowser()
         view.setOpenLinks(False)
@@ -1152,7 +1200,7 @@ class LabWindow(TrialFlow, QMainWindow):
         def navigate(url):
             name = Path(url.path()).stem
             if name in topics:
-                controls[topics.index(name)].click()
+                selector.setCurrentIndex(topics.index(name))
             elif url.scheme() == "https":
                 QDesktopServices.openUrl(url)
 
@@ -1166,12 +1214,16 @@ class LabWindow(TrialFlow, QMainWindow):
             "标点校对",
             "关节指标",
             "校准集成与维护",
+            "实时手机采集",
+            "实时空间标定",
+            "实时运动数据",
         ]
-        tabs_, controls = tabs(
-            ["入门", "安装", "手机采集", "实时分析", "人体标定", "受力", "标点", "关节指标", "校准维护"], open_topic
-        )
+        selector = combo(list(zip(["入门","安装与迁移","手机采集","实时监看与录像","人体标定","受力",
+                                    "标点","关节指标","校准维护","手机远程控制","实时空间标定","实时运动数据"],topics)))
+        selector.setAccessibleName("使用指南目录")
+        selector.currentIndexChanged.connect(open_topic)
         view.anchorClicked.connect(navigate)
-        layout.addWidget(box(tabs_, None, btn("关闭", dialog.accept)))
+        layout.addWidget(box(label("使用指南","heading"),(selector,1),btn("关闭", dialog.accept)))
         layout.addWidget(view)
         open_topic(0)
         dialog.exec()

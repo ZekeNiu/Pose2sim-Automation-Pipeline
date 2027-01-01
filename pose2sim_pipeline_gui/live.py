@@ -117,10 +117,12 @@ class LiveFrame:
 class PoseEstimator:
     """Use the local RTMLib model cache, with one independent detection state per camera."""
 
-    def __init__(self, options: LiveOptions, log: Callable[[str], None]):
+    def __init__(self, options: LiveOptions, log: Callable[[str], None], *, large=False):
         from rtmlib import BodyWithFeet
 
-        paths = {key: str(path) for key, path in ensure_live_models().items()}
+        paths = {key: str(path) for key, path in ensure_live_models(large=large).items()}
+        if large:
+            paths["pose_input_size"] = (288, 384)
         self.options = options
         self.state = {}
         device = options.device.lower()
@@ -152,7 +154,7 @@ class PoseEstimator:
             except (ImportError, OSError, RuntimeError, ValueError):
                 self.model = BodyWithFeet(**paths, backend="onnxruntime", device="cpu")
                 self.backend = "ONNX Runtime · CPU"
-        log(f"已载入 RTMPose-m HALPE26，推理后端为 {self.backend}。")
+        log(f"已载入 RTMPose-{'x' if large else 'm'} HALPE26，推理后端为 {self.backend}。")
 
     def infer(self, camera: str, image: np.ndarray, source_index: int) -> tuple[Points2D, str]:
         last, boxes = self.state.get(camera, (-1, ()))

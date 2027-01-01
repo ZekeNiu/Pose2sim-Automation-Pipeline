@@ -263,12 +263,16 @@ class Image(QWidget):
         stamp, jpeg = image or (0, None)
         if self.when == stamp and caption == self.caption:
             return
-        entering = self.pix.isNull() and jpeg
+        entering = self.pix.isNull() and jpeg is not None
         self.caption, self.when = caption, stamp
         self.pix = QPixmap()
         if source:
             source.preview.load()
             self.pix = QPixmap.fromImage(source.preview.image)
+        elif hasattr(jpeg, "shape"):
+            from PySide6.QtGui import QImage
+            h, w = jpeg.shape[:2]
+            self.pix = QPixmap.fromImage(QImage(jpeg.data, w, h, jpeg.strides[0], QImage.Format_BGR888))
         elif jpeg:
             from PySide6.QtCore import QBuffer, QIODevice
             buf = QBuffer()
@@ -532,7 +536,8 @@ class CapturePage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        layout.addWidget(box(self.preview, self.test, self.legacy, None, self.network, self.add, gap=6))
+        self.live = btn("实时监看",lambda: host.open_monitor(project=True),"cam",kind="flat")
+        layout.addWidget(box(self.preview,self.live,self.test,self.legacy,None,self.network,self.add,gap=4))
         layout.addWidget(self.alert)
         layout.addWidget(self.empty)
         layout.addWidget(scroll(body), 1)
@@ -575,7 +580,10 @@ class CapturePage(QWidget):
 
     def hideEvent(self, e):
         super().hideEvent(e)
-        if self.control:
+        monitor = getattr(self.host,"monitor",None)
+        if monitor and (monitor.isVisible() or monitor.session.busy):
+            monitor.sync_preview(monitor.isVisible())
+        elif self.control:
             self.control.preview_enabled(False)
 
     def locked(self):
@@ -648,7 +656,7 @@ class CapturePage(QWidget):
         a = self.control.active
         source = a if a and self.control.current(w) else self.record
         if source:
-            self.assignments = {v: d for d, v in source["cameras"].items()}
+            self.assignments = {v: d for d, v in {**source["cameras"],**source.get("local",{})}.items()}
             self.configs = source.get("data", source).get("configs", {}).copy()
         if self.record and not self.record.get("historical"):
             published = tuple(sorted((self.record["cameras"][d], s["files"][0]["sha256"])
@@ -892,7 +900,14 @@ class CapturePage(QWidget):
 
         check_btn = btn("录入共同画面时码", lambda: visual_check(dlg, rec, save))
         check_btn.setEnabled(not rec.get("read_only") and len(rec["devices"]) >= 2)
-        layout.addWidget(box(btn("查看时间文件", lambda: self.host.open_path(folder)), check_btn, None,
+        def compare():
+            from .realtime_alignment import AlignmentDialog
+            dialog = AlignmentDialog(dlg,self.host.need())
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            dialog.show()
+        alignment = btn("录后对齐核验",compare)
+        alignment.setEnabled(check_btn.isEnabled() and not rec.get("historical"))
+        layout.addWidget(box(btn("查看时间文件", lambda: self.host.open_path(folder)),check_btn,alignment,None,
                              btn("关闭", dlg.close)))
         dlg.exec()
 
@@ -921,6 +936,13 @@ class CapturePage(QWidget):
         self.host.run_task(lambda log: group.derive(w, key, reuse=reuse, expected_calibration=fingerprint), loaded)
 
     def act(self):
+        monitor = getattr(self.host,"monitor",None)
+        if monitor and monitor.session.busy:
+            if monitor.session.recording:
+                self.host.end_live()
+            else:
+                self.host.open_monitor()
+            return
         ctl = self.control
         w = self.host.need()
         if ctl.active and not ctl.current(w):
@@ -998,7 +1020,9 @@ class CapturePage(QWidget):
         if active:
             active["project"] = self.project
         # Keep stop available while another page or a blocking analysis job owns the desktop.
-        self.global_bar.setVisible(bool(a and (not visible or self.host.busy or not active)))
+        monitor = getattr(self.host,"monitor",None)
+        managed = bool(monitor and monitor.session.busy)
+        self.global_bar.setVisible(bool(a and not managed and (not visible or self.host.busy or not active)))
         self.resolve.setVisible(any(ctl.needs_confirmation(d) for d in a.get("cameras", {})))
         if a and not ctl.started:
             self.banner.setText(f"{a['project']}　正在准备手机")
@@ -1030,12 +1054,16 @@ class CapturePage(QWidget):
         self.network.setEnabled(not a)
         self.network.setText("设备管理 · 已建网" if ctl.hotspot.access else "设备管理")
         self.legacy.setEnabled(not a)
-        ctl.preview_enabled(self.preview.isChecked() and live)
+        wants = bool(monitor and (monitor.needs_model() or
+                     (monitor.isVisible() and monitor.preview.isChecked())))
+        ctl.preview_enabled(bool(wants or (self.preview.isChecked() and live)))
         if not self.locked():
             self.defaults()
         peers = ctl.link.devices()
         if self.record:
             peers.update(self.record["data"].get("phones", {}))
+            for d in self.record["data"].get("local",{}):
+                peers[d] = {"name":"电脑视频源"}
         for tile in self.tiles:
             d = self.assignments.get(tile.slot, "")
             row = self.record["devices"].get(d) if self.record else None
@@ -1048,7 +1076,10 @@ class CapturePage(QWidget):
         self.details.setVisible(bool(self.record and not a))
         show_secondary = False
         self.main.setEnabled(True)
-        if a and not active:
+        if managed:
+            self.main.setText("结束采集" if monitor.session.recording else "返回监看")
+            self.summary.setText("正在使用实时监看。")
+        elif a and not active:
             self.summary.setText(f"「{a['project']}」有未完成的采集。")
             self.main.setText("返回采集项目")
             self.main.setEnabled(not self.host.busy)

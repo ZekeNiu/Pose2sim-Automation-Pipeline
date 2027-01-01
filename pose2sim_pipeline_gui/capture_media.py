@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from array import array
+from bisect import bisect_left, bisect_right
 from fractions import Fraction
 import json
 import os
@@ -31,7 +32,7 @@ def _timestamp_rows(file, info):
             yield (row["pts"] - info["first_pts"]) * base, row["index"]
 
 
-def inspect_clip(video: Path, timeline: Path, *, source=None) -> dict:
+def inspect_clip(video: Path, timeline: Path, *, source=None, annotation=None) -> dict:
     """Decode all video frames, retain original PTS and mark uncertain correspondence.
 
     source is (raw timeline, raw report) when checking a converted working file.
@@ -60,6 +61,8 @@ def inspect_clip(video: Path, timeline: Path, *, source=None) -> dict:
                     corrupt += 1
                 pts = frame.pts
                 row = {"index": count, "pts": pts}
+                if annotation:
+                    row.update(annotation(count, pts, first, base))
                 if not count:
                     first = pts
                 if pts is None:
@@ -110,7 +113,42 @@ def inspect_clip(video: Path, timeline: Path, *, source=None) -> dict:
     return report
 
 
-def check_phone(folder: Path, capture: str, device: str) -> tuple[dict, dict]:
+class ClockHistory:
+    """Map samples only within observed clock segments. Never bridge a lost connection."""
+    def __init__(self, events):
+        self.anchors = []
+        self.bounds = {}
+        for event in events:
+            segment, stamp = event.get("segment"), event.get("host_ns")
+            if not segment or type(stamp) is not int:
+                continue
+            window = self.bounds.setdefault(segment, [stamp, stamp])
+            window[0], window[1] = min(stamp, window[0]), max(stamp, window[1])
+            clock = event.get("clock")
+            if not clock or any(type(clock.get(k)) is not int for k in ("offset", "uncertainty")):
+                continue
+            anchor = clock.get("anchor_ns", stamp)
+            self.anchors.append((anchor+clock["offset"], anchor, segment, clock))
+        self.anchors.sort(key=lambda a: a[0])
+        self.times = [a[0] for a in self.anchors]
+
+    def map(self, sensor_ns):
+        lo = bisect_left(self.times, sensor_ns - 5_000_000_000)
+        hi = bisect_right(self.times, sensor_ns + 5_000_000_000)
+        best = {}
+        for tick, host, segment, clock in self.anchors[lo:hi]:
+            delta = sensor_ns - tick
+            rate = 1 + (clock.get("drift_ppm") or 0) * 1e-6
+            estimate = host + round(delta / rate)
+            start, end = self.bounds[segment]
+            if start <= estimate <= end and (segment not in best or abs(delta) < best[segment][0]):
+                best[segment] = (abs(delta), dict(host_ns=estimate, segment=segment,
+                                                  uncertainty_ns=clock["uncertainty"],
+                                                  drift_ppm=clock.get("drift_ppm")))
+        return next(iter(best.values()))[1] if len(best) == 1 else {}
+
+
+def check_phone(folder: Path, capture: str, device: str, *, events=()) -> tuple[dict, dict]:
     meta = json.loads((folder / "meta.json").read_bytes())
     if (not isinstance(meta, dict) or meta.get("capture") != capture or meta.get("device") != device
             or not isinstance(meta.get("config", {}), dict)):
@@ -120,6 +158,10 @@ def check_phone(folder: Path, capture: str, device: str) -> tuple[dict, dict]:
     # Compare the encoded presentation timeline to the actual file, not
     # codec callback times or the nominal frame rate.
     samples = array("q")
+    encoders, hosts = array("q"), array("q")
+    stamps, frames, exposure, rolling = (array("q") for _ in range(4))
+    def tick(value):
+        return value if type(value) is int and 0 <= value < 2**63 else -1
     sensors = 0
     edges = [meta.get("firstNs"), meta.get("lastNs")]
     timed = all(type(t) is int and t > 0 for t in edges) and edges[0] <= edges[1]
@@ -131,18 +173,66 @@ def check_phone(folder: Path, capture: str, device: str) -> tuple[dict, dict]:
             if type(row.get("pts_us")) is not int or not 0 <= row["pts_us"] < 2**63:
                 raise ValueError("手机编码帧时间戳无效，请核对原片。")
             last_encoder = row.get("encoder_us")
+            encoders.append(tick(last_encoder))
+            hosts.append(tick(row.get("host_ns")))
             if not samples:
                 first_encoder = last_encoder
             samples.append(row["pts_us"])
         elif row.get("kind") == "sensor":
             sensors += 1
             t = row.get("sensor_ns")
+            if tick(t) > 0:
+                stamps.append(t)
+                frames.append(tick(row.get("frame")))
+                exposure.append(tick(row.get("exposure_ns")))
+                rolling.append(tick(row.get("rolling_ns")))
             if timed and type(t) is int and edges[0] <= t <= edges[1]:
                 observe_settings(ranges, row)
             for i, edge in enumerate(edges):
                 seen[i] += row.get("sensor_ns") == edge
     timeline = folder / "raw_pts.jsonl"
-    report = inspect_clip(folder / "video.mp4", timeline)
+    history = ClockHistory(events)
+    ordered = all(stamps[i] >= stamps[i-1] for i in range(1, len(stamps)))
+    matched = mapped = 0
+    previous = -1
+    spans = []
+
+    def annotate(index, pts, first, base):
+        nonlocal matched, mapped, previous
+        if index >= len(samples) or pts is None or (index and first is None):
+            return {}
+        row = {"pts_us": samples[index], "encoder_us": encoders[index] if encoders[index] >= 0 else None}
+        if abs((samples[index]-samples[0]) - (pts-(first if index else pts))*base*1_000_000) > 1 + base*1_000_000:
+            return row
+        if meta.get("timeSource") == "host_receive":
+            if hosts[index] > 0:
+                row.update(host_ns=hosts[index], timeSource="host_receive")
+            return row
+        if not ordered or encoders[index] <= 0:
+            return row
+        ns = encoders[index] * 1000
+        i = bisect_left(stamps, ns-999)
+        if i <= previous or bisect_right(stamps, ns+999) != i+1:
+            return row
+        previous = i
+        matched += 1
+        row.update(sensor_ns=stamps[i], timeSource=meta.get("timeSource", "unknown"))
+        for name, values in (("frame", frames), ("exposure_ns", exposure), ("rolling_ns", rolling)):
+            if values[i] >= 0:
+                row[name] = values[i]
+        if row["timeSource"] == "sensor_realtime" and (mapping := history.map(stamps[i])):
+            row.update(mapping)
+            mapped += 1
+            host = mapping["host_ns"]
+            if (not spans or spans[-1]["segment"] != mapping["segment"] or spans[-1]["last"] != index-1
+                    or not 0 < host-spans[-1]["end_ns"] <= 100_000_000):
+                spans.append(dict(segment=mapping["segment"], first=index, start_ns=host,
+                                  max_uncertainty_ns=0))
+            spans[-1].update(last=index, end_ns=host, max_uncertainty_ns=max(
+                mapping["uncertainty_ns"], spans[-1]["max_uncertainty_ns"]))
+        return row
+
+    report = inspect_clip(folder / "video.mp4", timeline, annotation=annotate)
     if report["frames"] != meta["frames"] or len(samples) != meta["frames"]:
         raise ValueError(f"已解码 {report['frames']} 帧，手机登记 {meta['frames']} 帧，"
                          f"编码时间记录 {len(samples)} 条。请保留原片并核对完整性。")
@@ -153,11 +243,11 @@ def check_phone(folder: Path, capture: str, device: str) -> tuple[dict, dict]:
     irregular = any(report[k] for k in ("missing_pts", "duplicate_pts", "reversed_pts"))
     if irregular or mismatched:
         warnings.append("原片的播放时间有异常或与编码记录不符，请核对原始时间表。")
-    linked = meta.get("timeSource") == "sensor_realtime" and not irregular and not mismatched and all(
+    linked = meta.get("timeSource") == "sensor_realtime" and matched == len(samples) and not irregular and not mismatched and all(
         type(edge) is int and type(us) is int and edge > 0 and abs(edge - us * 1000) < 1000 and n == 1
         for edge, us, n in zip(edges, (first_encoder, last_encoder), seen))
     if meta.get("timeSource") == "sensor_realtime" and not linked:
-        warnings.append("首末帧与传感器时间的对应依据不足，无法估计跨机时差。")
+        warnings.append(f"仅 {matched}/{len(samples)} 帧可唯一匹配传感器时间，或首末记录异常，请检查时间对应。")
     if linked:
         report["sensor_ranges"] = ranges
         if change := setting_changes(ranges):
@@ -166,5 +256,7 @@ def check_phone(folder: Path, capture: str, device: str) -> tuple[dict, dict]:
         warnings.append(f"{report['gap_count']} 处帧间隔超过中位数的 1.5 倍，最长 "
                         f"{report['max_interval_ms']:.1f} ms。变帧率也可能出现长间隔。")
     report.update(samples=len(samples), sensor_rows=sensors, clock_verified=linked,
+                  sensor_matches=matched, host_mapped=mapped, mapped_intervals=spans[:256],
+                  interval_count=len(spans), timeSource=meta.get("timeSource", "unknown"),
                   encoder_pts_mismatch=mismatched, warnings=warnings)
     return meta, report

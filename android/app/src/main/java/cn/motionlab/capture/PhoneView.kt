@@ -231,7 +231,7 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         autoFocus.show(if (focus?.canAuto == true) "恢复自动" else "")
         val action = when {
             !ui.active || ui.scanning || joining || noPreview -> null
-            inUse -> if (ui.hidden) "show" to "显示画面" else "hide" to "隐藏画面"
+            inUse || ui.hidden -> if (ui.hidden) "show" to "显示画面" else "hide" to "隐藏画面"
             ui.paused -> "resume" to "恢复相机"
             else -> "pause" to "暂停相机"
         }

@@ -73,10 +73,33 @@ class WireTest {
         assertThrows(SSLException::class.java) { open(code.copy(pin = "0".repeat(64))).close() }
         val token = open(code).use { wire ->
             val credentials = wire.login(code, id, "测试手机", "Android", false)
-            val ping = wire.read()
-            assertEquals("ping", ping.getString("type"))
-            wire.send(message("pong").put("t0", ping.getLong("t0")).put("t1", 2L).put("t2", 3L))
             wire.send(message("status").put("state", "idle").put("caps", org.json.JSONArray()))
+            var ping = false
+            var preview = false
+            fun next(): String {
+                val command = wire.read()
+                val type = command.getString("type")
+                if (type == "ping") {
+                    ping = true
+                    wire.send(message("pong").put("t0", command.getLong("t0")).put("t1", 2L).put("t2", 3L))
+                }
+                if (type == "preview") preview = command.getBoolean("enabled")
+                return type
+            }
+            while (!ping || !preview) next()
+            open(credentials).use { media ->
+                media.login(credentials, id, "测试手机", "Android", false, requireNotNull(wire.mediaSession))
+                val meta = JSONObject().put("width", 96).put("height", 64).put("rotation", 90)
+                    .put("codec", "jpeg").put("key", true).put("sensor_ns", 128323001L)
+                    .put("frame", 32).put("sequence", 1).put("session", 56)
+                    .put("timeSource", "sensor_realtime").put("matched", true)
+                media.sendFrame(MonitorFrame(meta, File(File(setup).parentFile, "preview.jpg").readBytes(), 0))
+                var stopped = false
+                for (i in 0..20) {
+                    if (next() == "stop") { stopped = true; break }
+                }
+                assertTrue("STOP acknowledgement while video channel is open", stopped)
+            }
             credentials
         }
         assertThrows(PeerError::class.java) {

@@ -69,14 +69,14 @@ class ScreenTest {
         for ((w, h) in sizes) {
             val picture = fixture(w > h)
             val modes = listOf("scan", "idle", "paused", "locked", "ready", "recording", "hidden", "lost", "saved",
-                "error", "recovered", "unavailable", "joining", "lowSpace", "lostReady")
+                "error", "recovered", "unavailable", "joining", "lowSpace", "lostReady", "idleHidden", "dimmed")
             for (mode in modes) {
                 view.image.showFrame(picture, FocusFrame(7, 0))
                 val scan = mode == "scan"
                 val lost = mode == "lost" || mode == "lostReady"
                 val state = when (mode) {
-                    "scan", "locked", "paused", "joining", "lowSpace" -> "idle"
-                    "hidden", "lost" -> "recording"
+                    "scan", "locked", "paused", "joining", "lowSpace", "idleHidden" -> "idle"
+                    "hidden", "lost", "dimmed" -> "recording"
                     "recovered" -> "error"
                     "lostReady" -> "ready"
                     "unavailable" -> "saved"
@@ -91,8 +91,8 @@ class ScreenTest {
                 view.display(PhoneStatus("REDMI Turbo 4 Pro · A032", data,
                     if (lost) "连接中断，正在重连，本机继续录像" else "已连接",
                     if (mode == "saved") "原片回传  67%" else "", if (mode == "lowSpace") 500_000_000L else 42_000_000_000L,
-                    true, scan, !scan && !lost && mode != "joining", false, false, mode in listOf("paused", "unavailable"),
-                    mode == "hidden", focus = focus, resumedPreview = mode == "recovered", previewFailed = mode == "unavailable",
+                    true, scan, !scan && !lost && mode != "joining", false, mode == "dimmed", mode in listOf("paused", "unavailable"),
+                    mode in listOf("hidden", "idleHidden"), focus = focus, resumedPreview = mode == "recovered", previewFailed = mode == "unavailable",
                     joinNetwork = if (mode == "joining") "MotionLab-ABCDE0" else null))
                 view.measure(View.MeasureSpec.makeMeasureSpec(2*w, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(2*h, View.MeasureSpec.EXACTLY))
@@ -118,7 +118,8 @@ class ScreenTest {
                 assertEquals(!scan && mode != "joining", view.cameraAction.visibility == View.VISIBLE)
                 if (mode == "paused" || mode == "hidden") assertNull(view.image.drawable)
                 if (mode == "paused") assertEquals("恢复相机", view.cameraAction.text.toString())
-                if (mode == "hidden") assertEquals("显示画面", view.cameraAction.text.toString())
+                if (mode == "hidden" || mode == "idleHidden") assertEquals("显示画面", view.cameraAction.text.toString())
+                if (mode == "dimmed") assertEquals("恢复", view.menu.text.toString())
                 if (mode == "ready" || mode == "recording") assertEquals("隐藏画面", view.cameraAction.text.toString())
                 if (mode == "locked") assertTrue(view.autoFocus.right < view.cameraAction.left)
                 if (state == "recording") {

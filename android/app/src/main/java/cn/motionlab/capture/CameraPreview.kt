@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.util.Size
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import org.json.JSONObject
 
 /** The bitmap is an independent snapshot. The NV21 bytes are borrowed only during onPreview. */
 internal class CameraPreview(
@@ -15,7 +16,9 @@ internal class CameraPreview(
     private val handler: Handler,
     private val transform: () -> FocusFrame,
     private val wanted: () -> Boolean,
-    private val onPreview: (Bitmap, ByteArray, Int, Int, FocusFrame) -> Unit
+    private val bitmapWanted: () -> Boolean,
+    private val evidence: PreviewEvidence,
+    private val onPreview: (Bitmap?, ByteArray, Int, Int, FocusFrame, JSONObject) -> Unit
 ) : AutoCloseable {
     private val pixels = PreviewPixels(size.width, size.height)
     private val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
@@ -31,6 +34,7 @@ internal class CameraPreview(
             try {
                 // Drain even when hidden or busy. No Image is retained across threads.
                 val frame = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+                val sensor = frame.timestamp
                 frame.use {
                     val now = SystemClock.elapsedRealtimeNanos()
                     if (converting || now < nextNs || !wanted()) return@setOnImageAvailableListener
@@ -41,20 +45,22 @@ internal class CameraPreview(
                     }
                 }
                 converting = true
-                worker.execute(::publish)
+                val read = SystemClock.elapsedRealtimeNanos()
+                worker.execute { publish(sensor, read) }
             } catch (_: Exception) {
                 // A failed copy or closing reader must not stop the camera.
             }
         }, handler)
     }
 
-    private fun publish() {
+    private fun publish(sensor: Long, read: Long) {
         try {
             if (retired) return
             val frame = transform()
-            val bitmap = pixels.snapshot(frame.rotation)
-            if (retired) bitmap.recycle()
-            else onPreview(bitmap, pixels.nv21, size.width, size.height, frame)
+            val bitmap = if (bitmapWanted()) pixels.snapshot(frame.rotation) else null
+            if (retired) bitmap?.recycle()
+            else onPreview(bitmap, pixels.nv21, size.width, size.height, frame,
+                evidence.header(sensor, frame.rotation).put("previewReadNs", read))
         } catch (_: Exception) {
             // A retired preview consumer must never terminate a recording.
         } finally {
