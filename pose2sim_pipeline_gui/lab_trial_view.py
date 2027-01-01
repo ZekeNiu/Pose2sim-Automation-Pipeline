@@ -83,7 +83,8 @@ class TrialFlow(ProjectPage):
                 self.trials.addItem(title, str(path))
             self.trials.setCurrentIndex(max(0, self.trials.findData(str(w.project_dir))))
         self.cameras.setCurrentIndex(0)
-        self.devices_btn.setText("连接设备")
+        self.video_buttons[1].setChecked(True)
+        self.devices_btn.setEnabled(not self.batch)
 
     def show_member(self):
         w = self.workspace
@@ -301,18 +302,16 @@ class TrialFlow(ProjectPage):
             self.open_video()
 
     def open_video(self):
-        self.cameras.setCurrentIndex(0)
-        self.devices_btn.setText("连接设备")
+        self.video_mode(0)
         self.go(Page.VIDEO)
 
-    def toggle_devices(self):
-        if not self.video.allow_leave():
+    def video_mode(self, index):
+        if index and (self.batch or not self.video.allow_leave()):
+            self.video_buttons[1].setChecked(True)
             return
-        if self.cameras.currentIndex():
-            self.open_video()
-        else:
-            self.cameras.setCurrentIndex(1)
-            self.devices_btn.setText("返回录像")
+        self.cameras.setCurrentIndex(index)
+        self.video_buttons[int(index == 0)].setChecked(True)
+        self.mobile.tick()
 
     def sync_options(self):
         dialog = QDialog(self)
@@ -323,11 +322,13 @@ class TrialFlow(ProjectPage):
         layout.addWidget(note("公共时刻加偏移得到对应机位时刻。接收时间不能证明同时曝光。"))
         layout.addWidget(form(("各机位偏移 · 秒", self.offsets)))
         layout.addWidget(self.cam_sync)
+        self.offsets.show()
+        self.cam_sync.show()
         layout.addWidget(box(None, btn("取消", dialog.reject), btn("确定", dialog.accept, primary=True)))
         dialog.resize(510, 185)
         ok = dialog.exec()
-        self.offsets.setParent(None)
-        self.cam_sync.setParent(None)
+        self.offsets.setParent(self)
+        self.cam_sync.setParent(self)
         if not ok:
             self.offsets.setText(offsets)
             self.cam_sync.setChecked(checked)

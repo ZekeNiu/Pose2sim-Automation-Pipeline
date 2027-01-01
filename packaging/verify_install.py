@@ -17,7 +17,7 @@ def main() -> None:
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     for module in (
-        "PySide6.QtWidgets", "PySide6.QtSvg", "PySide6.QtSvgWidgets", "PySide6.Qt3DExtras",
+        "cryptography.x509", "segno", "ssl", "PySide6.QtWidgets", "PySide6.QtSvg", "PySide6.QtSvgWidgets", "PySide6.Qt3DExtras",
         "PySide6.QtOpenGLWidgets", "PySide6.QtOpenGL",
         "numpy", "cv2", "onnxruntime", "openvino", "rtmlib", "av", "caliscope.gui.main_widget",
         "customtkinter", "opensim", "Pose2Sim.Pose2Sim", "Pose2Sim.calibration",
@@ -57,6 +57,15 @@ def main() -> None:
             raise RuntimeError(f"未调用内置 {program}")
         subprocess.run([str(exe), "-version"], check=True, stdout=subprocess.DEVNULL)
     from pose2sim_pipeline_gui import desktop, environment
+    from pose2sim_pipeline_gui.capture_link import _context
+    from tempfile import TemporaryDirectory
+    import segno
+
+    with TemporaryDirectory() as scratch:
+        _, pin = _context(Path(scratch))
+        if not pin or _context(Path(scratch))[1] != pin or not segno.make(pin).symbol_size()[0]:
+            raise RuntimeError("本地配对证书或二维码异常")
+    print("OK mobile pairing (local only)", flush=True)
 
     if paths.WORKSPACE_ROOT != Path(os.environ["POSE2SIM_WORKSPACE"]).resolve():
         raise RuntimeError("工作区设置未生效")

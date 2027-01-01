@@ -83,6 +83,7 @@ def verify_setup(args, root: Path) -> None:
     print(f"Verified {len(files)} application files including the anatomical atlas", flush=True)
     for topic in (
         "MotionLab使用说明",
+        "手机采集",
         "安装与迁移",
         "实时分析",
         "Kineo说明",
@@ -197,6 +198,15 @@ window.go(desktop.Page.LAYOUT)
 window.placement.continue_button.click()
 assert window.pages.currentIndex() == desktop.Page.VIDEO
 assert len(read_sheet(trial.project_dir).plan) == 2
+window.devices_btn.click()
+app.processEvents()
+assert window.mobile.isVisible() and window.mobile.add.isEnabled()
+assert not window.mobile.main.isEnabled() and len(window.mobile.tiles) == 2
+assert not window.mobile.control.link.loop
+window.video_mode(0)
+app.processEvents()
+assert window.video.isVisible()
+print("OK isolated mobile capture page and return to imported recordings")
 errors = []
 window.alert = errors.append
 def settle():

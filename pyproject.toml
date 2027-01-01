@@ -1,10 +1,13 @@
 [project]
 name = "pose2sim-automation-pipeline"
-version = "0.12.1"
+version = "0.13.0"
 description = "MotionLab desktop biomechanics workspace and Pose2Sim pipeline."
 requires-python = ">=3.10"
 dependencies = [
   "PySide6>=6.6",
+  "cryptography>=46",
+  "segno>=1.6",
+  "av>=17",
   "pose2sim>=0.10.43",
   "customtkinter",
   "pandas",

@@ -1,0 +1,332 @@
+"""One active group of phones. A disconnected member never implies a stop."""
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import json
+from queue import Empty
+from statistics import median
+import time
+from uuid import uuid4
+
+from . import paths, project_locations, trial_group, trial_recordings
+from .capture_link import Link, atomic_json
+
+
+class Clock:
+    """Four timestamps in nanoseconds. Offset is device minus host."""
+    def __init__(self):
+        self.samples = deque(maxlen=24)
+
+    def add(self, t0, t1, t2, t3):
+        if not all(type(t) is int and 0 < t < 2**63 for t in (t0, t1, t2, t3)):
+            return
+        rtt = (t3 - t0) - (t2 - t1)
+        if not 0 <= rtt < 500_000_000 or t2 < t1 or t3 - t0 > 1_000_000_000:
+            return
+        delta = ((t1 - t0) + (t2 - t3)) // 2
+        if self.samples and (t3 - self.samples[-1][-1] > 5_000_000_000
+                             or abs(delta - self.samples[-1][1]) > max(rtt, self.samples[-1][0]) + 15_000_000):
+            self.samples.clear()
+        self.samples.append((rtt, delta, t0, t1, t2, t3))
+
+    def estimate(self, now):
+        values = [s for s in self.samples if 0 <= now - s[-1] <= 5_000_000_000]
+        if len(values) < 3:
+            return {}
+        best = sorted(values)[:3]
+        offset = median(v[1] for v in best)
+        return dict(offset=offset, rtt=best[0][0],
+                    uncertainty=max(abs(v[1] - offset) + v[0] // 2 for v in best),
+                    samples=[v[2:] for v in values])
+
+
+KEYS = ("lens", "width", "height", "fps")
+END = {"saved", "error", "manual"}
+STATES = {"idle", "preparing", "ready", "starting", "recording", "stopping", "saved", "error"}
+
+
+def profiles(status):
+    caps = status.get("caps", [])
+    return [c for c in caps if isinstance(c, dict) and isinstance(c.get("lens"), str)
+            and all(type(c.get(k)) is int and 0 < c[k] <= 16384 for k in KEYS[1:])] if isinstance(caps, list) else []
+
+
+def recommend(phones):
+    """Prefer a shared regular 60 fps mode, leaving faster specialist modes selectable."""
+    groups = []
+    for phone in phones:
+        caps = profiles(phone)
+        main = next((c["lens"] for c in caps if "主摄" in str(c.get("name"))), None)
+        if main is None:
+            main = next((c["lens"] for c in caps if "后置" in str(c.get("name"))), None)
+        if main is not None:
+            caps = [c for c in caps if c["lens"] == main]
+        groups.append(caps)
+    if not groups or not all(groups):
+        return []
+    def mode(c):
+        return tuple(c[k] for k in KEYS[1:])
+    shared = set.intersection(*(set(map(mode, g)) for g in groups))
+    rates = set.intersection(*({c["fps"] for c in g} for g in groups))
+
+    def score(c):
+        return (mode(c) not in shared, c["fps"] not in rates, abs(c["fps"] - 60),
+                abs(c["height"] - 1080), abs(c["width"] - 1920))
+    return [min(group, key=score) for group in groups]
+
+
+def config(cap):
+    return {**{k: cap[k] for k in KEYS}, "lockFocus": False, "lockExposure": False,
+            "stabilize": False, "audio": False}
+
+
+@dataclass
+class Phone:
+    online: bool = False
+    status: dict = field(default_factory=dict)
+    clock: Clock = field(default_factory=Clock)
+    segment: str = field(default_factory=lambda: uuid4().hex)
+    last: float = 0
+    note: str = ""
+    sent_stop: float = 0
+    last_sample: int = 0
+
+
+def trial_key(w):
+    info = trial_group.info(w)
+    return [project_locations._identity(w.project_dir), info.group_id, info.trial_id, info.revision]
+
+
+class Coordinator:
+    """Called from the UI timer. Socket I/O, hashing and event archiving run off the GUI thread."""
+    def __init__(self, store, link=None):
+        self.store = store
+        self.link = link or Link(store)
+        self.file = paths.workspace_path(paths.WORKSPACE_ROOT / ".lab/mobile-session.json")
+        self.phones = {}
+        self.active = {}
+        self.preview = False
+        self.warning = ""
+        self.changed = 0
+        self.archive = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Capture events")
+        if self.file.is_file():
+            self.active = json.loads(self.file.read_text(encoding="utf-8"))
+            if not isinstance(self.active, dict) or (self.active and (
+                    not {"id", "started", "project", "key", "cameras", "terminal", "recorded", "stop",
+                         "configs", "plan"}.issubset(self.active) or not isinstance(self.active["cameras"], dict))):
+                raise ValueError("采集会话文件不完整。请在手机上核实停录并保留原片。")
+            if self.active:
+                self.warning = "上次采集尚未结束，请连接原手机核对。"
+
+    def phone(self, d):
+        return self.phones.setdefault(d, Phone())
+
+    @property
+    def started(self):
+        return bool(self.active.get("started"))
+
+    def current(self, w):
+        return bool(self.active and w and trial_key(w) == self.active["key"])
+
+    def _save(self):
+        atomic_json(self.file, self.active)
+
+    def _event(self, d, kind, **details):
+        capture = self.active["id"]
+        stamp = time.perf_counter_ns()
+
+        def write():
+            try:
+                self.store.event(capture, d, host_ns=stamp, kind=kind, **details)
+            except (ValueError, OSError, KeyError) as exc:
+                self.link.events.put(("warning", d, f"时间记录未保存。{exc}"))
+        self.archive.submit(write)
+
+    def _check_target(self, w, cameras):
+        sheet = trial_recordings.read_sheet(w.project_dir)
+        if (not sheet.plan or not sheet.trial_id or sorted(cameras.values()) != list(range(1, len(sheet.plan) + 1))
+                or len(set(cameras)) != len(sheet.plan)):
+            raise ValueError("请为每个机位分配一台不同的手机。")
+        if (w.status().is_batch or sheet.recordings or trial_recordings.protected(w, sheet)
+                or trial_recordings.inspect_sheet(w.project_dir, sheet) != trial_recordings.assess(sheet)):
+            raise ValueError("已有录像、结果或未登记文件，请新建项目再拍摄。")
+        if self.store.list_for(w):
+            raise ValueError("该项目已有一次采集记录，请点「拍下一次」。")
+        return sheet
+
+    def prepare(self, w, cameras, configs):
+        if self.active:
+            raise ValueError("请先结束上一次采集。")
+        sheet = self._check_target(w, cameras)
+        for d, n in cameras.items():
+            p = self.phone(d)
+            if not p.online or p.status.get("state") not in ("idle", "saved", "error", "ready"):
+                raise ValueError(f"{sheet.plan[n-1]}尚未连接或正在使用，请检查手机。")
+            if not any(all(c[k] == configs[d].get(k) for k in KEYS) for c in profiles(p.status)):
+                raise ValueError(f"{sheet.plan[n-1]}不支持所选参数，请重新选择。")
+        self.active = dict(id=uuid4().hex, project=w.name, key=trial_key(w), plan=list(sheet.plan),
+                           cameras=cameras, configs={d: configs[d] for d in cameras},
+                           started=False, stop=False, terminal={}, recorded=[])
+        self._save()
+        self.warning = ""
+        for d in cameras:
+            self.phone(d).note = ""
+            self.link.send(d, type="prepare", capture=self.active["id"], config=configs[d])
+
+    def ready(self, d):
+        p = self.phone(d)
+        return (p.online and p.status.get("state") == "ready"
+                and p.status.get("capture") == self.active.get("id")
+                and all(p.status.get("config", {}).get(k) == self.active["configs"][d][k] for k in KEYS))
+
+    def start(self, w):
+        a = self.active
+        if not a or self.started or not self.current(w) or not all(self.ready(d) for d in a["cameras"]):
+            raise ValueError("请先确认每台手机已按所选参数准备完毕。")
+        sheet = self._check_target(w, a["cameras"])
+        if list(sheet.plan) != a["plan"]:
+            raise ValueError("机位已变更，请重新准备。")
+        peers = self.link.devices()
+        self.store.begin(w, a["id"], a["cameras"], configs=a["configs"],
+                         phones={d: peers[d] for d in a["cameras"]})
+        a["started"] = True
+        a["utc_ns"] = time.time_ns()
+        self._save()
+        now = time.perf_counter_ns()
+        estimates = {d: self.phone(d).clock.estimate(now) for d in a["cameras"]}
+        scheduled = all(c and c["uncertainty"] < 100_000_000 for c in estimates.values())
+        target = now + 650_000_000 if scheduled else 0
+        for d, clock in estimates.items():
+            when = target + clock["offset"] if target else 0
+            self._event(d, "start", clock=clock, segment=self.phone(d).segment, target=target, atNs=when)
+            self.link.send(d, type="start", capture=a["id"], atNs=when)
+
+    def preview_enabled(self, enabled):
+        if self.preview != enabled:
+            self.preview = enabled
+            for d, phone in self.phones.items():
+                if phone.online:
+                    self.link.send(d, type="preview", enabled=enabled)
+            if not enabled:
+                self.link.images.clear()
+
+    def _send_stop(self, d):
+        p = self.phone(d)
+        p.sent_stop = time.monotonic()
+        self._event(d, "stop", online=p.online, segment=p.segment, clock=p.clock.estimate(time.perf_counter_ns()))
+        self.link.send(d, type="stop", capture=self.active["id"], atNs=0)
+
+    def stop(self):
+        if not self.active:
+            return
+        a = self.active
+        if not self.started:
+            for d in a["cameras"]:
+                self.link.send(d, type="cancel", capture=a["id"], atNs=0)
+            self.active = {}
+            self._save()
+            return
+        a["stop"] = True
+        try:
+            self._save()
+        finally:
+            for d in a["cameras"]:
+                if d not in a["terminal"]:
+                    self._send_stop(d)
+
+    def needs_confirmation(self, d):
+        a = self.active
+        p = self.phone(d)
+        return (self.started and a["stop"] and d in a["cameras"] and d not in a["terminal"]
+                and (not p.online or (p.status.get("capture") != a["id"]
+                     and p.status.get("state") not in ("recording", "starting", "stopping"))))
+
+    def manual(self, d, capture):
+        """Operator verified stop at the phone. Never infer media availability."""
+        if self.needs_confirmation(d) and self.active["id"] == capture:
+            self._event(d, "manual", message="操作者已在手机确认停止，尚待核对原片。")
+            self._terminal(d, "manual")
+
+    def _terminal(self, d, state):
+        self.active["terminal"][d] = state
+        if len(self.active["terminal"]) == len(self.active["cameras"]):
+            self.active = {}
+            self.changed += 1
+        self._save()
+
+    def _status(self, d, msg):
+        p = self.phone(d)
+        state = msg.get("state")
+        if not isinstance(state, str) or state not in STATES or not isinstance(msg.get("config", {}), dict):
+            return
+        previous = p.status
+        if "caps" not in msg and "caps" in previous:
+            msg["caps"] = previous["caps"]
+        p.status = msg
+        p.last = time.monotonic()
+        p.online = True
+        a = self.active
+        if not self.started or d not in a["cameras"] or d in a["terminal"] or msg.get("capture") != a["id"]:
+            return
+        now = msg["_host"]
+        if state == "recording" and d not in a["recorded"]:
+            a["recorded"].append(d)
+            self._save()
+        if state != previous.get("state") or previous.get("capture") != a["id"] or state in END:
+            self._event(d, state, segment=p.segment, clock=p.clock.estimate(now),
+                        early=state in END and not a["stop"], **{k: msg.get(k) for k in
+                           ("message", "config", "frames", "firstNs", "lastNs", "prepareRxNs", "startRxNs", "stopRxNs")})
+        if state in END:
+            self._terminal(d, state)
+        elif a["stop"] and p.last - p.sent_stop > 2:
+            self._send_stop(d)
+        elif now - p.last_sample > 3_000_000_000:
+            self._event(d, "clock", clock=p.clock.estimate(now), segment=p.segment)
+            p.last_sample = now
+
+    def poll(self):
+        for _ in range(200):
+            try:
+                kind, d, msg = self.link.events.get_nowait()
+            except Empty:
+                break
+            p = self.phone(d) if d else None
+            if kind == "status":
+                self._status(d, msg)
+            elif kind == "pong":
+                samples = p.clock.samples
+                was = len(samples)
+                p.clock.add(msg.get("t0"), msg.get("t1"), msg.get("t2"), msg["_host"])
+                if was and len(samples) == 1:
+                    p.segment = uuid4().hex
+            elif kind in ("online", "offline"):
+                p.online = False
+                p.status = {}
+                p.clock = Clock()
+                p.segment = uuid4().hex
+                if kind == "online":
+                    p.note = ""
+                    # The old connection could not acknowledge STOP. Retry on
+                    # the first matching recording status from the new one.
+                    p.sent_stop = 0
+                    self.link.send(d, type="preview", enabled=self.preview)
+                if self.started and d in self.active["cameras"]:
+                    self._event(d, kind, segment=p.segment)
+            elif kind == "warning":
+                if d:
+                    p.note = msg
+                self.warning = msg
+            elif kind == "received":
+                p.note = ""
+                self.changed += 1
+        for p in self.phones.values():
+            if p.online and time.monotonic() - p.last > 4:
+                p.online = False
+
+    def shutdown(self):
+        if self.active and not self.started:
+            self.stop()
+        self.link.close()
+        self.archive.shutdown(wait=False)

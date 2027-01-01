@@ -1,0 +1,18 @@
+<resources>
+    <string name="brand" translatable="false">MotionLab</string>
+    <style name="Capture" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#EEEEEB</item>
+        <item name="android:statusBarColor">#EEEEEB</item>
+        <item name="android:navigationBarColor">#EEEEEB</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#252522</item>
+        <item name="android:alertDialogTheme">@style/CaptureDialog</item>
+    </style>
+    <style name="CaptureDialog" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#252522</item>
+        <item name="android:textColorPrimary">#252522</item>
+        <item name="android:dialogCornerRadius">16dp</item>
+        <item name="android:colorBackground">#FFFFFF</item>
+    </style>
+</resources>

@@ -1,0 +1,199 @@
+package cn.motionlab.capture
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.SystemClock
+import org.json.JSONObject
+import java.io.Closeable
+import java.net.InetAddress
+import java.net.Socket
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLException
+import kotlin.concurrent.thread
+
+/** Independent control and file channels. Only an authenticated peer can send camera commands. */
+internal class Link(private val context: Context,
+                    private val identity: Identity,
+                    private val recordings: Recordings,
+                    private val status: () -> JSONObject,
+                    private val canTransfer: () -> Boolean,
+                    private val onConnected: (Endpoint?, String) -> Unit,
+                    private val onCommand: (JSONObject) -> Unit,
+                    private val onProgress: (String) -> Unit) : Closeable {
+    @Volatile private var running = true
+    @Volatile private var control: Wire? = null
+    @Volatile private var upload: Wire? = null
+    @Volatile private var current: Endpoint? = null
+    @Volatile private var enabled = false
+    @Volatile private var update = true
+    @Volatile private var heartbeat = 0L
+    private val preview = AtomicReference<ByteArray?>(null)
+    private val retries = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val model = Build.MODEL.take(75)
+    private val os = "Android ${Build.VERSION.RELEASE}"
+
+    // A Wi-Fi link without Internet may not be Android's default route.
+    @Suppress("DEPRECATION")
+    private fun wifi(host: String? = null): Network? {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val destination = host?.let { InetAddress.getByName(it) }
+        return cm.allNetworks.firstOrNull { net ->
+            cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                (destination == null || cm.getLinkProperties(net)?.routes?.any {
+                    !it.isDefaultRoute && it.matches(destination)
+                } == true)
+        }
+    }
+
+    private fun connect(socket: Socket, host: String, port: Int) {
+        wifi(host)?.bindSocket(socket)
+        directConnect(socket, host, port)
+    }
+
+    fun run(peer: Endpoint) {
+        thread(name = "phone-control") {
+            var endpoint = peer
+            while (running) {
+                var discover = false
+                try {
+                    Wire(endpoint, ::connect).use { wire ->
+                        if (!running) return@use
+                        control = wire
+                        val welcome = wire.login(endpoint, identity.device, model, os, false)
+                        if (!running) return@use
+                        synchronized(identity) {
+                            if (!running) return@use
+                            if (identity.load() != welcome) identity.save(welcome)
+                        }
+                        endpoint = welcome
+                        heartbeat = SystemClock.elapsedRealtime()
+                        current = welcome
+                        enabled = false
+                        update = true
+                        onConnected(welcome, "已连接  ${welcome.host}")
+                        while (running) {
+                            val obj = wire.read()
+                            val t1 = SystemClock.elapsedRealtimeNanos()
+                            heartbeat = t1 / 1_000_000L
+                            when (obj.getString("type")) {
+                                "ping" -> wire.send(message("pong").put("t0", obj.getLong("t0"))
+                                    .put("t1", t1).put("t2", SystemClock.elapsedRealtimeNanos()))
+                                "preview" -> enabled = obj.optBoolean("enabled")
+                                "retry" -> retry(obj.optString("capture"), welcome.pin)
+                                else -> onCommand(obj.put("_receivedNs", t1))
+                            }
+                        }
+                    }
+                } catch (e: PeerError) {
+                    if (running) onConnected(null, e.notice.ifBlank { "连接被拒绝，请重新扫码" })
+                    running = false
+                    break
+                } catch (_: SSLException) {
+                    if (running) onConnected(null, "无法验证电脑身份，正在查找已配对的电脑")
+                    discover = true
+                } catch (_: Exception) {
+                    if (running) onConnected(null, if (endpoint.paired) "连接中断，正在重连" else "无法连接，请检查局域网和电脑防火墙")
+                    discover = true
+                } finally {
+                    current = null
+                    control = null
+                    enabled = false
+                    preview.set(null)
+                    runCatching { upload?.close() }
+                }
+                if (running) {
+                    if (discover) endpoint = endpoint.discover { wifi()?.bindSocket(it) } ?: endpoint
+                    Thread.sleep(1_200)
+                }
+            }
+        }
+        // A stalled upload of a preview can otherwise block the writer and the pending ping reply.
+        thread(name = "phone-watch") {
+            while (running) {
+                Thread.sleep(1_000)
+                val wire = control
+                if (wire != null && current != null && SystemClock.elapsedRealtime() - heartbeat > 8_000)
+                    runCatching { wire.close() }
+            }
+        }
+        thread(name = "phone-status") {
+            var last = 0L
+            var lastPreview = 0L
+            while (running) {
+                val wire = control
+                if (wire != null && current != null) {
+                    try {
+                        val t = SystemClock.elapsedRealtime()
+                        if (update || t - last >= 1_000) {
+                            update = false
+                            wire.send(status())
+                            last = t
+                        }
+                        if (enabled && t - lastPreview >= 200) {
+                            preview.getAndSet(null)?.let { bytes ->
+                                wire.send(message("preview").put("jpeg", bytes.base64()))
+                                lastPreview = t
+                            }
+                        }
+                    } catch (_: Exception) { runCatching { wire.close() } }
+                }
+                Thread.sleep(50)
+            }
+        }
+        thread(name = "phone-return") {
+            while (running) {
+                Thread.sleep(700)
+                val owner = current ?: continue
+                if (!canTransfer()) continue
+                val pending = recordings.all().firstOrNull { dir ->
+                    !recordings.received(dir) && (retries[dir.name] ?: 0) < SystemClock.elapsedRealtime() &&
+                        recordings.owned(dir, owner.pin) && recordings.complete(dir)
+                } ?: continue
+                try {
+                    onProgress("正在核对原片")
+                    recordings.manifest(pending)
+                    if (!running || current != owner || !canTransfer()) continue
+                    Wire(owner, ::connect).use { wire ->
+                        upload = wire
+                        wire.login(owner, identity.device, model, os, true)
+                        recordings.transfer(pending, owner, wire, {
+                            running && current == owner && canTransfer()
+                        }) { percent ->
+                            onProgress(if (percent == 100) "电脑正在核验原片" else "原片回传  $percent%")
+                        }
+                    }
+                    onProgress("电脑已接收，手机原片保留")
+                } catch (e: Exception) {
+                    retries[pending.name] = SystemClock.elapsedRealtime() + 12_000
+                    onProgress(when {
+                        !canTransfer() -> "录制结束后继续回传"
+                        e is PeerError -> e.notice
+                        else -> "回传暂停，将自动重试"
+                    })
+                } finally {
+                    upload = null
+                }
+            }
+        }
+    }
+
+    fun retry(id: String, pin: String) {
+        recordings.retry(id, pin)
+        retries.remove(id)
+    }
+
+    fun changed() { update = true }
+    fun frame(data: ByteArray) { if (enabled && data.size < 250_000) preview.set(data) }
+
+    override fun close() {
+        running = false
+        current = null
+        thread(name = "phone-disconnect") {
+            runCatching { control?.close() }
+            runCatching { upload?.close() }
+        }
+    }
+}

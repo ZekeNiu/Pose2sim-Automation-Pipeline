@@ -52,6 +52,7 @@ from .lab_projects import (
 from .lab_layout import LayoutPage
 from .lab_trial_view import TrialFlow, Page
 from .lab_video_page import VideoPage
+from .lab_capture import CapturePage
 from . import trial_group as group
 from .trial_recordings import view_names, view_name
 from .lab_results import Results, ForceControls, ForceInputs
@@ -206,7 +207,8 @@ class LabWindow(TrialFlow, QMainWindow):
         self.placement = LayoutPage()
         self.placement.proceed.connect(self.continue_layout)
         self.placement.changed.connect(self.layout_edited)
-        self.devices_btn = btn("连接设备", self.toggle_devices, "cam", kind="flat")
+        self.video_tabs, self.video_buttons = tabs(["现场采集", "已有录像"], lambda i: self.video_mode(0 if i else 2))
+        self.devices_btn = self.video_buttons[0]
         self.to_video = btn("添加录像", self.after_calibration, "next", True)
         self.cal_order = label("", "status")
         self.cal_order.hide()
@@ -232,7 +234,8 @@ class LabWindow(TrialFlow, QMainWindow):
         self.edit_top = btn("关键点校对", self.edit_points, "edit", kind="flat")
         sheet = col(
             box(self.title, self.cal_order, None, self.change_setup,
-                self.devices_btn, self.edit_top, self.actions, self.result_actions),
+                self.video_tabs, self.edit_top, self.actions, self.result_actions),
+            self.mobile.global_bar,
             (self.pages, 1),
             self.console,
             margins=(28, 21, 28, 21),
@@ -288,7 +291,9 @@ class LabWindow(TrialFlow, QMainWindow):
         self.actions.setVisible(i == Page.ANALYSIS)
         self.result_actions.setVisible(i == Page.RESULTS)
         self.edit_top.setVisible(i == Page.ANALYSIS)
-        self.devices_btn.setVisible(i == Page.VIDEO)
+        self.video_tabs.setVisible(i == Page.VIDEO)
+        self.devices_btn.setEnabled(not self.batch)
+        self.mobile.tick()
         self.update_controls()
         if i == Page.CALIBRATION and self.setup.cal_pages.currentIndex() == 2 and self.setup.kineo is not None:
             self.setup.kineo.set_project(self.workspace.project_dir)
@@ -484,13 +489,14 @@ class LabWindow(TrialFlow, QMainWindow):
             self.pages.widget(Page.PROJECT),
             self.pages.widget(Page.VIDEO),
             self.pages.widget(Page.ENVIRONMENT),
-            self.placement, self.devices_btn, self.to_video, self.change_setup,
+            self.placement, self.video_tabs, self.to_video, self.change_setup,
         ]:
             page.setEnabled(not state)
         for i in (0, 1):
             self.setup.cal_pages.widget(i).setEnabled(not state)
         self.stop_btn.setVisible(state and self.cancel_fn is not None)
         self.update_controls()
+        self.mobile.tick()
 
     def run_task(self, fn, then=None, finally_=None, cancel=None):
         if self.busy:
@@ -547,6 +553,14 @@ class LabWindow(TrialFlow, QMainWindow):
         if self.layout_dirty and not self.commit_layout(Page.PROJECT, closing=True):
             event.ignore()
             return
+        ctl = self.mobile.control
+        if ctl and ctl.started:
+            if not confirm(self, "仍有手机未确认停录", "退出后手机可能继续录像。请先在手机上停止，或重新打开软件连接后核对。", "仍然退出"):
+                event.ignore()
+                return
+        if ctl:
+            ctl.shutdown()
+        self.mobile.timer.stop()
         self.studio.shutdown()
         self.force.reader.clear()
         self.reports.muscle_panel.cancel()
@@ -729,6 +743,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.reset_sync()
         files = videos(self.trial)
         self.show_member()
+        self.mobile.set_project()
         self.force.refresh(self.trial)
         self.estimate_force.setChecked(False)
         self.estimate_force.setEnabled(bool(files))
@@ -759,7 +774,12 @@ class LabWindow(TrialFlow, QMainWindow):
         self.addresses.setMaximumHeight(125)
         self.cam_sync = check("已核实同步或下方每机位时间偏移")
         self.offsets = edit("", "每台相机一个秒数，逗号分隔")
-        self.record = check("保存各机位录像和接收时间戳")
+        # These controls move into the sync dialog on demand. Keep them
+        # owned by this window even if the dialog is never opened.
+        for control in (self.cam_sync, self.offsets):
+            control.setParent(self)
+            control.hide()
+        self.record = check("在电脑保存视频流和主机收帧时间")
         from .lab_devices import DevicePicker
 
         self.device_picker = DevicePicker(self, self.addresses)
@@ -770,6 +790,8 @@ class LabWindow(TrialFlow, QMainWindow):
         self.cameras.addWidget(
             scroll(
                 col(
+                    box(btn("返回手机采集", lambda: self.video_mode(2), "prev", kind="flat"), None),
+                    note("关闭此预览会停止电脑录像。使用手机本地录像时，请返回手机采集。"),
                     self.device_picker,
                     self.device_order,
                     self.addresses,
@@ -785,6 +807,9 @@ class LabWindow(TrialFlow, QMainWindow):
                 )
             )
         )
+        self.mobile = CapturePage(self)
+        self.cameras.addWidget(self.mobile)
+        self.video_buttons[1].setChecked(True)
         self.cameras.currentChanged.connect(self.reset_sync)
         self.addresses.textChanged.connect(self.reset_sync)
         self.addresses.textChanged.connect(self.update_controls)
@@ -1130,6 +1155,7 @@ class LabWindow(TrialFlow, QMainWindow):
         topics = [
             "MotionLab使用说明",
             "安装与迁移",
+            "手机采集",
             "实时分析",
             "Kineo说明",
             "ForcePose接入说明",
@@ -1138,7 +1164,7 @@ class LabWindow(TrialFlow, QMainWindow):
             "校准集成与维护",
         ]
         tabs_, controls = tabs(
-            ["入门", "安装", "实时分析", "人体标定", "受力", "标点", "关节指标", "校准维护"], open_topic
+            ["入门", "安装", "手机采集", "实时分析", "人体标定", "受力", "标点", "关节指标", "校准维护"], open_topic
         )
         view.anchorClicked.connect(navigate)
         layout.addWidget(box(tabs_, None, btn("关闭", dialog.accept)))

@@ -1,0 +1,32 @@
+# 动衡采集 · Android
+
+手机端应用包名为 `cn.motionlab.capture`，最低 Android 10（API 29），面向 API 36。相机模式由 Camera2 与硬件编码器共同决定，安装成功不能证明目标镜头和帧率可用。操作前在实际照明下准备录像，并核对回传文件。
+
+## 使用
+
+1. 手机和电脑连入可互访的局域网。电脑打开「视频 → 现场采集 → 添加手机」。手机打开「动衡采集」，允许相机权限，扫描自己电脑显示的配对码。已配对手机会尝试自动重连。每部新手机使用新的配对码。
+2. 电脑分配机位，确认每部手机后准备、开始、结束录像。录音可选，首次使用前在手机右上角选择「允许电脑开启录音」，授予麦克风权限，再到电脑勾选录音。
+3. 拍摄期间建议在手机保持应用可见。点击取景画面可调暗或恢复亮度。连接中断时查看本机录像状态。必要时点「结束本机录像」，仅结束这一机位。手机重新连接原电脑后会尝试续传。
+4. 通过「手机原片」查看本机记录。若无法联网，可选「导出到文件夹」。完整录像的导出目录含 `video.mp4`、`meta.json`、`frames.jsonl` 和 `manifest.json`。未完整保存的目录仅导出现有文件，可能无法播放。复制整个目录，保持文件名不变。
+
+**卸载、清除应用数据会丢失本机原片和配对信息。** 电脑接收回执表示资料已传到电脑。清理手机副本前，还要在对应项目核对机位、试次及文件可播放性。应用不会自动清理原片。重新配对其他电脑不会转交旧电脑所属的原片。
+
+## Windows 构建与验证
+
+使用 JDK 17、Gradle 8.13、Android SDK Platform 36 和 Build Tools 35.0.0。可在 `MotionLab-Local/build/android/` 下分别放置 `zulu*-jdk17*`、`gradle-8.13` 和 `sdk`，或指定 `JAVA_HOME`、`ANDROID_HOME` 并让 `gradle.bat` 可用。构建目录应已创建。首次构建需下载 Gradle 依赖和 Robolectric 的 Android 15 测试运行库。
+
+在仓库根目录打开 PowerShell，使用装有桌面端测试依赖、Segno、FFmpeg 和 FFprobe 的环境。构建脚本会为当前进程设置工具路径。
+
+```powershell
+& .\android\build.ps1
+& gradle.bat -p android :app:lintRelease --offline
+python -B android/tests/desktop_interop.py
+python -B android/tests/recording_interop.py
+```
+
+- `build.ps1` 运行单元测试、生成并验证签名 APK 和 SHA-256 文件，输出至 `MotionLab-Local/deliveries/MotionLab_<版本>/`。依赖就绪后可加 `-Offline`。Robolectric 可用环境变量 `MOTIONLAB_ROBOLECTRIC_SDK` 指定预先下载的测试 JAR 所在目录。
+- 首次签名在 `%LOCALAPPDATA%\MotionLab\signing` 生成本机密钥、受当前 Windows 用户 DPAPI 保护的口令和证书指纹。后续更新需要相同签名。请妥善保留密钥和解密条件。密钥、凭据、工具缓存、测试资料和安装包均不提交 Git。
+- `ScreenTest` 使用 Android API 35 原生绘制与合成画面，输出到 `android/app/build/phone-ui/`。检查横屏、竖屏、异常、断网及安全边距。一般单元测试跳过需电脑服务的用例，由 `desktop_interop.py` 单独启用，在回环地址验证配对、证书指纹、重放拒绝、断点恢复与哈希。
+- `recording_interop.py` 用合成变帧率视频和音频检查 Media3 封装与桌面读取。封装时间取整误差和模拟中断可解码帧数仅适用于该样本。相机、录音、厂商后台策略、热点互通及多机起止偏差需要真机独立验证。
+
+依赖版本见 [app/build.gradle](app/build.gradle)，随 APK 分发的第三方声明和许可见 [third-party.txt](app/src/main/assets/third-party.txt)。

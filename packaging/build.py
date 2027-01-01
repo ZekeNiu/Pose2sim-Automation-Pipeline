@@ -92,6 +92,7 @@ def app_files(preview: bool) -> dict[str, Path]:
     for name in (
         "docs/安装与迁移.md",
         "docs/MotionLab使用说明.md",
+        "docs/手机采集.md",
         "docs/实时分析.md",
         "docs/Kineo说明.md",
         "docs/校准集成与维护.md",

@@ -1,0 +1,389 @@
+package cn.motionlab.capture
+
+import android.Manifest
+import android.app.*
+import android.content.Intent
+import android.content.pm.PackageManager.PERMISSION_GRANTED
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.*
+import com.google.zxing.*
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal val filming = setOf("starting", "recording", "stopping")
+private val inFlight = filming + setOf("preparing", "ready")
+internal val labels = mapOf(
+    "preparing" to "准备中", "ready" to "准备就绪", "starting" to "正在开始",
+    "recording" to "录像中", "stopping" to "正在保存", "saved" to "原片已保存",
+    "idle" to "待机", "error" to "请检查"
+)
+
+class CaptureService : Service() {
+    inner class LocalBinder : Binder() { val service get() = this@CaptureService }
+    private val main = Handler(Looper.getMainLooper())
+    private val images = Executors.newSingleThreadExecutor()
+    private val decoding = AtomicBoolean()
+    private val identity by lazy { Identity(this) }
+    internal val library by lazy { Recordings(File(filesDir, "captures"), identity.device) }
+    private var recorder: Recorder? = null
+    @Volatile private var link: Link? = null
+    @Volatile private var caps = JSONArray()
+    @Volatile private var current = JSONObject().put("state", "idle").put("capture", "")
+    @Volatile private var peer: Endpoint? = null
+    @Volatile private var scanning = false
+    @Volatile private var generation = 0
+    private var previewOpen = false
+    private var closing = false
+    private val battery by lazy { getSystemService(BatteryManager::class.java) }
+    private var lastNotice = ""
+    private val notifications by lazy { getSystemService(NotificationManager::class.java) }
+    private var foreground = false
+
+    internal var refresh: (() -> Unit)? = null
+    internal var frame: ((Bitmap) -> Unit)? = null
+    internal var identify: (() -> Unit)? = null
+    internal var note = "尚未连接"
+        private set
+    internal var transfer = ""
+        private set
+    internal val scan get() = scanning
+    internal val paired get() = peer != null
+    internal val remembered get() = identity.remembered
+    internal val active get() = foreground
+    internal val status get() = current
+    internal val state get() = current.optString("state", "idle")
+    private val id get() = current.optString("capture")
+    internal val mic get() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PERMISSION_GRANTED
+
+    override fun onBind(intent: Intent?) = LocalBinder()
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PERMISSION_GRANTED) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val action = intent?.action
+        notifications.createNotificationChannel(NotificationChannel("capture", "现场采集", NotificationManager.IMPORTANCE_LOW))
+        val mask = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+            (if (mic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) else 0
+        try {
+            startForeground(11, notice("正在连接"), mask)
+            foreground = true
+        } catch (_: SecurityException) {
+            note = "请在前台打开应用并允许使用相机"
+            refresh?.invoke()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        try {
+            if (recorder == null) initialize()
+            if (state !in filming) {
+                if (action == "scan") beginScan()
+                else if (link == null && !scanning) {
+                    val controller = identity.load()
+                    if (controller != null) {
+                        restore(controller)
+                        attach(controller)
+                        preview()
+                    } else beginScan()
+                }
+            }
+            changed()
+        } catch (_: Exception) {
+            note = "无法启用采集，请检查相机权限、可用录像规格和剩余空间"
+            shutdown()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun notice(text: String): Notification {
+        val show = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, "capture").setSmallIcon(R.drawable.ic_capture)
+            .setContentTitle("动衡采集").setContentText(text)
+            .setContentIntent(show).setOngoing(true).build()
+    }
+
+    private fun changed() {
+        val line = "${labels[state]}  ·  $note"
+        if (foreground && lastNotice != line) {
+            lastNotice = line
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PERMISSION_GRANTED || Build.VERSION.SDK_INT < 33)
+                notifications.notify(11, notice(line))
+        }
+        link?.changed()
+        refresh?.invoke()
+    }
+
+    private fun initialize() {
+        val gen = ++generation
+        val camera = Recorder(this,
+            { data ->
+                val copy = JSONObject(data.toString())
+                main.post { if (generation == gen) consume(copy) }
+            },
+            { jpeg -> if (generation == gen) process(jpeg, gen) },
+            { _, _, _ -> main.post { if (generation == gen) changed() } }
+        )
+        recorder = camera
+        caps = camera.capabilities().getJSONArray("caps")
+        require(caps.length() > 0)
+    }
+
+    private fun restore(controller: Endpoint) {
+        val previous = identity.previous(controller.pin) ?: return
+        val old = previous.optString("capture")
+        if (old.isEmpty()) return
+        val directory = library.find(old)
+        if (previous.optString("state") in inFlight) {
+            if (directory != null && library.complete(directory)) {
+                previous.put("state", "saved").put("message", "录制曾中断，请核对原片")
+            } else {
+                previous.put("state", "error").put("message", "采集中断，请在手机原片中核对已保留的内容")
+            }
+        }
+        current = previous
+    }
+
+    private fun preview() {
+        if (previewOpen || current.optString("state") in inFlight) return
+        val first = (0 until caps.length()).map { caps.getJSONObject(it) }
+            .firstOrNull { it.getInt("fps") == 30 && it.getString("lens") == caps.getJSONObject(0).getString("lens") }
+            ?: caps.getJSONObject(0)
+        previewOpen = true
+        recorder?.prepare(JSONObject(first.toString()).put("device", identity.device).put("capture", "")
+            .put("audio", false).put("stabilize", false).put("lockFocus", false).put("lockExposure", false))
+    }
+
+    private fun process(jpeg: ByteArray, gen: Int) {
+        if (!scanning) link?.frame(jpeg)
+        if (!decoding.compareAndSet(false, true) || images.isShutdown) return
+        images.execute {
+            try {
+                val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return@execute
+                main.post { if (generation == gen) frame?.invoke(bitmap) }
+                if (!scanning) return@execute
+                val destination = runCatching {
+                    val pixels = IntArray(bitmap.width * bitmap.height)
+                    bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                    val source = RGBLuminanceSource(bitmap.width, bitmap.height, pixels)
+                    val found = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(source)))
+                    Endpoint.parse(JSONObject(found.text))
+                }.getOrNull() ?: return@execute
+                main.post {
+                    if (gen == generation && scanning) {
+                        scanning = false
+                        restore(destination)
+                        attach(destination)
+                    }
+                }
+            } catch (_: Exception) {
+                // A single bad preview must not interrupt local recording.
+            } finally { decoding.set(false) }
+        }
+    }
+
+    private fun beginScan() {
+        detach()
+        current = JSONObject().put("state", "idle").put("capture", "")
+        scanning = true
+        note = "对准电脑上「添加手机」的配对码"
+        preview()
+        changed()
+    }
+
+    private fun consume(data: JSONObject) {
+        val incoming = data.optString("capture")
+        if (incoming != id || (state == "error" && incoming.isNotEmpty() && data.optString("state") == "idle")) return
+        val old = state
+        val next = data.getString("state")
+        if (incoming.isEmpty() && next != "idle" && next != "error") return
+        for (key in listOf("prepareRxNs", "startRxNs", "stopRxNs")) {
+            current.optLong(key).takeIf { it > 0L }?.let { data.put(key, it) }
+        }
+        current = data
+        if (next == "error" || next == "saved") previewOpen = false
+        if (next == "error" && scanning) note = "无法取景，请检查相机权限或重试"
+        if (incoming.isNotEmpty() && (next != old || next == "saved" || next == "error")) {
+            val owner = peer ?: identity.load()
+            if (owner != null) identity.remember(current, owner.pin)
+        }
+        if (next != old) changed() else refresh?.invoke()
+        if (closing && next !in filming) shutdown()
+        else if (next == "saved" && peer != null) preview()
+    }
+
+    private fun statusPacket(): JSONObject {
+        val out = JSONObject(current.toString())
+        return out.put("type", "status").put("caps", caps)
+            .put("audioPermission", mic).put("free", filesDir.usableSpace)
+            .put("battery", battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
+    }
+
+    private fun attach(to: Endpoint) {
+        note = "正在连接  ${to.host}"
+        lateinit var session: Link
+        fun received(block: () -> Unit) {
+            main.post { if (link === session) block() }
+        }
+        session = Link(this, identity, library, ::statusPacket, { state !in inFlight },
+            { target, text -> received {
+                peer = target
+                note = text
+                if (target == null && state == "recording") note += "，本机继续录像"
+                changed()
+            } },
+            { obj -> received { control(obj) } },
+            { text -> received { transfer = text; refresh?.invoke() } })
+        link = session
+        session.run(to)
+        changed()
+    }
+
+    private fun control(obj: JSONObject) {
+        val cmd = obj.optString("type")
+        val requested = obj.optString("capture")
+        if (cmd == "disconnect") {
+            if (state !in filming) disconnect()
+            return
+        }
+        if (cmd == "identify") { identify?.invoke(); return }
+        if (!requested.matches(idPattern)) return
+        val owner = peer ?: return
+        val at = obj.optLong("atNs")
+        val received = obj.optLong("_receivedNs", SystemClock.elapsedRealtimeNanos())
+        try {
+            when (cmd) {
+                "prepare" -> {
+                    if (state in filming || (state in inFlight && id == requested) || library.find(requested) != null) {
+                        link?.changed()
+                        return
+                    }
+                    current = JSONObject().put("state", "preparing").put("capture", requested).put("prepareRxNs", received)
+                    identity.remember(current, owner.pin)
+                    previewOpen = false
+                    val settings = obj.getJSONObject("config")
+                    settings.put("capture", requested).put("device", identity.device)
+                    recorder?.prepare(settings)
+                }
+                "start" -> {
+                    if (requested != id || state != "ready") { link?.changed(); return }
+                    val now = SystemClock.elapsedRealtimeNanos()
+                    require(at == 0L || at in (now - 2_000_000_000L)..(now + 30_000_000_000L))
+                    val folder = library.start(id, owner.pin)
+                    current = JSONObject(current.toString()).put("state", "starting").put("startRxNs", received)
+                    identity.remember(current, owner.pin)
+                    recorder?.start(id, folder, at, receivedNs = received)
+                }
+                "stop" -> {
+                    if (requested != id) return
+                    if (state == "recording" || state == "starting") {
+                        if (current.optLong("stopRxNs") > 0L) return
+                        current = JSONObject(current.toString()).put("stopRxNs", received)
+                        recorder?.stop(id, at, receivedNs = received)
+                    } else if (state == "preparing" || state == "ready") {
+                        recorder?.cancel(id)
+                        consume(JSONObject().put("capture", requested).put("state", "error")
+                            .put("message", "收到停录指令时尚未开录，请检查连接后重新拍摄"))
+                    }
+                }
+                "cancel" -> if (requested == id && state in setOf("preparing", "ready")) cancelPrepare()
+            }
+            changed()
+        } catch (_: Exception) {
+            if (state in filming) {
+                recorder?.stop(id, 0L, "操作异常，正在保存已有录像")
+            } else {
+                recorder?.cancel(requested)
+                consume(JSONObject().put("capture", requested).put("state", "error")
+                    .put("message", "未能开始，请检查手机存储空间、拍摄参数和连接后重试"))
+            }
+        }
+    }
+
+    private fun cancelPrepare() {
+        recorder?.cancel(id)
+        current = JSONObject().put("state", "idle").put("capture", "")
+        peer?.let { identity.remember(current, it.pin) }
+        previewOpen = false
+        preview()
+    }
+
+    internal fun stopLocally() {
+        if (state == "recording" || state == "starting")
+            recorder?.stop(id, 0L, "手机端手动停止")
+    }
+
+    internal fun retry(id: String) {
+        peer?.let {
+            if (library.find(id)?.let { dir -> library.owned(dir, it.pin) } != true) {
+                transfer = "请连接拍摄这段录像时使用的电脑，或导出到文件夹"
+                changed()
+                return
+            }
+            link?.retry(id, it.pin)
+            transfer = "等待回传"
+            changed()
+        }
+    }
+
+    internal fun disconnect(forget: Boolean = false) {
+        if (state in filming) return
+        note = if (forget) "已取消配对" else "已断开"
+        shutdown()
+        if (forget) identity.forget()
+    }
+
+    private fun detach() {
+        if (state in setOf("preparing", "ready")) {
+            recorder?.cancel(id)
+            val idle = JSONObject().put("state", "idle").put("capture", "")
+            (peer ?: identity.load())?.let { identity.remember(idle, it.pin) }
+        }
+        val old = link
+        link = null
+        old?.close()
+        peer = null
+        transfer = ""
+    }
+
+    private fun shutdown() {
+        if (state in filming) {
+            closing = true
+            stopLocally()
+            return
+        }
+        detach()
+        generation++
+        recorder?.close()
+        recorder = null
+        previewOpen = false
+        current = JSONObject().put("state", "idle").put("capture", "")
+        scanning = false
+        foreground = false
+        lastNotice = ""
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        refresh?.invoke()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (state !in filming) shutdown()
+    }
+
+    override fun onDestroy() {
+        if (foreground) {
+            detach()
+            recorder?.close()
+        }
+        images.shutdown()
+        super.onDestroy()
+    }
+}

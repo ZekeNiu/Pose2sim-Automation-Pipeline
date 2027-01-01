@@ -104,6 +104,10 @@ def _locations(w, stage, history, relative):
                 _MANIFEST, "source/videos", "source/motionlab_trial.json",
                 "source/pose_editor.json", "source/pose_editor.pending", "videos", "forcepose",
             }
+            # A phone upload adds only the missing original(s). The journal can
+            # restore the assignment without archiving unchanged, large videos.
+            or re.fullmatch(r"source/videos/(?:cam[0-9]{2}\.mp4|recordings\.json|\.imported)",
+                            target.as_posix())
             or (len(target.parts) == 1 and (
                 target.name in (*_RESULTS, "Config.toml", "calibration")
                 or re.fullmatch(r"Config\.backup_\d{8}_\d{6}_\d{6}\.toml", target.name)

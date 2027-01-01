@@ -7,6 +7,14 @@ runtime/Lib/site-packages 下相应的 .dist-info、licenses 或软件包目录�
 Python 3.11.15 由 python-build-standalone 提供，许可见 runtime/LICENSE.txt。
 https://github.com/astral-sh/python-build-standalone
 
+手机配对与局域网连接使用 Segno 1.6.6 (BSD)、cryptography 51.0.1
+(Apache-2.0 OR BSD-3-Clause)、cffi 2.1.1 (MIT-0)、pycparser 3.13
+(BSD-3-Clause)。各包许可随内置 Python 的 .dist-info 目录提供。
+https://pypi.org/project/segno/1.6.6/
+https://pypi.org/project/cryptography/51.0.1/
+https://pypi.org/project/cffi/2.1.1/
+https://pypi.org/project/pycparser/3.13/
+
 Pose2Sim 0.10.51 遵循 BSD-3-Clause。使用官方 Python 包的程序、OpenSim
 模型与几何文件、标记增强资源和 Demo_SinglePerson 四机位示例。
 https://pypi.org/project/pose2sim/0.10.51/

@@ -251,7 +251,7 @@ class DevicePicker(QWidget):
             if self._scan is not None:
                 raise ValueError("正在核对摄像头，请稍候。")
             if self._changed():
-                raise ValueError("本机设备已变化。请在「连接设备」中核对编号和机位顺序。")
+                raise ValueError("本机设备已变化。请在「电脑摄像头与 RTSP」中核对编号和机位顺序。")
         import cv2
 
         # VideoCapture(int) interprets the hundreds as the backend id. Lock picked

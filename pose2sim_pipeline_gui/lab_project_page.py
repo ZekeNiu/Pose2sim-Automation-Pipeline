@@ -401,6 +401,11 @@ class ProjectPage:
         self.run_task(lambda log: folders.move(key, target), done)
 
     def remove_item(self, key, directory):
+        ctl = self.mobile.control
+        if ctl and ctl.active and not directory and (
+                key == ctl.active["project"] or ctl.current(ProjectWorkspace(key))):
+            self.message("手机正在使用此项目，请先取消准备或核实全部手机已停录。")
+            return
         if directory:
             if not confirm(self, "删除文件夹", f"删除「{key}」并将里面的项目和文件夹移到上一级。", "删除文件夹"):
                 return
