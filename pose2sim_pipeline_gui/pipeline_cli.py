@@ -48,6 +48,12 @@ DEFAULT_STEPS = [
 ]
 
 
+def _report_output(directory: Path) -> Path:
+    root = WORKSPACE_ROOT / "projects"
+    key = directory.relative_to(root).as_posix() if directory.is_relative_to(root) else directory.name
+    return output_dir(key)
+
+
 def should_run_marker_augmentation(config_dicts: list[dict]) -> bool:
     return any(bool(config.get("kinematics", {}).get("use_augmentation", True)) for config in config_dicts)
 
@@ -140,7 +146,7 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
         if step == "calibration":
             prepare_calibration(Path(pipeline.session_dir), pipeline.config_dicts[0].get("calibration", {}))
         if step == "reports":
-            generate_reports_for_project(project_dir, output_dir(project_dir.name))
+            generate_reports_for_project(project_dir, _report_output(project_dir))
         elif step == "markerAugmentation":
             if not should_run_marker_augmentation(pipeline.config_dicts):
                 print("跳过标记点增强：当前 Config 已关闭 use_augmentation。", flush=True)
@@ -201,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             run_steps(project_dir, args.steps, skip_synchronization=args.skip_synchronization)
         elif args.command == "reports":
-            generate_reports_for_project(project_dir, output_dir(project_dir.name))
+            generate_reports_for_project(project_dir, _report_output(project_dir))
         return 0
     except Exception:
         traceback.print_exc()

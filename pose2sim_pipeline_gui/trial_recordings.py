@@ -70,7 +70,7 @@ camera_name = view_name
 
 def view_names(trial: Path) -> tuple[str, ...]:
     """Human-readable names in stable pipeline order. Never infer missing slots."""
-    if not (trial / RECORD).is_file():
+    if not (trial / RECORD).is_file() and not (trial / "source/motionlab_trial.json").is_file():
         return ()
     plan = read_sheet(trial).plan
     return tuple(view_name(plan, i) for i in range(1, len(plan) + 1))
@@ -87,7 +87,7 @@ def assess(sheet: TrialSheet) -> Assessment:
     for index, item in enumerate(sheet.recordings, 1):
         number = item.camera
         label = camera_name(plan, number)
-        name = f"第 {index} 行 {Path(item.origin or item.path).name}"
+        name = f"第 {index} 份 {Path(item.origin or item.path).name}"
         here = f"{label}（{name}）"
         if not number:
             pending += 1
@@ -108,7 +108,7 @@ def assess(sheet: TrialSheet) -> Assessment:
     if missing and not plan:
         issues.insert(0, "机位编号不连续。请从机位 1 起连续分配，或先在机位页设置拍摄位置。")
     elif missing:
-        issues.insert(0, f"缺少{'、'.join(missing)}，请添加同一次动作的录像。重新拍摄请新增试次。")
+        issues.insert(0, f"缺少{'、'.join(missing)}，请添加同一次动作的录像。重新拍摄请新建项目。")
     if not plan:
         issues.append("未指定计划机位，无法判断是否收齐。可在机位页按校准顺序设置拍摄位置。")
     ready = bool(assigned and not (pending or missing or conflicts))
@@ -151,8 +151,11 @@ def read_sheet(trial: Path) -> TrialSheet:
         from .trial_group import _load
 
         member = _load(trial)
+        if member and member.legacy_layout and member.layout is not None:
+            from .trial_group import _plan
+            return replace(_legacy(trial), plan=_plan(member.layout))
         if member and member.layout is not None:
-            raise ValueError(f"试次「{member.title}」的录像记录缺失。请从备份恢复 {RECORD}，保留现有原片。")
+            raise ValueError(f"项目「{trial.name}」的录像记录缺失。请从备份恢复 {RECORD}，保留现有原片。")
         return _legacy(trial)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -183,7 +186,7 @@ def read_sheet(trial: Path) -> TrialSheet:
         data.update(plan=tuple(data["plan"]), excluded=tuple(data["excluded"]), recordings=tuple(rows))
         return TrialSheet(**data)
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
-        raise ValueError(f"试次「{trial.name}」的录像记录无法读取。请核对或从备份恢复 {RECORD}，保留现有原片。") from exc
+        raise ValueError(f"项目「{trial.name}」的录像记录无法读取。请核对或从备份恢复 {RECORD}，保留现有原片。") from exc
 
 
 def _digest(path):
@@ -282,45 +285,53 @@ def create_retake(w, name, reason):
 
 def _check_other_trials(trial, sheet, previous, inputs):
     """A repeated file in a related take is an error in either direction."""
-    from .trial_group import _group
+    from .trial_group import _group, _load
+    from . import project_folders, paths
 
     members = dict(_group(trial))
     by_content = {digest: [(trial.name, False)] for digest in _identities(previous)}
-    for path in trial.parent.glob(f"*/{RECORD.as_posix()}"):
-        other = path.parents[2]
+    owner = _load(trial)
+    for key in project_folders.projects():
+        other = paths.PROJECTS_DIR / key
+        if not (other / RECORD).is_file():
+            continue
         if other == trial:
             continue
         try:
             prior = read_sheet(other)
+            peer = _load(other)
         except ValueError:
             continue
         if prior.trial_id == sheet.trial_id:
             continue
-        related = (other in members or prior.trial_id == sheet.retake_id or prior.retake_id == sheet.trial_id
+        related = (other in members or (owner and peer and (
+                       owner.trial_id == peer.parent_id or owner.parent_id == peer.trial_id or
+                       (owner.parent_id and owner.parent_id == peer.parent_id) or owner.group_id == peer.group_id)) or prior.trial_id == sheet.retake_id or prior.retake_id == sheet.trial_id
                    or (prior.retake_of and prior.retake_of == sheet.retake_of)
                    or prior.retake_of == trial.name or sheet.retake_of == other.name)
-        title = members[other].title if other in members else other.name
+        title = f"{key} · {members[other].title}" if other in members else key
         for digest in _identities(prior):
             by_content.setdefault(digest, []).append((title, related))
     owners = {}
     for index, (item, source) in enumerate(zip(sheet.recordings, inputs), 1):
-        label = f"第 {index} 行 " + camera_name(sheet.plan, item.camera)
+        label = f"第 {index} 份 " + camera_name(sheet.plan, item.camera)
         digests = {item.digest, item.working_digest} - {""}
         matches = [match for key in digests for match in by_content.get(key, ())]
         conflict = next((name for name, related in matches if related), None)
         if conflict or digests.intersection(sheet.excluded):
-            raise ValueError(f"试次「{members[trial].title if members[trial].group_id else trial.name}」{label} "
+            raise ValueError(f"项目「{trial.name}」{label} "
                              f"与「{conflict or sheet.retake_of or '其他试次'}」的录像重复。"
                              "请移除这份录像，选择本次动作的原片。")
         if matches:
             owners[label] = {name for name, _ in matches}
-        elif source.path.is_relative_to(trial.parent):
-            parts = source.path.relative_to(trial.parent).parts
-            if parts[1:-1] in (("videos",), ("source", "videos")):
-                owners[label] = {parts[0]}
+        elif source.path.is_relative_to(paths.PROJECTS_DIR) and source.path.parent.name == "videos":
+            parent = source.path.parent.parent
+            if parent.name == "source":
+                parent = parent.parent
+            owners[label] = {parent.relative_to(paths.PROJECTS_DIR).as_posix()}
     if owners and not set.intersection(*owners.values()):
         locations = "、".join(f"{key} 来自「{'、'.join(sorted(names))}」" for key, names in owners.items())
-        raise ValueError(f"试次「{trial.name}」混入不同试次的录像。{locations}。请分开导入。")
+        raise ValueError(f"项目「{trial.name}」混入不同试次的录像。{locations}。请分开导入。")
 
 
 def _prepare(folder, trial, sheet, previous):
@@ -334,7 +345,7 @@ def _prepare(folder, trial, sheet, previous):
         dest = raw / (prefix + item.path.suffix.lower())
         label = camera_name(sheet.plan, item.camera)
         if item.path.suffix.lower() not in workspace.VIDEO_EXTENSIONS or not item.path.is_file():
-            raise ValueError(f"试次「{trial.name}」{label} 找不到可导入的录像 {item.path.name}，请重新选择。")
+            raise ValueError(f"项目「{trial.name}」{label} 找不到可导入的录像 {item.path.name}，请重新选择。")
         try:
             before = _stamp(item.path)
             original = hashlib.sha256()
@@ -345,16 +356,16 @@ def _prepare(folder, trial, sheet, previous):
             shutil.copystat(item.path, dest)
             digest = _digest(dest)
         except OSError as exc:
-            raise ValueError(f"试次「{trial.name}」{label} 无法复制 {item.path.name}，请检查源文件和可用空间。\n{exc}") from exc
+            raise ValueError(f"项目「{trial.name}」{label} 无法复制 {item.path.name}，请检查源文件和可用空间。\n{exc}") from exc
         if digest != original.hexdigest():
-            raise ValueError(f"试次「{trial.name}」{label} 的原片复制不完整，请检查存储设备后重试。")
+            raise ValueError(f"项目「{trial.name}」{label} 的原片复制不完整，请检查存储设备后重试。")
         if not before[0] or before != _stamp(item.path) or (item.digest and item.digest != digest):
-            raise ValueError(f"试次「{trial.name}」{label} 的 {item.path.name} 已改变或为空。请核对后重新添加原片。")
+            raise ValueError(f"项目「{trial.name}」{label} 的 {item.path.name} 已改变或为空。请核对后重新添加原片。")
         rows.append(Recording(dest, item.camera, item.origin or str(item.path), digest, original_stat=_stamp(dest)))
     staged = replace(sheet, recordings=tuple(rows))
     result = assess(staged)
     if result.conflicts:
-        raise ValueError(f"试次「{trial.name}」" + "\n".join(result.conflicts))
+        raise ValueError(f"项目「{trial.name}」" + "\n".join(result.conflicts))
     _check_other_trials(trial, staged, previous, sheet.recordings)
     if result.ready:
         known = {r.digest: r for r in previous.recordings if r.working_digest}
@@ -373,31 +384,68 @@ def _prepare(folder, trial, sheet, previous):
                         raise RuntimeError("未生成有效工作录像。")
                 except (RuntimeError, OSError) as exc:
                     label = camera_name(sheet.plan, item.camera)
-                    raise ValueError(f"试次「{trial.name}」{label} 的 {Path(item.origin).name} 转码失败。请检查原片和可用空间。\n{exc}") from exc
+                    raise ValueError(f"项目「{trial.name}」{label} 的 {Path(item.origin).name} 转码失败。请检查原片和可用空间。\n{exc}") from exc
             digest = prior.working_digest if reused else _digest(target)
             rows[index] = replace(item, working_digest=digest, working_stat=_stamp(target))
         (raw / ".imported").touch()
         staged = replace(staged, recordings=tuple(rows))
         conflicts = assess(staged).conflicts
         if conflicts:
-            raise ValueError(f"试次「{trial.name}」" + "\n".join(conflicts))
+            raise ValueError(f"项目「{trial.name}」" + "\n".join(conflicts))
         _check_other_trials(trial, staged, previous, sheet.recordings)
     _write(folder, staged)
 
 
-def save_sheet(w, sheet, *, target_name="", original=None):
+def _replace_inputs(w, runs, current, final, previous):
+    """Commit a corrected take with its entire prior input/result set recoverable."""
+    from datetime import datetime
+    from .analysis_run import _copy, _publish, _safe
+    from .trial_group import MEMBER, _store, calibration_fingerprint
+
+    stage = runs / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    dest = stage / "projects" / w.name
+    dest.mkdir(parents=True)
+    trial = w.project_dir
+    try:
+        _prepare(dest, trial, final, previous)
+        fingerprint = calibration_fingerprint(trial)
+        member = replace(current, legacy_layout=False, inherited_calibration="")
+        if fingerprint:
+            member = replace(member, expired_calibration=fingerprint)
+        _store(dest, member)
+        # Only known analysis outputs are retired. Raw captures and user files remain in place.
+        targets = [trial / key for key in (
+            RAW, "videos", MEMBER, "source/pose_editor.json", "source/pose_editor.pending",
+            "source/motionlab_inputs.json", "forcepose", *workspace.ANALYSIS_RESULT_DIRS,
+            *workspace.ANALYSIS_RESULT_FILES,
+        )]
+        for key in ("Config.toml", "calibration"):
+            _copy(trial / key, dest / key)
+            targets.append(trial / key)
+        targets.extend(w.output_dir / key for key in (
+            "reports", "index.html", "forcepose", "calibration", "Config.toml",
+            *workspace.ANALYSIS_RESULT_DIRS, *workspace.ANALYSIS_RESULT_FILES,
+        ))
+        _publish(w, stage, targets)
+    finally:
+        if not (stage / "pending.json").exists():
+            shutil.rmtree(_safe(stage), ignore_errors=True)
+
+
+def save_sheet(w, sheet, *, target_name="", original=None, preserve_history=False):
     """Prepare away from live directories and publish only after all checks."""
     from .analysis_run import _exclusive
     from .trial_group import _identified, _plan, publishing_member, register_revision
 
     trial = w.project_dir
-    with _exclusive(w):
+    with _exclusive(w) as runs:
         if w.status().is_batch:
             raise ValueError("请将要编辑的试次单独导入，保留批处理项目。")
         previous = read_sheet(trial)
         if original is not None and original != previous:
-            raise ValueError(f"试次「{w.name}」的录像记录已更新。请重新打开项目后核对。")
-        if protected(w, previous) and not target_name:
+            raise ValueError(f"项目「{w.name}」的录像记录已更新。请重新打开项目后核对。")
+        archived = protected(w, previous) and not target_name
+        if archived and not preserve_history:
             raise ValueError(f"请另存「{w.name}」的修正版，保留原试次与结果。")
         if sheet == previous and previous.trial_id and not target_name:
             expected = assess(previous)
@@ -409,12 +457,17 @@ def save_sheet(w, sheet, *, target_name="", original=None):
                         revision_of=w.name if target_name else previous.revision_of)
         result = assess(final)
         if result.conflicts:
-            raise ValueError(f"试次「{w.name}」" + "\n".join(result.conflicts))
+            raise ValueError(f"项目「{w.name}」" + "\n".join(result.conflicts))
         if target_name:
             def prepare(folder):
                 _prepare(folder, trial, final, previous)
                 register_revision(trial, folder, current, final)
             return new_trial(w, target_name, False, prepare=prepare)
+        if current.layout and _plan(current.layout) != final.plan:
+            raise ValueError("机位布置与录像计划不一致，请先在机位页完成调整。")
+        if archived:
+            _replace_inputs(w, runs, current, final, previous)
+            return w
         for p in (trial / RAW, trial / "videos", trial / "source/_archive"):
             if assert_under_workspace(p) != p:
                 raise ValueError("录像或归档目录指向其他位置，请检查项目目录。")
@@ -422,8 +475,6 @@ def save_sheet(w, sheet, *, target_name="", original=None):
             stage = Path(tmp)
             _prepare(stage, trial, final, previous)
             (trial / "source").mkdir(exist_ok=True)
-            if current.layout and _plan(current.layout) != final.plan:
-                raise ValueError("机位布置与录像计划不一致，请先在机位页完成调整。")
             with publishing_member(trial, current):
                 w.publish_videos(stage)
     return w

@@ -776,7 +776,7 @@ class Session:
         if not self.can_update or (restore and self.edits) or (not restore and not self.edits):
             raise ValueError("只能保存已有校对版的修改。恢复前请另存或撤销当前修改。")
         folder = self.trial
-        w = ProjectWorkspace(folder.name)
+        w = ProjectWorkspace(folder.relative_to(WORKSPACE_ROOT / "projects").as_posix())
         if w.project_dir != folder or w.status().is_batch:
             raise ValueError("只能更新独立的校对版试次。")
         with _revision_lock(folder), tempfile.TemporaryDirectory(dir=WORKSPACE_ROOT) as temp:

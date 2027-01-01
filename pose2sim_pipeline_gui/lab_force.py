@@ -23,6 +23,7 @@ from .mot import read_mot
 
 
 CHANNELS = ("Fx1", "Fy1", "Fz1", "Fx2", "Fy2", "Fz2")
+_RELOCATION = ".motionlab-relocation.json"
 _HEADER = ["time_seconds", "segment", "source_frame",
            *(f"{ch}_{unit}" for ch in CHANNELS for unit in ("N_per_kg", "N")), "uses_edge_padding"]
 _INVALID = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RuntimeError, csv.Error)
@@ -160,34 +161,85 @@ def _settings(data):
     return settings
 
 
-def _latest(trial, camera):
-    """Resolve only direct children of this trial and camera's results directory."""
-    _require(Path(camera).name == camera and camera not in ("", ".", ".."))
-    root = bridge.result_root(trial, camera)
+@dataclass(frozen=True)
+class _Record:
+    result: bridge.ForcePoseResult
+    meta: dict
+    settings: ForcePoseSettings
+    original: Path
+    receipt: bytes | None
+    digest: str
+
+
+def _record(root: Path, relative: Path) -> _Record:
+    """Check ownership before reading or relocating a camera's active result."""
     _require(root.resolve() == root)
-    run = json.loads((root / "latest.json").read_text(encoding="utf-8"))["run"]
+    pointer = root / "latest.json"
+    _require(pointer.resolve() == pointer)
+    run = json.loads(pointer.read_bytes())["run"]
     _require(Path(run).name == run and run not in ("", ".", ".."))
     folder = root / run
     _require(folder.parent == root and folder.resolve() == folder)
     path = folder / "metadata.json"
-    meta = json.loads(path.read_text(encoding="utf-8"))
+    receipt = folder / _RELOCATION
+    _require(path.resolve() == path and receipt.resolve() == receipt)
+    raw = path.read_bytes()
+    meta = json.loads(raw)
     settings = _settings(meta["settings"])
-    _require(settings.camera == camera)
-    # A workspace may have moved, but a different project or trial is never substituted.
     origin = Path(meta["source_video"])
-    old_trial = origin.parent.parent if origin.parent.name == "videos" else origin.parent
-    suffix = Path("projects") / trial.relative_to(bridge.PROJECTS_DIR)
-    _require(origin.name == camera and Path(*old_trial.parts[-len(suffix.parts):]) == suffix
+    _require(origin.is_absolute() and origin.name == settings.camera and origin.stem == root.name
              and tuple(meta["force_channels"]) == CHANNELS)
+    # Moving a workspace keeps its relative keys. Only MotionLab project moves
+    # may change one, and only for the exact original metadata and target key.
+    previous = receipt.read_bytes() if receipt.is_file() else None
+    digest = hashlib.sha256(raw).hexdigest()
+    original = relative
+    if previous is not None:
+        record = json.loads(previous)
+        _require(record["version"] == 1 and Path(record["target"]) == relative
+                 and record["metadata_sha256"] == digest)
+        original = Path(record["original"])
+        _require(original.parts and not original.anchor and ".." not in original.parts)
+    old_trial = origin.parent.parent if origin.parent.name == "videos" else origin.parent
+    suffix = Path("projects") / original
+    _require(Path(*old_trial.parts[-len(suffix.parts):]) == suffix)
     result = bridge.ForcePoseResult(folder, folder / "受力估算报告.html", path, meta["sample_count"])
-    return result, meta, settings
+    return _Record(result, meta, settings, original, previous, digest)
+
+
+def relocation_evidence(source: Path, destination: Path):
+    """Yield reversible edits for standalone projects and legacy batch children."""
+    from . import paths
+
+    relative = source.relative_to(paths.PROJECTS_DIR)
+    target = destination.relative_to(paths.PROJECTS_DIR)
+    base = paths.OUTPUTS_DIR / relative / "forcepose"
+    for pointer in (*base.glob("*/latest.json"), *base.glob("*/*/latest.json")):
+        child = pointer.parent.parent.relative_to(base)
+        try:
+            record = _record(pointer.parent, relative / child)
+        except (FileNotFoundError, KeyError, TypeError, ValueError, AttributeError):
+            # Never attach an unreadable or unrelated record to the new project.
+            continue
+        evidence = dict(version=1, original=record.original.as_posix(), target=(target / child).as_posix(),
+                        metadata_sha256=record.digest)
+        yield record.result.output_dir / _RELOCATION, record.receipt, json.dumps(evidence, ensure_ascii=False).encode()
+
+
+def _latest(trial, camera) -> _Record:
+    """Resolve only direct children of this trial and camera's results directory."""
+    _require(Path(camera).name == camera and camera not in ("", ".", ".."))
+    root = bridge.result_root(trial, camera)
+    record = _record(root, trial.relative_to(bridge.PROJECTS_DIR))
+    _require(record.settings.camera == camera)
+    return record
 
 
 def settings_for_camera(trial, camera) -> ForcePoseSettings | None:
     """Recover this camera's own settings without guessing a mass from another camera."""
     try:
         trial = Path(trial).resolve()
-        return _latest(trial, camera)[2]
+        return _latest(trial, camera).settings
     except _INVALID:
         try:
             saved = _settings(bridge.load_settings(trial))
@@ -261,7 +313,7 @@ def read_samples(result, meta) -> ForceSeries:
     return ForceSeries(result, settings, times, newtons, per_kg, segments, edge, frames)
 
 
-def _current(trial, settings, meta, stop):
+def _current(trial, settings, meta, stop, original):
     """Recompute v1 signatures using original *labels* and local file *contents*.
 
     Do not open archived absolute paths. The inventory is reconstructed from
@@ -274,7 +326,7 @@ def _current(trial, settings, meta, stop):
         return False
     source = Path(meta["source_video"])
     old_trial = source.parent.parent if source.parent.name == "videos" else source.parent
-    old_root = old_trial.parents[len(trial.relative_to(bridge.PROJECTS_DIR).parts)]
+    old_root = old_trial.parents[len(original.parts)]
     _, configs = bridge.load_trial_config(trial)
     pose = bridge.find_pose_directory(trial, video)
     if not pose:
@@ -286,6 +338,10 @@ def _current(trial, settings, meta, stop):
         configs.append(pose.parent.parent / "pose_input_config.toml")
 
     def old_path(path):
+        if path.is_relative_to(trial):
+            return old_trial / path.relative_to(trial)
+        if path == trial.parent / "Config.toml":
+            return old_trial.parent / path.name
         return old_root / path.relative_to(bridge.PROJECTS_DIR.parent)
 
     pose_files = sorted(pose.glob("*.json"))
@@ -403,21 +459,21 @@ def load_force(trial, settings=None, *, motion=None, stop=None) -> ForceSeries |
         trial = Path(trial).resolve()
         requested = settings or _settings(bridge.load_settings(trial))
         requested.validate()
-        result, meta, saved = _latest(trial, requested.camera)
-        series = read_samples(result, meta)
+        record = _latest(trial, requested.camera)
+        series = read_samples(record.result, record.meta)
     except _INVALID:
         return None
     try:
-        if saved == requested and _current(trial, saved, meta, stop):
+        if record.settings == requested and _current(trial, requested, record.meta, stop, record.original):
             series = replace(series, current=True)
             if motion is not None:
-                series = replace(series, intervals=motion_intervals(trial, series, meta, motion, stop))
+                series = replace(series, intervals=motion_intervals(trial, series, record.meta, motion, stop))
     except _INVALID:
         pass  # Missing inputs or unreadable motion don't invalidate the saved force samples.
     if stop.is_set():
         return None
     try:
-        if _latest(trial, requested.camera)[0] != result:
+        if _latest(trial, requested.camera) != record:
             return None
     except _INVALID:
         return None

@@ -13,7 +13,7 @@ import time
 
 import toml
 
-from .paths import WORKSPACE_ROOT, assert_under_workspace, sanitize_project_name
+from .paths import WORKSPACE_ROOT, assert_under_workspace
 from .workspace import ANALYSIS_RESULT_DIRS, ANALYSIS_RESULT_FILES, ProjectWorkspace, TRIAL_RECORD, VIDEO_EXTENSIONS
 
 
@@ -39,16 +39,15 @@ def trial_dirs(project: Path) -> list[Path]:
 
 
 def fresh(name: str) -> ProjectWorkspace:
-    if name != sanitize_project_name(name):
-        raise ValueError("项目名称有不受支持的字符或结尾空格。")
-    w = ProjectWorkspace(name)
-    if w.project_dir.exists() or w.output_dir.exists():
-        raise FileExistsError(f"已存在同名项目或结果，请换一个名称。\n{w.name}")
-    return w
+    from .project_folders import available
+
+    available(name)
+    return ProjectWorkspace(name)
 
 
 def _publish_project(staged: Path, target: Path) -> None:
     """A newly copied directory can briefly be locked on Windows."""
+    target.parent.mkdir(exist_ok=True, parents=True)
     delays = (.05, .1, .2, .4, .8)
     for attempt in range(len(delays) + 1):
         if target.exists():
@@ -62,20 +61,20 @@ def _publish_project(staged: Path, target: Path) -> None:
             time.sleep(delays[attempt])
 
 
-def copy_project(name: str, source: Path, *, demo: bool = False) -> ProjectWorkspace:
-    from .trial_group import copy_group
+def copy_project(name: str, source: Path, *, demo: bool = False, single: bool = False) -> ProjectWorkspace:
+    from .trial_group import _copy_tree, copy_group
 
     w = fresh(name)
     source = source.resolve()
     if source in w.project_dir.resolve().parents:
         raise ValueError("无法将目录复制到其自身。")
-    if not demo and copy_group(w, source):
+    if not demo and copy_group(w, source, single=single):
         return w
     if not (source / "Config.toml").is_file() and not videos(source) and not (source / TRIAL_RECORD).is_file():
         raise ValueError("请选择包含配置、机位记录或工作录像的项目文件夹。")
     with tempfile.TemporaryDirectory(dir=WORKSPACE_ROOT) as tmp:
         new = Path(tmp) / "trial"
-        shutil.copytree(source, new)
+        _copy_tree(source, new)
         path = new / "Config.toml"
         if path.exists():
             config = toml.load(path)

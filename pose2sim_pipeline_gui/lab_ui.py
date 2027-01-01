@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QSize, Signal, QThread, QPointF
-from PySide6.QtGui import QFont, QFontMetrics, QIcon, QPainter, QPixmap, QPalette, QColor, QPen
+from PySide6.QtGui import QFont, QFontMetrics, QIcon, QPainter, QPixmap, QPalette, QColor, QPen, QTextOption
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QWidget,
@@ -18,7 +18,9 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QFormLayout,
-    QMessageBox,
+    QDialog,
+    QPlainTextEdit,
+    QTextEdit,
 )
 
 QSS = """
@@ -303,14 +305,94 @@ def tabs(names, callback):
     return box(*buttons, gap=1, margins=(3, 3, 3, 3), name="tabs"), buttons
 
 
-def confirm(parent, title, text):
-    box_ = QMessageBox(QMessageBox.Question, title, text, parent=parent)
-    box_.setTextFormat(Qt.PlainText)
-    ok = box_.addButton("继续", QMessageBox.AcceptRole)
-    cancel = box_.addButton("取消", QMessageBox.RejectRole)
-    box_.setDefaultButton(cancel)
-    box_.exec()
-    return box_.clickedButton() == ok
+def prompt(parent, title, width=420):
+    """Use the application heading, margins and controls with a native movable window."""
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("MotionLab")
+    dialog.setAccessibleName(title)
+    dialog.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+    dialog.setMinimumWidth(width)
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(24, 21, 24, 21)
+    layout.setSpacing(16)
+    heading = label(title, "heading", wrap=True)
+    heading.ensurePolished()
+    if heading.minimumSizeHint().width() > width - 48:
+        # A path or project name can be one unbroken word. Permit soft wraps.
+        heading.setText("\u200b".join(title))
+    layout.addWidget(heading)
+    return dialog, layout
+
+
+def _question(parent, title, text, primary, alternate=None):
+    dialog, layout = prompt(parent, title, 470 if alternate else 440)
+    # Long file paths should wrap and remain available for copying, even on a small screen.
+    body = QTextEdit()
+    body.setReadOnly(True)
+    body.setFocusPolicy(Qt.ClickFocus)
+    body.setStyleSheet("QTextEdit{border:none;background:white;padding:0;color:#484842;}")
+    body.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+    body.document().setDocumentMargin(0)
+    body.setPlainText(str(text))
+    layout.addWidget(body)
+    cancel = btn("取消", dialog.reject)
+    cancel.setDefault(True)
+    actions = [cancel, btn(primary, dialog.accept, primary=True)]
+    if alternate:
+        actions.insert(1, btn(alternate, lambda: dialog.done(2)))
+    layout.addWidget(box(None, *actions))
+    dialog.ensurePolished()
+    dialog.setFixedWidth(max(dialog.minimumWidth(), layout.minimumSize().width()))
+    body.ensurePolished()
+    body.document().setDefaultFont(body.font())
+    # QTextEdit defaults to a 640 px viewport before its first show. Measure at
+    # the final text width, including the scrollbar allowance for long notices.
+    body.setLineWrapMode(QTextEdit.FixedPixelWidth)
+    body.setLineWrapColumnOrWidth(dialog.width() - layout.contentsMargins().left() * 2 - 12)
+    body.setFixedHeight(min(320, int(body.document().size().height()) + 4))
+    cancel.setFocus()
+    result = dialog.exec()
+    dialog.deleteLater()
+    return result
+
+
+def confirm(parent, title, text, action="继续"):
+    return _question(parent, title, text, action) == QDialog.Accepted
+
+
+def choice(parent, title, text, primary, alternate):
+    """Return 1 for the primary action, 2 for the alternative or 0 for dismissal."""
+    return _question(parent, title, text, primary, alternate)
+
+
+def text_input(parent, title, label, text="", *, multiline=False):
+    dialog, layout = prompt(parent, title)
+    field = QPlainTextEdit() if multiline else edit(text)
+    field.setAccessibleName(label)
+    if multiline:
+        field.setPlainText(text)
+        field.setFixedHeight(120)
+        field.setTabChangesFocus(True)
+    else:
+        field.selectAll()
+    if label and multiline:
+        subject = note("")
+        subject.ensurePolished()
+        subject.setText(subject.fontMetrics().elidedText(label, Qt.ElideMiddle, 368))
+        subject.setToolTip(label)
+        layout.addWidget(subject)
+    layout.addWidget(form((label, field)) if label and not multiline else field)
+    save = btn("保存" if multiline else "确定", dialog.accept, primary=True)
+    if not multiline:
+        save.setEnabled(bool(text.strip()))
+        field.textChanged.connect(lambda value: save.setEnabled(bool(value.strip())))
+    save.setDefault(True)
+    layout.addWidget(box(None, btn("取消", dialog.reject), save))
+    field.setFocus()
+    accepted = dialog.exec() == QDialog.Accepted
+    value = field.toPlainText() if multiline else field.text()
+    dialog.deleteLater()
+    return (value if accepted else text), accepted
 
 
 class Task(QThread):
@@ -331,15 +413,11 @@ class Task(QThread):
 
 def help_btn(parent, title, body):
     """Show instructions only when the user asks for them."""
-    from PySide6.QtWidgets import QDialog, QTextBrowser
+    from PySide6.QtWidgets import QTextBrowser
 
     def show_help():
-        dialog = QDialog(parent)
-        dialog.setWindowTitle(title)
+        dialog, layout = prompt(parent, title, 540)
         dialog.resize(540, 410)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(23, 19, 23, 18)
-        layout.addWidget(label(title, "heading"))
         browser = QTextBrowser()
         browser.setOpenLinks(False)
         browser.setStyleSheet("QTextBrowser{background:white;border:0;}")
@@ -347,6 +425,7 @@ def help_btn(parent, title, body):
         layout.addWidget(browser, 1)
         layout.addWidget(box(None, btn("知道了", dialog.accept, primary=True)))
         dialog.exec()
+        dialog.deleteLater()
 
     w = btn("", show_help, "help", kind="help")
     w.setToolTip(title)

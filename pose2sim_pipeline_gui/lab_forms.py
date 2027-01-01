@@ -137,8 +137,6 @@ class Setup:
             scroll(
                 col(
                     box((form_i, 1), line(True), (form_e, 1), gap=29),
-                    line(),
-                    box(self.summary, None, self.calibrate_btn),
                     None,
                     gap=16,
                     margins=(1, 9, 13, 8),
@@ -286,16 +284,13 @@ class Setup:
                 ("身高 · m", self.height),
                 ("体重 · kg", self.mass),
                 ("分析帧范围", box(self.frame_start, self.frame_end)),
-                ("姿态模型", self.pose),
-                ("推理模式", self.speed),
             ),
-            self.save_overlay,
             None,
             gap=15,
         )
         second = col(
             box(
-                label("同步与重建", "heading"),
+                label("姿态与同步", "heading"),
                 help_btn(
                     host,
                     "多机位同步",
@@ -304,33 +299,28 @@ class Setup:
                 None,
             ),
             self.skip,
-            self.manual,
-            form(
-                ("同步事件 · s", self.sync),
-                ("搜索范围 · s", self.range),
-                ("跟踪点", self.key),
-                ("低通截止 · Hz", self.cutoff),
-            ),
-            box(self.augment, self.sym, None),
-            box(self.simple, self.feet, None),
+            form(("姿态模型", self.pose), ("推理模式", self.speed), ("同步事件 · s", self.sync)),
             None,
             gap=15,
         )
-        self.params = scroll(
-            col(
-                box((first, 1), line(True), (second, 1), gap=26),
-                line(),
-                label("高级选项", "heading"),
-                box(
-                    (form(("默认身高 · m", self.default_height), ("跟踪方式", self.tracker)), 1),
-                    (form(("髋膝角阈值 · °", self.large), ("剔除极值 · %", self.trim)), 1),
-                    gap=30,
-                ),
-                box(None, btn("查看配置差异", host.diff), btn("保存设置", host.save_settings, "save", True)),
-                None,
-                gap=17,
-                margins=(0, 6, 16, 14),
+        details = col(
+            box(
+                (col(self.manual, form(("搜索范围 · s", self.range), ("跟踪点", self.key),
+                     ("低通截止 · Hz", self.cutoff), ("跟踪方式", self.tracker)), None, gap=13), 1),
+                line(True),
+                (col(self.save_overlay, form(("默认身高 · m", self.default_height),
+                     ("髋膝角阈值 · °", self.large), ("剔除极值 · %", self.trim)),
+                     box(self.augment, self.sym, None), box(self.simple, self.feet, None), None, gap=13), 1),
+                gap=26,
             )
+        )
+        details.hide()
+        more = btn("高级选项", None, "tune", kind="flat")
+        more.setCheckable(True)
+        more.toggled.connect(details.setVisible)
+        self.params = col(
+            box((first, 1), line(True), (second, 1), gap=26),
+            box(more, None), details, gap=10,
         )
 
     def load(self, s):

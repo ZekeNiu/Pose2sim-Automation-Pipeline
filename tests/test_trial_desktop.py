@@ -1,4 +1,5 @@
 """Real Qt actions, local media, FFmpeg and reopening the recent project."""
+import gc
 import shutil
 import time
 
@@ -6,11 +7,29 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMenu, QPushButton
 from pose2sim_pipeline_gui import desktop, lab_projects, paths, workspace
-from pose2sim_pipeline_gui.lab_recording_dialog import RecordingDialog
+from pose2sim_pipeline_gui import lab_project_page, lab_trial_view, lab_video_page, trial_group
 from pose2sim_pipeline_gui.trial_recordings import create_retake, inspect_sheet, read_sheet
-from pose2sim_pipeline_gui import lab_video_page
+
+
+@pytest.fixture(autouse=True)
+def no_unexpected_prompts(monkeypatch):
+    prompts = []
+    monkeypatch.setattr(QDialog, "exec", lambda dialog: prompts.append(dialog.accessibleName()) or QDialog.Rejected)
+    yield
+    # Release Python signal closures while the Qt application still owns its widgets.
+    gc.collect()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert not prompts, f"Unexpected modal dialogs: {prompts}"
+
+
+def put_calibration(first):
+    cal = first.project_dir / "calibration/test.toml"
+    cal.write_text("".join(
+        f"[cam0{i}]\nsize=[640,480]\nmatrix=[[500,0,320],[0,500,240],[0,0,1]]\n"
+        "distortions=[0,0,0,0]\nrotation=[0,0,0]\ntranslation=[0,0,0]\n" for i in (1, 2)
+    ))
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg for a real import")
@@ -47,15 +66,6 @@ def test_group_recordings_and_previous_retake_survive_desktop_restart(tmp_path, 
     second_front, second_side = clip("补拍甲", 130), clip("补拍乙", 90)
     duplicate = tmp_path / "副本.avi"
     errors = []
-    dialogs = []
-
-    def execute(dialog):
-        dialog.setAttribute(Qt.WA_DontShowOnScreen)
-        dialog.show()
-        app.processEvents()
-        assert isinstance(dialog, RecordingDialog)
-        dialogs.pop(0)(dialog)
-        return dialog.result()
 
     def launch():
         window = desktop.LabWindow()
@@ -78,46 +88,36 @@ def test_group_recordings_and_previous_retake_survive_desktop_restart(tmp_path, 
             assert time.monotonic() < deadline
             time.sleep(.01)
         app.processEvents()
-        assert not dialogs
+        assert window.video.editor is None or errors
 
-    def save(dialog):
-        dialog.same_take.click()
-        dialog.save.click()
+    def save():
+        editor = window.video.editor
+        if not editor.same_take.isHidden():
+            editor.same_take.click()
+        assert editor.save.isEnabled()
+        editor.save.click()
+        wait()
 
-    def partial(dialog):
-        dialog.table.cellWidget(0, 2).setCurrentIndex(2)
-        save(dialog)
-
-    def assign_remaining(dialog):
-        dialog.order.click()
-        save(dialog)
-
-    def correct(dialog):
-        assert errors and "重复" in errors[0] and "左前方" in errors[0] and "右前方" in errors[0]
-        assert len(dialog.items) == 2
-        dialog.table.setCurrentCell(1, 0)
-        dialog.remove.click()
-        dialog._add([second_side])
-        assign_remaining(dialog)
-
-    monkeypatch.setattr(QDialog, "exec", execute)
+    monkeypatch.setattr(lab_trial_view, "text_input", lambda *args, **kwargs: (kwargs["text"], True))
     monkeypatch.setattr(desktop.LabWindow, "alert", lambda self, text: errors.append(text))
     window = launch()
     try:
         window.choose_name(original.name)
         window.go(desktop.Page.LAYOUT)
         window.placement.continue_button.click()
-        assert window.pages.currentIndex() == desktop.Page.CALIBRATION
-        window.to_video.click()
         assert window.pages.currentIndex() == desktop.Page.VIDEO
-        assert window.video.rail.count() == 1
-        assert not any(b.text() in ("核对录像与机位", "新建补拍") for b in window.findChildren(QPushButton))
+        assert not window.trials.isVisible()
+        assert not any(b.text() in (
+            "核对录像与机位", "新建补拍", "编辑机位", "准备拍摄", "导入已有录像", "采用此布置",
+            "新增试次", "再拍一次", "基于此项目新建",
+        ) for b in window.findChildren(QPushButton))
         monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([str(side)], ""))
-        dialogs.append(partial)
-        window.video.browse()
-        wait()
+        window.video.import_clips.click()
+        assert window.video.editor and not window.video.editor.isWindow()
+        window.video.tiles[0].picker.setCurrentIndex(2)
+        save()
         assert "缺 1 路" in window.video.status.summary
-        assert "左前方" in window.video.rail.currentItem().text()
+        assert "左前方" in window.video.summary.text()
         assert len(window.video.tiles) == 2 and not window.compute_btn.isEnabled()
         close()
         window = launch()
@@ -135,17 +135,45 @@ def test_group_recordings_and_previous_retake_survive_desktop_restart(tmp_path, 
         assert "左前方" in window.force.camera.itemText(0)
         assert window.force.camera.itemData(0) == "cam01.mp4"
         assert "校准" in window.video.next.text()
-        window.video.new_trial.click()
+        window.video.next.click()
+        assert window.pages.currentIndex() == desktop.Page.CALIBRATION
+        assert not window.to_video.isEnabled()
+        put_calibration(original)
+        window.reload_project()
+        assert window.to_video.isEnabled() and window.to_video.text() == "进入分析"
+        window.to_video.click()
+        assert window.pages.currentIndex() == desktop.Page.ANALYSIS
+        window.go(desktop.Page.PROJECT)
+
+        class DeriveMenu(QMenu):
+            def exec(self, *args):
+                return next(a for a in self.actions() if a.text() == "基于此项目新建")
+
+        monkeypatch.setattr(lab_project_page, "QMenu", DeriveMenu)
+        monkeypatch.setattr(lab_trial_view, "choice", lambda *args: 2)
+        app.processEvents()
+        window.project_menu(window.list.visualItemRect(window.list.currentItem()).center())
         wait()
-        assert window.video.rail.count() == 2 and window.list.count() == 1
+        assert window.workspace.name == "纵跳_02"
+        assert window.list.count() == 2 and window.trials.count() == 1
+        assert trial_group.info(window.workspace).parent_id == before.trial_id
+        assert not window.video.sheet.recordings
+        window.open_video()
         assert "缺 2 路" in window.video.status.summary
         window.update_note("侧面遮挡")
         name = window.workspace.name
         assert window.video.note == "侧面遮挡"
         shutil.copyfile(second_front, duplicate)
-        dialogs.extend((assign_remaining, correct))
         window.video.add_files([second_front, duplicate])
-        wait()
+        window.video.editor.order.click()
+        save()
+        assert len(errors) == 1 and "重复" in errors[0] and "左前方" in errors[0] and "右前方" in errors[0]
+        assert len(window.video.editor.items) == 2
+        assert [r.camera for r in window.video.editor.items] == [1, 2]
+        window.video.remove(1)
+        window.video.add_files([second_side])
+        window.video.editor.order.click()
+        save()
         assert len(errors) == 1 and window.video.status.complete
         assert read_sheet(original.project_dir) == before
         window.video.reassign(0, 2)
@@ -155,7 +183,8 @@ def test_group_recordings_and_previous_retake_survive_desktop_restart(tmp_path, 
         window = launch()
         assert window.workspace.name == name and window.video.note == "侧面遮挡"
         assert window.video.sheet.recordings[0].camera == 2
-        window.video.rail.setCurrentRow(0)
+        source = next(a for a in window.video.history.menu().actions() if "来源项目" in a.text())
+        source.trigger()
         assert window.workspace.name == original.name
         assert read_sheet(original.project_dir) == before
         retake = create_retake(original, "旧版补拍", "画面遮挡")
@@ -163,7 +192,7 @@ def test_group_recordings_and_previous_retake_survive_desktop_restart(tmp_path, 
         assert "画面遮挡" in window.video.history.menu().actions()[0].text()
         window.video.history.menu().actions()[-1].trigger()
         assert window.workspace.name == original.name
-        assert "补拍" in window.video.history.menu().actions()[0].text()
+        assert any("补拍" in a.text() for a in window.video.history.menu().actions())
 
         # A legacy project may only have working videos and final motion data.
         legacy = workspace.ProjectWorkspace("旧试拍")
@@ -174,27 +203,36 @@ def test_group_recordings_and_previous_retake_survive_desktop_restart(tmp_path, 
         motion.parent.mkdir()
         motion.write_text("inDegrees=yes\nendheader\ntime knee_angle_r\n0 5\n0.1 15\n")
         original_files = {p: p.read_bytes() for p in legacy.project_dir.rglob("*") if p.is_file()}
-        window.choose_name(legacy.name)
+        window.open_project(legacy.name)
+        assert window.pages.currentIndex() == desktop.Page.VIDEO
         assert "无法判断" in window.video.status.summary
         assert window.reports.motion.currentIndex() == 0
 
-        def fix_legacy(dialog):
-            assert dialog.protected
-            dialog.table.cellWidget(0, 2).setCurrentIndex(2)
-            dialog.table.cellWidget(1, 2).setCurrentIndex(1)
-            save(dialog)
-
-        dialogs.append(fix_legacy)
-        window.video.edit()
-        wait()
-        assert window.workspace.name.startswith("旧试拍_修正")
-        assert "修正自" in window.video.history.menu().actions()[0].text()
-        assert (window.trial / "source/videos/cam01.avi").read_bytes() == front.read_bytes()
+        assert not any(item.camera for item in window.video.sheet.recordings)
+        window.video.edit_clips.click()
+        editor = window.video.editor
+        assert editor.protected
+        editor.same_take.click()
+        assert not editor.save.isEnabled()  # No empty commit may retire legacy inputs.
         assert {p: p.read_bytes() for p in legacy.project_dir.rglob("*") if p.is_file()} == original_files
-        window.video.history.menu().actions()[-1].trigger()
-        assert window.workspace.name == legacy.name and window.reports.motion.currentIndex() == 0
+        window.video.tiles[0].picker.setCurrentIndex(2)
+        window.video.tiles[1].picker.setCurrentIndex(1)
+        assert "历史" in editor.issues.text()
+        save()
+        assert window.workspace.name == legacy.name
+        assert (window.trial / "source/videos/cam01.avi").read_bytes() == front.read_bytes()
+        archive = tmp_path / ".lab/history" / legacy.name
+        preserved = next(archive.glob("*/projects/旧试拍"))
+        assert all((preserved / p.relative_to(legacy.project_dir)).read_bytes() == old
+                   for p, old in original_files.items())
+        assert not motion.exists() and not window.has_results
+        opened = []
+        monkeypatch.setattr(window, "open_path", opened.append)
+        next(a for a in window.video.history.menu().actions() if "历史" in a.text()).trigger()
+        assert opened == [archive] and len(errors) == 1
     finally:
         close()
+
 
 @pytest.fixture
 def dashboard(tmp_path, monkeypatch):
@@ -212,7 +250,8 @@ def dashboard(tmp_path, monkeypatch):
     window.show()
     errors = []
     monkeypatch.setattr(window, "alert", errors.append)
-    monkeypatch.setattr(desktop.QInputDialog, "getText", lambda *a: ("现场测试", True))
+    monkeypatch.setattr(lab_project_page, "text_input", lambda *a, **kw: ("现场测试", True))
+    monkeypatch.setattr(lab_trial_view, "text_input", lambda *a, **kw: (kw["text"], True))
     window.create()
     assert window.pages.currentIndex() == desktop.Page.LAYOUT
     yield window
@@ -234,34 +273,31 @@ def settle(window):
 
 
 def test_consecutive_trials_reuse_once_and_expire_after_change(dashboard, monkeypatch):
-    from pose2sim_pipeline_gui import lab_trial_view, trial_group, pose_editor
+    from pose2sim_pipeline_gui import pose_editor
     w = dashboard
     w.placement.continue_button.click()
     first = w.workspace
-    cal = first.project_dir / "calibration/test.toml"
-    cal.write_text("".join(
-        f"[cam0{i}]\nsize=[640,480]\nmatrix=[[500,0,320],[0,500,240],[0,0,1]]\n"
-        "distortions=[0,0,0,0]\nrotation=[0,0,0]\ntranslation=[0,0,0]\n" for i in (1, 2)
-    ))
+    put_calibration(first)
     w.reload_project()
     answers = []
     monkeypatch.setattr(lab_trial_view, "choice", lambda *args: answers.append(args[1]) or 1)
     w.open_video()
     for _ in range(2):
-        w.video.new_trial.click()
+        w.derive_project(w.workspace.name)
         settle(w)
         assert trial_group.info(w.workspace).inherited_calibration
     assert len(answers) == 1
-    assert w.video.rail.count() == 3
+    assert w.list.count() == 3 and not w.trials.isVisible()
     changed = w.trial / "calibration/test.toml"
     changed.write_text(changed.read_text().replace("500", "550"))
-    w.video.new_trial.click()
+    w.derive_project(w.workspace.name)
     settle(w)
     assert len(answers) == 2
     w.open_project(first.name)
-    w.create_trial()
+    w.derive_project(w.workspace.name)
     settle(w)
     assert len(answers) == 3
+    monkeypatch.setattr(lab_trial_view, "confirm", lambda *args: True)
     w.changed_setup()
     assert trial_group.info(w.workspace).calibration_changed
     assert "变动" in pose_editor._calibration(w.trial, w.trial, [])[2]
@@ -269,7 +305,6 @@ def test_consecutive_trials_reuse_once_and_expire_after_change(dashboard, monkey
 
 
 def test_report_only_and_switch_to_missing_trial(dashboard, monkeypatch):
-    from pose2sim_pipeline_gui import trial_group
     w = dashboard
     w.continue_layout()
     first = w.workspace
@@ -284,7 +319,9 @@ def test_report_only_and_switch_to_missing_trial(dashboard, monkeypatch):
     monkeypatch.setattr(w, "open_path", opened.append)
     w.saved_report.click()
     assert opened == [report]
-    w.trials.setCurrentIndex(1)
+    assert w.trials.count() == 1
+    assert {w.list.item(i).data(Qt.UserRole) for i in range(w.list.count())} == {first.name, second.name}
+    w.open_project(second.name)
     assert w.workspace.name == second.name
     assert w.pages.currentIndex() == desktop.Page.VIDEO
     assert not w.nav[desktop.Page.RESULTS].isEnabled()
@@ -292,10 +329,123 @@ def test_report_only_and_switch_to_missing_trial(dashboard, monkeypatch):
 
 def test_import_without_plan_and_reopen(dashboard):
     w = dashboard
-    w.placement.modes[1].click()
-    w.placement.continue_button.click()
+    w.nav[desktop.Page.VIDEO].click()
     assert w.pages.currentIndex() == desktop.Page.VIDEO
     assert not w.video.sheet.plan and not w.video.status.complete
     w.reload_project()
-    assert w.placement.value()["mode"] == "import"
-    assert not w.placement.value()["cameras"]
+    assert not read_sheet(w.trial).plan and not trial_group.info(w.workspace).layout
+
+
+def test_seven_steps_and_unsaved_assignments_are_protected(dashboard, monkeypatch, tmp_path):
+    w = dashboard
+    assert [item.text().strip() for item in w.nav] == ["环境", "项目", "机位", "视频", "校准", "分析", "结果"]
+    assert w.pages.count() == 7
+    w.placement.continue_button.click()
+    path = tmp_path / "pending.mp4"
+    path.write_bytes(b"pending clip")
+    w.video.add_files([path])
+    decisions = []
+    monkeypatch.setattr(lab_video_page, "confirm", lambda *args: decisions.append(args[1]) or len(decisions) == 3)
+    w.go(desktop.Page.PROJECT)
+    assert w.pages.currentIndex() == desktop.Page.VIDEO and w.video.editor
+    w.devices_btn.click()
+    assert w.cameras.currentIndex() == 0 and w.video.editor
+    w.go(desktop.Page.CALIBRATION)
+    assert w.pages.currentIndex() == desktop.Page.CALIBRATION and not w.video.editor
+    assert w.to_video.text() == "添加录像"
+    w.to_video.click()
+    assert w.pages.currentIndex() == desktop.Page.VIDEO and not w.video.sheet.recordings
+    assert len(decisions) == 3
+
+
+def test_real_folders_same_leaf_and_active_project_move(dashboard, monkeypatch):
+    w = dashboard
+    w.go(desktop.Page.PROJECT)
+    root = w.workspace
+    monkeypatch.setattr(lab_project_page, "text_input", lambda *a, **kw: ("冬训 A", True))
+    w.create_folder()
+    folder = next(w.list.item(i) for i in range(w.list.count()) if w.list.item(i).data(Qt.UserRole + 1))
+    w.list.setCurrentItem(folder)
+    w.open_project_btn.click()
+    assert w.folder == "冬训 A" and w.workspace.name == root.name
+    monkeypatch.setattr(lab_project_page, "text_input", lambda *a, **kw: (root.name, True))
+    w.create()
+    nested = w.workspace
+    assert nested.project_dir == root.project_dir.parent / "冬训 A" / root.name
+    assert nested.output_dir.is_dir() and nested.project_dir.is_dir()
+    w.placement.continue_button.click()
+    w.go(desktop.Page.PROJECT)
+    monkeypatch.setattr(lab_project_page, "text_input", lambda *a, **kw: ("运动员甲", True))
+    w.rename_item(nested.name)
+    settle(w)
+    assert w.workspace.name == "冬训 A/运动员甲" and root.project_dir.is_dir()
+    assert w.workspace.output_dir.is_dir() and not nested.output_dir.exists()
+    assert read_sheet(w.trial).plan
+    w.move_item(w.workspace.name, "")
+    settle(w)
+    assert w.workspace.name == "运动员甲" and w.workspace.project_dir.parent == root.project_dir.parent
+    assert w.folder == "" and read_sheet(w.trial).plan
+    assert not read_sheet(root.project_dir).plan
+
+
+def test_folder_deletion_preserves_contents_and_project_removal_is_explicit(dashboard, monkeypatch, tmp_path):
+    w = dashboard
+    w.placement.continue_button.click()
+    original = w.workspace
+    assert original.project_dir.is_relative_to(tmp_path) and original.output_dir.is_relative_to(tmp_path)
+    saved = read_sheet(original.project_dir)
+    w.go(desktop.Page.PROJECT)
+    monkeypatch.setattr(lab_project_page, "text_input", lambda *a, **kw: ("第一组", True))
+    w.create_folder()
+    w.move_item(original.name, "第一组")
+    settle(w)
+    w.browse("")
+    monkeypatch.setattr(lab_project_page, "confirm", lambda *args: True)
+    w.remove_item("第一组", True)
+    settle(w)
+    assert w.workspace.name == original.name and read_sheet(w.trial) == saved
+    assert not (original.project_dir.parent / "第一组").exists()
+
+    monkeypatch.setattr(lab_project_page, "choice", lambda *args: 1)
+    w.remove_item(original.name, False)
+    settle(w)
+    assert w.list.count() == 0 and not w.workspace
+    assert not any(b.isEnabled() for b in w.nav[desktop.Page.LAYOUT:])
+    assert read_sheet(original.project_dir) == saved
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(original.project_dir))
+    w.import_project()
+    assert w.list.count() == 1 and w.workspace.name == original.name and w.video.sheet == saved
+
+    w.go(desktop.Page.PROJECT)
+    monkeypatch.setattr(lab_project_page, "choice", lambda *args: 2)
+    monkeypatch.setattr(lab_project_page, "confirm", lambda *args: False)
+    w.remove_item(original.name, False)
+    assert not w.busy and read_sheet(original.project_dir) == saved
+    monkeypatch.setattr(lab_project_page, "confirm", lambda *args: True)
+    w.remove_item(original.name, False)
+    settle(w)
+    assert w.list.count() == 0 and not w.workspace
+    assert not original.project_dir.exists() and not original.output_dir.exists()
+
+
+def test_legacy_batch_switches_videos_without_project_management(dashboard):
+    w = dashboard
+    batch = w.workspace
+    (batch.project_dir / "Config.toml").write_text("[project]\n")
+    for member in ("跳跃 A", "跳跃 B"):
+        directory = batch.project_dir / member
+        (directory / "videos").mkdir(parents=True)
+        (directory / "Config.toml").write_text("[project]\n")
+        (directory / "videos/cam01.mp4").write_bytes(b"unavailable preview")
+    w.reload_project()
+    w.open_project(batch.name)
+    assert w.batch and not w.nav[desktop.Page.LAYOUT].isEnabled()
+    assert w.pages.currentIndex() == desktop.Page.VIDEO
+    assert w.trials.isVisible() and w.trials.count() == 2
+    assert not w.video.acceptDrops() and not w.video.import_clips.isVisible()
+    for row in (1, 0):
+        w.trials.setCurrentIndex(row)
+        assert w.trial == w.video.path == batch.project_dir / w.trials.currentText()
+        assert len(w.video.tiles) == 1 and w.video.tiles[0].recording.path.is_relative_to(w.trial)
+    w.prev.click()
+    assert w.pages.currentIndex() == desktop.Page.PROJECT

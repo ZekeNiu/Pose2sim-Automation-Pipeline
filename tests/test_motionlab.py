@@ -174,7 +174,7 @@ def test_ui_reloads_report_and_separates_device_sources(isolated, monkeypatch):
     monkeypatch.setattr(desktop.LabWindow, "accelerator", lambda self: None)
     app = QApplication.instance() or QApplication([])
     w = desktop.LabWindow()
-    assert [button.isEnabled() for button in w.nav] == [True, True, False, False, False, False, False, False]
+    assert [button.isEnabled() for button in w.nav] == [True, True, False, False, False, False, False]
     w.go(2)
     assert w.pages.currentIndex() == 1
     w.choose_name(isolated.name)

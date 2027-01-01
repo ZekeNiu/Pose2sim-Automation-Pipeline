@@ -20,7 +20,7 @@ from .config_adapter import ConfigApplyResult, config_text, load_config, merged_
 from .config_builder import build_config_dict, write_config
 from .environment import pose2sim_intrinsics_video_extraction_bug_present
 from .models import PipelineSettings
-from .paths import PROJECTS_DIR, assert_under_workspace, ensure_workspace, output_dir, project_dir, sanitize_project_name
+from .paths import PROJECTS_DIR, assert_under_workspace, ensure_workspace, output_dir, project_dir, project_key
 from .project_state import ProjectStatus, inspect_project
 from .video import VideoInfo, extract_calibration_video_frames, inspect_video, normalize_video
 
@@ -43,10 +43,13 @@ class ConfigPreviewResult:
 
 class ProjectWorkspace:
     def __init__(self, name: str):
+        from .project_folders import check_project_key
+
         ensure_workspace()
-        self.name = sanitize_project_name(name)
+        self.name = project_key(name)
         self.project_dir = project_dir(self.name)
         self.output_dir = output_dir(self.name)
+        check_project_key(self.name)
 
     def create(self) -> None:
         for directory in [
@@ -393,5 +396,7 @@ class ProjectWorkspace:
 
 
 def list_projects() -> list[str]:
+    from .project_folders import projects
+
     ensure_workspace()
-    return sorted(p.name for p in PROJECTS_DIR.iterdir() if p.is_dir() and p.name != ".gitkeep")
+    return projects()

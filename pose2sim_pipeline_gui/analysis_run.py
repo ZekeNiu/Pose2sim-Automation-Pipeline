@@ -94,10 +94,16 @@ def _locations(w, stage, history, relative):
     key = Path(relative)
     if key.anchor or ".." in key.parts or ":" in relative or len(key.parts) < 3:
         raise ValueError("分析记录的目标超出当前项目。")
-    prefix, target = Path(*key.parts[:2]), Path(*key.parts[2:])
+    depth = 1 + len(Path(w.name).parts)
+    if len(key.parts) <= depth:
+        raise ValueError("分析记录的目标超出当前项目。")
+    prefix, target = Path(*key.parts[:depth]), Path(*key.parts[depth:])
     if prefix == Path("projects", w.name):
         allowed = (
-            target == Path(_MANIFEST)
+            target.as_posix() in {
+                _MANIFEST, "source/videos", "source/motionlab_trial.json",
+                "source/pose_editor.json", "source/pose_editor.pending", "videos", "forcepose",
+            }
             or (len(target.parts) == 1 and (
                 target.name in (*_RESULTS, "Config.toml", "calibration")
                 or re.fullmatch(r"Config\.backup_\d{8}_\d{6}_\d{6}\.toml", target.name)
@@ -107,7 +113,7 @@ def _locations(w, stage, history, relative):
         )
     else:
         allowed = (prefix == Path("outputs", w.name) and len(target.parts) <= 3
-                   and target.parts[0].lower() not in {"metrics", "captures", "forcepose"})
+                   and (target == Path("forcepose") or target.parts[0].lower() not in {"metrics", "captures", "forcepose"}))
     if not allowed:
         raise ValueError("分析记录的目标超出当前项目的结果范围。")
     return tuple(_safe(base / key) for base in (paths.WORKSPACE_ROOT, stage, history))
@@ -331,7 +337,8 @@ def _prepare(w, staged, plan):
             from .video_provenance import copy_replay_cache
 
             for video in videos(source):
-                copy_replay_cache(video, target / "videos" / video.name, staged.project_dir.parents[1])
+                copy_replay_cache(video, target / "videos" / video.name,
+                                  staged.project_dir.parents[len(Path(staged.name).parts)])
     if plan.preview:
         from .config_adapter import config_text, load_config
 

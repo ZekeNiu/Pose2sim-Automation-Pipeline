@@ -134,8 +134,8 @@ def verify_setup(args, root: Path) -> None:
 
 WINDOW_CHECK = """
 from caliscope.gui.main_widget import MainWindow
-from PySide6.QtWidgets import QApplication, QDialog
-from pose2sim_pipeline_gui import desktop
+from PySide6.QtWidgets import QApplication, QPushButton
+from pose2sim_pipeline_gui import desktop, lab_trial_view, project_folders, trial_group
 from pose2sim_pipeline_gui.lab_projects import demo_project
 app = QApplication([])
 desktop.style(app)
@@ -163,18 +163,18 @@ assert window.readiness.states["models"].text() == "缺失"
 assert window.readiness.actions["models.install"].isVisible()
 project = demo_project()
 window.choose_name(project.name)
-for i in range(1, 8):
+assert window.titles == ["环境", "项目", "机位", "视频", "校准", "分析", "结果"]
+for i in range(1, 7):
     window.go(i)
     app.processEvents()
     assert window.pages.currentIndex() == i
-    if i == 3:
+    if i == desktop.Page.CALIBRATION:
         window.setup.cal_choices[2].click()
         assert window.setup.kineo.intrinsics.findData("board") >= 0
         window.setup.cal_choices[0].click()
-assert window.pages.count() == 8
+assert window.pages.count() == 7
 assert len(list((project.project_dir / 'videos').glob('*.mp4'))) == 4
-from pose2sim_pipeline_gui.lab_recording_dialog import RecordingDialog
-from pose2sim_pipeline_gui.trial_recordings import create_retake, inspect_sheet, read_sheet, save_sheet
+from pose2sim_pipeline_gui.trial_recordings import create_retake, inspect_sheet, read_sheet
 from pose2sim_pipeline_gui.workspace import ProjectWorkspace
 import subprocess
 trial = ProjectWorkspace("双机位试拍")
@@ -188,20 +188,33 @@ for index in (2, 1):
                     "-map", "0:v:0", "-c:v", "copy", str(clip)], check=True)
     clips.append(clip)
 window.choose_name(trial.name)
-window.go(2)
+window.go(desktop.Page.LAYOUT)
 window.placement.continue_button.click()
-assert window.pages.currentIndex() == 3
+assert window.pages.currentIndex() == desktop.Page.VIDEO
 assert len(read_sheet(trial.project_dir).plan) == 2
-editor = RecordingDialog(window, trial.project_dir, read_sheet(trial.project_dir), clips)
-editor.table.cellWidget(0, 2).setCurrentIndex(2)
+errors = []
+window.alert = errors.append
+def settle():
+    deadline = time.monotonic() + 30
+    while window.busy and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.01)
+    app.processEvents()
+    assert not window.busy and not errors, errors
+
+window.video.add_files(clips)
+app.processEvents()
+editor = window.video.editor
+assert editor and editor.isVisible() and not editor.isWindow()
+assert [r.camera for r in editor.items] == [0, 0]
+assert all("设备" in tile.caption.text() for tile in window.video.tiles)
+window.video.tiles[0].picker.setCurrentIndex(2)
 editor.order.click()
 editor.same_take.click()
 editor.save.click()
-assert editor.result() == QDialog.Accepted
-save_sheet(trial, editor.result_sheet)
-window.choose_name(trial.name)
-window.open_video()
-assert window.video.new_trial.isEnabled() and len(window.video.tiles) == 2
+settle()
+assert not window.video.editor and len(window.video.tiles) == 2
+assert not any(b.text() in ("新增试次", "再拍一次", "编辑机位") for b in window.findChildren(QPushButton))
 sheet = read_sheet(trial.project_dir)
 assert inspect_sheet(trial.project_dir, sheet, verify=True).complete
 assert [row.camera for row in sheet.recordings] == [2, 1]
@@ -210,18 +223,24 @@ window.choose_name(second.name)
 assert "缺 2 路" in window.video.status.summary and "侧面遮挡" in window.video.history.menu().actions()[0].text()
 window.video.history.menu().actions()[-1].trigger()
 assert window.workspace.name == trial.name and window.video.status.complete
-window.video.new_trial.click()
-deadline = time.monotonic() + 30
-while window.busy and time.monotonic() < deadline:
-    app.processEvents()
-    time.sleep(.01)
-assert not window.busy and window.video.rail.count() == 2
+lab_trial_view.text_input = lambda *args, **kw: ("连续拍摄 02", True)
+window.derive_project(trial.name)
+settle()
+assert window.workspace.name == "连续拍摄 02"
+assert trial_group.info(window.workspace).parent_id == sheet.trial_id
+assert window.video.sheet.plan == sheet.plan and not window.video.sheet.recordings
 window.update_note("重新起跳")
+project_folders.create_folder("训练")
+project_folders.create_folder("训练/一组")
+window.move_item(window.workspace.name, "训练/一组")
+settle()
+assert window.workspace.name == "训练/一组/连续拍摄 02"
 window.reload_project()
 assert window.video.note == "重新起跳" and not window.video.sheet.recordings
-window.video.rail.setCurrentRow(0)
-assert window.video.status.complete
-print("Offline recording review, same filenames, reverse order and linked retake passed")
+next(a for a in window.video.history.menu().actions() if "来源项目" in a.text()).trigger()
+assert window.workspace.name == trial.name and window.video.status.complete
+assert read_sheet(trial.project_dir) == sheet
+print("Inline assignment, reverse same-name clips, linked retake and nested project move passed")
 window.close()
 app.processEvents()
 print("Desktop created, Demo_SinglePerson loaded, Caliscope GUI imported")

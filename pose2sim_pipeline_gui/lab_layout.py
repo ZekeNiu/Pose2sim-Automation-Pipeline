@@ -7,7 +7,7 @@ from math import hypot, tan, radians
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import QDialog, QDoubleSpinBox, QMenu, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QDoubleSpinBox, QScrollBar, QVBoxLayout, QWidget
 
 from .camera_layout import (
     REFERENCE_METRES,
@@ -19,13 +19,13 @@ from .camera_layout import (
     placement,
     unique_name,
 )
-from .lab_ui import box, btn, edit, form, help_btn, label, line, tabs
+from .lab_ui import box, btn, edit, form, help_btn, label, line, prompt, tabs
 
 
 HELP = """**布置相机**
 
 正前方按被拍者开始时的朝向确定。沿直线移动时，向上的箭头表示行进方向。
-拖动相机改变方位和远近，单击相机可修改名称。按空格键轮换机位，再用方向键微调。
+拖动相机改变方位和远近，单击相机或名称可精确填写。按空格键轮换机位，再用方向键微调，按回车编辑。
 
 原地活动可以从距中心约 3 米处试拍。离得太近容易出画，太远则难以看清关节。
 直线移动要检查起点和终点，区域活动要走到边缘、转身，确认全程至少有两个视角能看清需要分析的部位。
@@ -71,6 +71,10 @@ class _Canvas(QWidget):
         self.active = -1
         self.drag = None
         self.regions = {}
+        self.unplaced = QScrollBar(Qt.Vertical, self)
+        self.unplaced.setAccessibleName("未定位机位")
+        self.unplaced.valueChanged.connect(self.update)
+        self.unplaced.hide()
 
     def load(self, data):
         self.capture = data["mode"] == "capture"
@@ -79,7 +83,33 @@ class _Canvas(QWidget):
         self.active = -1
         self.drag = None
         self.regions.clear()
+        self.unplaced.setValue(0)
+        self._fit_unplaced()
         self.update()
+
+    def _fit_unplaced(self):
+        unknown = [i for i, c in enumerate(self.cameras) if c["angle"] is None]
+        visible = max(1, (self.height() - 51) // 38 + 1)
+        self.unplaced.setGeometry(121, 6, 10, self.height() - 12)
+        self.unplaced.setPageStep(visible)
+        self.unplaced.setRange(0, max(0, len(unknown) - visible))
+        self.unplaced.setVisible(len(unknown) > visible)
+        if self.active in unknown:
+            row = unknown.index(self.active)
+            self.unplaced.setValue(max(row - visible + 1, min(row, self.unplaced.value())))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_unplaced()
+
+    def wheelEvent(self, event):
+        if self.unplaced.isVisible() and event.position().x() < 134:
+            delta = event.angleDelta().y()
+            if delta:
+                self.unplaced.setValue(self.unplaced.value() + (1 if delta < 0 else -1))
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     def _transform(self):
         # Keep the scale fixed throughout a drag. Refit only on release.
@@ -93,11 +123,11 @@ class _Canvas(QWidget):
 
     def _positions(self, center, scale):
         # Unknown angles remain off the diagram until the operator places them.
-        row = 0
+        row = -self.unplaced.value()
         for i, cam in enumerate(self.cameras):
             if cam["angle"] is None:
                 y = 30 + row * 38
-                if y < self.height() - 20:
+                if 0 < y < self.height() - 20:
                     yield i, QPointF(22, y)
                 row += 1
             else:
@@ -112,7 +142,7 @@ class _Canvas(QWidget):
         placed = {i: pt for i, pt in positions.items() if self.cameras[i]["angle"] is not None}
         if not self.cameras:
             p.setPen(QColor("#666660"))
-            p.drawText(self.rect(), Qt.AlignCenter, "知道相机数量时，点击「＋」添加机位")
+            p.drawText(self.rect(), Qt.AlignCenter, "相机数量未知，点「＋」添加机位")
             return
 
         # Each view is a single wedge projected from the lens toward the centre.
@@ -141,17 +171,12 @@ class _Canvas(QWidget):
         if self.capture and self.active in placed:
             i = self.active
             reference = center + _point(angles(len(self.cameras), self.scope)[i], ring)
-            if (reference - positions[i]).manhattanLength() > 35:
+            delta = positions[i] - reference
+            if hypot(delta.x(), delta.y()) > 40:
                 p.setPen(_pen("#868681", 1.2, Qt.DashLine))
                 p.drawEllipse(reference, 14, 14)
-                delta = positions[i] - reference
                 offset = delta * (14 / hypot(delta.x(), delta.y()))
                 p.drawLine(reference + offset, positions[i])
-                if len(placed) <= 2:
-                    p.setPen(QColor("#696963"))
-                    p.drawText(
-                        QRectF(reference.x() - 44, max(0, reference.y() - 39), 88, 22), Qt.AlignCenter, "建议位置"
-                    )
 
         self.regions = {}
         occupied = [QRectF(pt.x() - 18, pt.y() - 18, 36, 36) for pt in positions.values()]
@@ -223,7 +248,7 @@ class _Canvas(QWidget):
         font.setWeight(font.Weight.DemiBold if known else font.Weight.Normal)
         p.setFont(font)
         fm = QFontMetrics(font)
-        name = fm.elidedText(cam["name"], Qt.ElideMiddle, 172 if known else 92)
+        name = fm.elidedText(cam["name"], Qt.ElideMiddle, 172 if known else 70)
         if active and known:
             detail = f"距中心约 {cam['distance']:g} 米" if cam["distance"] else "距离未知"
             if not auto_named(index, cam):
@@ -309,6 +334,7 @@ class _Canvas(QWidget):
             self.unsetCursor()
             self.update()
             if moved:
+                self._fit_unplaced()
                 self.edited.emit()
             else:
                 self.edit_requested.emit(self.active)
@@ -323,6 +349,7 @@ class _Canvas(QWidget):
             return super().keyPressEvent(event)
         elif key == Qt.Key_Space:
             self.active = (self.active + 1) % len(self.cameras)
+            self._fit_unplaced()
         elif self.active >= 0 and key in (Qt.Key_Enter, Qt.Key_Return):
             self.edit_requested.emit(self.active)
         elif self.active >= 0 and key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
@@ -335,6 +362,7 @@ class _Canvas(QWidget):
                 self._move(camera, (angle + 180) % 360 - 180, camera["distance"])
             else:
                 self._move(camera, camera["angle"], max(0.1, round(distance, 1)))
+            self._fit_unplaced()
             self.edited.emit()
         else:
             return super().keyPressEvent(event)
@@ -342,14 +370,13 @@ class _Canvas(QWidget):
 
 
 class LayoutPage(QWidget):
-    """One draft per mode. Switching tasks never infers actual positions from a suggestion."""
+    """One camera plan for the open project. Stored mode is a legacy layout hint only."""
 
     changed = Signal()
     proceed = Signal()
 
     def __init__(self):
         super().__init__()
-        self.mode_tabs, self.modes = tabs(["准备拍摄", "导入已有录像"], self._switch)
         self.minus = btn("−", lambda: self._resize(-1), kind="flat")
         self.plus = btn("＋", lambda: self._resize(1), kind="flat")
         self.count = label("")
@@ -361,14 +388,12 @@ class LayoutPage(QWidget):
         stepper = box(self.minus, self.count, self.plus, gap=0, name="tabs")
         scopes, self.scopes = tabs(["原地", "沿直线移动", "区域内移动"], self._scope)
         self.range_controls = box(label("运动范围"), scopes)
-        self.modify = btn("编辑机位", self._menu, "edit", kind="flat")
         self.hint = label("", wrap=True)
-        self.caption = label("", "muted")
         self.reset = btn("恢复建议位置", self._reset, "back", kind="flat")
         self.canvas = _Canvas()
         self.canvas.edited.connect(self._changed)
         self.canvas.edit_requested.connect(self._edit)
-        self.continue_button = btn("", self.proceed.emit, "next", primary=True)
+        self.continue_button = btn("下一步", self.proceed.emit, "next", primary=True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
@@ -379,17 +404,12 @@ class LayoutPage(QWidget):
                 12,
                 self.range_controls,
                 None,
-                self.modify,
+                self.reset,
                 help_btn(self, "怎样布置相机", HELP),
-                self.mode_tabs,
             )
         )
         layout.addWidget(line())
         layout.addWidget(self.canvas, 1)
-        self.reset.setVisible(False)
-        legend = box(self.caption, None, self.reset)
-        legend.setMinimumHeight(self.reset.sizeHint().height())
-        layout.addWidget(legend)
         layout.addWidget(line())
         layout.addWidget(box((self.hint, 1), self.continue_button))
         self.set_layout(None)
@@ -399,12 +419,10 @@ class LayoutPage(QWidget):
         imported = dict(
             mode="import", scope="static", cameras=[dict(name=name, angle=None, distance=None) for name in plan]
         )
-        self._drafts = {"capture": default, "import": imported}
         self._data = deepcopy(data) if data is not None else (imported if plan else default)
         for cam in self._data["cameras"]:
             cam.setdefault("angle", None)
             cam.setdefault("distance", None)
-        self._drafts[self._data["mode"]] = self._data
         self._refresh()
 
     def value(self):
@@ -413,26 +431,17 @@ class LayoutPage(QWidget):
     def _refresh(self):
         self.canvas.load(self._data)
         capture = self.canvas.capture
-        self.modes[int(not capture)].setChecked(True)
         self.scopes[SCOPES.index(self.canvas.scope)].setChecked(True)
-        self.range_controls.setVisible(capture)
         n = len(self.canvas.cameras)
+        self.range_controls.setEnabled(n > 0)
         self.count.setText(str(n) if n else "未知")
         self.minus.setEnabled(n > int(capture))
         self.plus.setEnabled(n < 99)
-        self.modify.setVisible(n > 0)
-        if capture:
-            self.continue_button.setText("继续到视频" if n == 1 else "继续校准")
-        else:
-            self.hint.setText(
-                "按拍摄时的位置摆放机位，方位不详可留空。"
-                if n
-                else "可直接导入录像，相机数量未知时无法判断是否收齐。"
-            )
-            self.continue_button.setText("继续导入录像")
         self._feedback()
 
     def _suggested(self):
+        if not self.canvas.capture:
+            return False
         cameras = self.canvas.cameras
         return all(
             cam["angle"] == a and cam["distance"] == REFERENCE_METRES
@@ -443,34 +452,21 @@ class LayoutPage(QWidget):
         suggested = self._suggested()
         self.reset.setVisible(self.canvas.capture and not suggested)
         cams = self.canvas.cameras
-        if self.canvas.capture:
-            hint = {
-                "static": (
-                    "先从距采集区中心约 3 米处试拍，确认全程全身入镜。"
-                    if suggested
-                    else "试拍一次，确认每台相机都能拍到完整动作。"
-                ),
-                "line": "请从起点走到终点，确认各机位都能拍到全程。",
-                "area": "请走到采集区边缘并转身，检查是否出画或被遮挡。",
-            }[self.canvas.scope]
-            self.hint.setText("单机可查看录像，三维重建至少需要两个机位。" if len(cams) == 1 else hint)
         if not cams:
-            self.caption.clear()
+            text = "未设置预期机位，无法判断录像是否收齐。"
         elif any(c["angle"] is None for c in cams):
-            self.caption.setText("将左侧机位拖到图中，或单击编辑")
+            text = "按实际方位拖动左侧相机，位置不详可留空。"
+        elif len(cams) == 1:
+            text = "三维重建至少需要两个机位。"
+        elif suggested:
+            text = "建议距中心约 3 米。拖动相机调整位置，单击精确填写。"
         else:
-            self.caption.setText("视野示意　·　拖动相机调整方位和远近")
+            text = "拖动相机调整位置，单击相机或名称可精确填写。"
+        self.hint.setText(text)
 
     def _changed(self):
         self._feedback()
         self.changed.emit()
-
-    def _switch(self, index):
-        mode = ("capture", "import")[index]
-        if self._data["mode"] != mode:
-            self._data = self._drafts[mode]
-            self._refresh()
-            self.changed.emit()
 
     def _scope(self, index):
         if self.canvas.scope != SCOPES[index]:
@@ -479,7 +475,7 @@ class LayoutPage(QWidget):
             self._arrange(len(self.canvas.cameras), suggested)
 
     def _resize(self, delta):
-        self._arrange(len(self.canvas.cameras) + delta, self.canvas.capture and self._suggested())
+        self._arrange(len(self.canvas.cameras) + delta, self._suggested())
 
     def _reset(self):
         self._arrange(len(self.canvas.cameras), True)
@@ -491,35 +487,23 @@ class LayoutPage(QWidget):
         self._refresh()
         self.changed.emit()
 
-    def _menu(self):
-        menu = QMenu(self)
-        for i, cam in enumerate(self.canvas.cameras):
-            option = menu.addAction(cam["name"].replace("&", "&&"))
-            option.setData(i)
-        action = menu.exec(self.modify.mapToGlobal(self.modify.rect().bottomLeft()))
-        if action is not None:
-            self._edit(action.data())
-        menu.deleteLater()
-
     def _edit(self, index):
         cameras = self.canvas.cameras
         cam = cameras[index]
-        dialog = QDialog(self)
-        dialog.setWindowTitle("编辑机位")
-        dialog.setMinimumWidth(370)
+        dialog, layout = prompt(self, "机位设置")
         name = edit("" if auto_named(index, cam) else cam["name"])
         angle = QDoubleSpinBox()
         angle.setDecimals(0)
-        angle.setRange(-180 if self.canvas.capture else -181, 180)
+        angle.setRange(-181, 180)
         angle.setSuffix("°")
         distance = QDoubleSpinBox()
         distance.setDecimals(1)
-        distance.setRange(0.1 if self.canvas.capture else 0, 999)
+        distance.setRange(0, 999)
         distance.setSingleStep(0.1)
         distance.setSuffix(" 米")
-        if not self.canvas.capture:
-            angle.setSpecialValueText("未知")
-            distance.setSpecialValueText("未知")
+        for field in (angle, distance):
+            field.setSpecialValueText("未知")
+            field.setButtonSymbols(QDoubleSpinBox.NoButtons)
         angle.setValue(cam["angle"] if cam["angle"] is not None else angle.minimum())
         distance.setValue(cam["distance"] or distance.minimum())
         hint = label("正前方为 0°，向左为负，向右为正。", "muted")
@@ -538,19 +522,12 @@ class LayoutPage(QWidget):
         name.textChanged.connect(validate)
         angle.valueChanged.connect(validate)
         validate()
-        controls = box(None, btn("取消", dialog.reject), save)
-        if not self.canvas.capture:
-            controls.layout().insertWidget(
-                0,
-                btn(
-                    "位置未知",
-                    lambda: (angle.setValue(angle.minimum()), distance.setValue(distance.minimum())),
-                    kind="flat",
-                ),
-            )
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(16)
+        unknown = btn(
+            "位置未知",
+            lambda: (angle.setValue(angle.minimum()), distance.setValue(distance.minimum())),
+            kind="flat",
+        )
+        controls = box(unknown, None, btn("取消", dialog.reject), save)
         layout.addWidget(form(("名称", name), ("方位角", angle), ("距中心", distance)))
         layout.addWidget(hint)
         layout.addWidget(controls)
@@ -562,6 +539,7 @@ class LayoutPage(QWidget):
                 distance=distance.value() or None,
             )
             self.canvas.active = index
+            self.canvas._fit_unplaced()
             self.canvas.update()
             if cam != cameras[index]:
                 self._changed()

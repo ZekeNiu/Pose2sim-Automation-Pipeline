@@ -1,18 +1,18 @@
 """Desktop navigation and the boundary between a project and an individual take."""
 from __future__ import annotations
 
-from dataclasses import replace
 from enum import IntEnum
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtWidgets import QDialog, QInputDialog, QListWidget, QListWidgetItem, QMenu, QMessageBox, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QVBoxLayout
 
-from . import paths, trial_group as group
-from .lab_projects import copy_project, trial_dirs, videos
-from .lab_ui import box, btn, col, confirm, form, icon, label, line, note
+from . import paths, trial_group as group, project_folders
+from .lab_projects import trial_dirs, videos
+from .lab_project_page import ProjectPage, child, parent_of
+from .lab_ui import box, btn, choice, confirm, form, note, text_input
 from .trial_recordings import RECORD, inspect_sheet, protected, read_sheet, save_sheet
-from .workspace import list_projects
+from .workspace import ProjectWorkspace
 
 
 def display_views(trial, count):
@@ -26,133 +26,57 @@ def display_views(trial, count):
 
 
 class Page(IntEnum):
-    ENVIRONMENT, PROJECT, LAYOUT, CALIBRATION, VIDEO, PARAMETERS, ANALYSIS, RESULTS = range(8)
+    ENVIRONMENT, PROJECT, LAYOUT, VIDEO, CALIBRATION, ANALYSIS, RESULTS = range(7)
 
 
-def related_trials(trial, sheet):
-    """Read 0.10 links, retaining the old parent ID check even after a rename."""
+def related_trials(trial, sheet, keys):
+    """Prefer verified IDs for old retakes; never navigate to a guessed sibling."""
+    if not sheet.trial_id and not sheet.recordings:
+        return []
+    parent = trial.parent.relative_to(paths.PROJECTS_DIR)
     rows = {}
-    for folder in trial.parent.iterdir():
-        if not (folder / RECORD).is_file():
+    for key in keys:
+        folder = paths.PROJECTS_DIR / key
+        if folder == trial or not (folder / RECORD).is_file():
             continue
         try:
-            rows[folder.name] = read_sheet(folder)
+            rows[key] = read_sheet(folder)
         except (ValueError, OSError):
             continue
+    current = trial.relative_to(paths.PROJECTS_DIR).as_posix()
     links = {}
+
+    def original_key(reference):
+        if not reference or Path(reference).name != reference:
+            return ""
+        key = (parent / reference).as_posix()
+        return key if key in keys else ""
+
     if sheet.retake_of:
-        parent = sheet.retake_of
-        if sheet.retake_id and getattr(rows.get(parent), "trial_id", None) != sheet.retake_id:
-            matches = [name for name, other in rows.items()
-                       if other.trial_id == sheet.retake_id and not other.revision_of]
-            parent = matches[0] if len(matches) == 1 else ""
-        if parent and (trial.parent / parent).is_dir() and Path(parent).name == parent and parent not in (".", ".."):
-            links[parent] = "原试次"
-    if sheet.revision_of and Path(sheet.revision_of).name == sheet.revision_of and sheet.revision_of != "..":
-        if (trial.parent / sheet.revision_of).is_dir():
-            links[sheet.revision_of] = "修正前"
+        source = original_key(sheet.retake_of)
+        if sheet.retake_id and getattr(rows.get(source), "trial_id", None) != sheet.retake_id:
+            matches = [k for k, r in rows.items() if r.trial_id == sheet.retake_id and not r.revision_of]
+            source = matches[0] if len(matches) == 1 else ""
+        if source:
+            links[source] = "原项目"
+    prior = original_key(sheet.revision_of)
+    if prior and getattr(rows.get(prior), "trial_id", None) == sheet.trial_id:
+        links[prior] = "修正前"
     for name, other in rows.items():
-        if other.retake_of == trial.name and (not other.retake_id or other.retake_id == sheet.trial_id):
+        sibling = Path(name).parent == parent
+        if (other.retake_id and other.retake_id == sheet.trial_id and not sheet.revision_of
+                or not other.retake_id and sibling and other.retake_of == trial.name):
             links[name] = f"补拍　{other.reason}"
-        elif (other.retake_id and other.retake_id == sheet.trial_id and not sheet.revision_of
-              and other.retake_of not in rows):
-            links[name] = f"补拍　{other.reason}"
-        elif other.revision_of == trial.name:
+        elif other.revision_of and sibling and other.revision_of == trial.name and other.trial_id == sheet.trial_id:
             links[name] = "修正版"
-    return tuple((trial.parent / name, f"{relation}　{name}") for name, relation in links.items())
+    return [(paths.PROJECTS_DIR / name, f"{relation}　{name}") for name, relation in links.items() if name != current]
 
 
-def choice(parent, title, description, accept, alternate):
-    box = QMessageBox(QMessageBox.Question, title, description, parent=parent)
-    box.setTextFormat(Qt.PlainText)
-    yes = box.addButton(accept, QMessageBox.AcceptRole)
-    other = box.addButton(alternate, QMessageBox.ActionRole)
-    box.addButton("取消", QMessageBox.RejectRole)
-    box.exec()
-    return {yes: 1, other: 2}.get(box.clickedButton(), 0)
-
-
-class TrialFlow:
-    def project_page(self):
-        self.list = QListWidget()
-        self.list.setAccessibleName("项目文件")
-        self.list.setStyleSheet(
-            "QListWidget{border:0;background:white;padding:0;} "
-            "QListWidget::item{height:52px;border-radius:7px;padding-left:10px;} "
-            "QListWidget::item:selected{background:#eeeee9;color:#171714;} "
-            "QListWidget::item:hover:!selected{background:#f7f7f5;}"
-        )
-        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.list.customContextMenuRequested.connect(self.project_menu)
-        self.list.itemClicked.connect(self.select_project)
-        self.list.itemActivated.connect(lambda item: self.open_project(item.data(Qt.UserRole)))
-        self.open_project_btn = btn("打开项目", self.open_selected, "folder")
-        self.list.currentRowChanged.connect(lambda row: self.open_project_btn.setEnabled(row >= 0))
-        self.empty = label("还没有项目。新建一个项目，或导入已有项目。", "status")
-        return col(
-            box(label("本机项目", "heading"), None, btn("载入示例", self.demo, kind="flat"),
-                btn("导入项目", self.import_project, "folder"), btn("新建项目", self.create, "add", True)),
-            line(), self.empty, (self.list, 1), box(None, self.open_project_btn), gap=15,
-        )
-
-    def project_menu(self, pos):
-        item = self.list.itemAt(pos)
-        if not item:
-            return
-        source = item.data(Qt.UserRole)
-        menu = QMenu(self.list)
-        copy = menu.addAction("另存项目副本…")
-        selected = menu.exec(self.list.viewport().mapToGlobal(pos))
-        menu.deleteLater()
-        if selected != copy:
-            return
-        name, ok = QInputDialog.getText(self, "另存项目副本", "副本名称", text=source[:74] + "_副本")
-        if ok:
-            self.run_task(lambda log: copy_project(name, paths.PROJECTS_DIR / source),
-                          lambda target: self.open_project(target.name))
-
-    def refresh_picker(self):
-        names = group.project_roots(list_projects())
-        names.sort(key=lambda name: (paths.PROJECTS_DIR / name).stat().st_mtime, reverse=True)
-        self.list.clear()
-        self.empty.setVisible(not names)
-        self.open_project_btn.setEnabled(False)
-        self.current_project = group.group_title(self.workspace) if self.workspace else ""
-        for name in names:
-            item = QListWidgetItem(icon("folder"), name, self.list)
-            item.setData(Qt.UserRole, name)
-            item.setToolTip(str(paths.PROJECTS_DIR / name))
-            if name == self.current_project:
-                self.list.setCurrentItem(item)
-
-    def select_project(self, item):
-        name = item.data(Qt.UserRole)
-        if name != self.current_project:
-            self.choose_name(name)
-
-    def open_selected(self):
-        item = self.list.currentItem()
-        if item:
-            self.open_project(item.data(Qt.UserRole))
-
-    def open_project(self, name):
-        self.confirmed_calibration = None
-        if not self.workspace or self.current_project != name:
-            self.choose_name(name)
-        if self.batch or self.has_recordings or self.report_available or self.has_results or len(self.entries) > 1:
-            if self.has_recordings or self.batch or len(self.entries) > 1:
-                self.open_video()
-            else:
-                self.go(Page.RESULTS)
-        else:
-            self.go(Page.LAYOUT)
-
+class TrialFlow(ProjectPage):
     def load_members(self):
         w = self.workspace
-        if self.batch:
-            self.entries = [(path, path.name) for path in trial_dirs(w.project_dir)]
-        else:
-            self.entries = [(m.project_dir, group.info(m).title) for m in group.list_group(w)]
+        members = trial_dirs(w.project_dir) if self.batch else [w.project_dir]
+        self.entries = [(path, path.name) for path in members]
         with QSignalBlocker(self.trials):
             self.trials.clear()
             for path, title in self.entries:
@@ -182,18 +106,38 @@ class TrialFlow:
             self.recordings_ready = not sheet.trial_id or inspect_sheet(path, sheet).ready
             safe = not self.batch and not protected(w, sheet)
             if not self.batch:
-                history = related_trials(path, sheet)
+                keys = project_folders.projects()
+                history = related_trials(path, sheet, keys)
+                members = group._index(paths.PROJECTS_DIR, keys=keys)
+                for folder, other in members.items():
+                    key = folder.relative_to(paths.PROJECTS_DIR).as_posix()
+                    if key == w.name or any(p == folder for p, _ in history):
+                        continue
+                    relation = ""
+                    if other.parent_id and other.parent_id == member.trial_id:
+                        relation = "后续项目"
+                    elif member.parent_id and member.parent_id == other.trial_id:
+                        relation = "来源项目"
+                    elif member.group_id and other.group_id == member.group_id:
+                        relation = other.title
+                    if relation:
+                        history.append((folder, f"{relation}　{key}"))
+                archive = paths.WORKSPACE_ROOT / ".lab/history" / w.name
+                if archive.is_dir():
+                    history.append((archive, "查看历史文件"))
         except (ValueError, OSError) as exc:
             self.message(exc)
         self.video.set_trial(path, self.entries, member.note, batch=self.batch, protected=not safe, history=history)
-        self.video.next.setText("前往校准" if self.needs_calibration() else "继续设置参数")
+        calibrate = self.needs_calibration()
+        self.video.next.setText("前往校准" if calibrate else "进入分析")
+        self.to_video.setText("进入分析" if self.has_recordings and self.recordings_ready else "添加录像")
         order = "　→　".join(plan)
         self.device_order.setToolTip(order)
         self.device_order.setText(self.device_order.fontMetrics().elidedText(order, Qt.ElideRight, 700))
         self.device_order.setVisible(bool(plan))
-        self.can_move = self.has_recordings or w.status().has_calibration_toml
+        self.can_move = not self.has_recordings and w.status().has_calibration_toml and safe
         layout = member.layout
-        if not plan and not layout and (self.has_recordings or self.has_results or self.can_move or len(self.entries) > 1):
+        if not plan and not layout and (self.has_recordings or self.has_results or self.report_available or self.can_move or len(self.entries) > 1):
             layout = {"mode": "import", "scope": "static", "cameras": []}
         self.placement.set_layout(layout, () if layout and layout["mode"] == "capture" else plan)
         self.initial_layout = self.placement.value()
@@ -206,148 +150,117 @@ class TrialFlow:
         index = self.trials.findData(str(path))
         if index >= 0:
             self.trials.setCurrentIndex(index)
-        elif not self.batch and path.parent == self.workspace.project_dir.parent:
-            self.choose_name(path.name)
+        elif path == paths.WORKSPACE_ROOT / ".lab/history" / self.need().name:
+            self.open_path(path)
+        elif not self.batch and path.is_relative_to(paths.PROJECTS_DIR):
+            key = path.relative_to(paths.PROJECTS_DIR).as_posix()
+            if key in project_folders.projects():
+                self.open_project(key)
 
     def update_note(self, text):
         group.save_note(self.need(), text)
         self.video.set_note(text)
         self.message("备注已保存。")
 
-    def rename_trial(self, title):
-        w = self.need()
-        group.save_note(w, group.info(w).note, title=title)
-        self.load_members()
-        self.show_member()
-
     def layout_edited(self):
         self.layout_dirty = True
 
     def continue_layout(self):
-        data = self.placement.value()
-        self.go(Page.VIDEO if data["mode"] == "import" or len(data["cameras"]) <= 1 else Page.CALIBRATION)
+        if self.new_layout:
+            self.layout_dirty = True
+        self.go(Page.VIDEO)
 
     def advance(self, step):
         i = self.pages.currentIndex()
         if i == Page.PROJECT and step > 0:
             self.open_selected()
-        elif i == Page.CALIBRATION and step < 0 and self.batch:
+        elif i == Page.VIDEO and step < 0 and self.batch:
             self.go(Page.PROJECT)
-        elif i == Page.VIDEO and step < 0 and not self.batch and self.placement.value()["mode"] == "import":
-            self.go(Page.LAYOUT)
         elif i == Page.VIDEO and step > 0:
             self.after_recordings()
+        elif i == Page.CALIBRATION and step > 0:
+            self.after_calibration()
         else:
             self.go(i + step)
 
     def commit_layout(self, destination, *, closing=False):
-        """Leaving a new plan unchanged is an explicit choice only when going forward."""
-        if not self.layout_dirty and not (self.new_layout and destination >= Page.CALIBRATION):
+        if not self.layout_dirty:
             return True
         w = self.need()
         data = self.placement.value()
         if not self.new_layout and data == self.initial_layout:
             self.layout_dirty = False
             return True
-        if closing or destination < Page.LAYOUT:
-            if confirm(self, "放弃本次布置", "机位调整尚未保存。放弃调整并离开？"):
-                self.placement.set_layout(self.initial_layout)
-                self.layout_dirty = False
-                return True
-            return False
-        sheet = read_sheet(w.project_dir)
-        changed = data["cameras"] != self.initial_layout["cameras"]
         moved = False
-        if self.has_recordings or protected(w, sheet):
-            action = choice(self, "已有拍摄资料", "调整后的布置用于哪次拍摄？原片和已有分析将保留。",
-                            "新拍一次", "更正本次记录")
-            if not action:
-                return False
-            if action == 1:
-                self._add_member(False, destination, layout=data)
-                return False
-            if protected(w, sheet):
-                name = group.safe_revision_name(w)
-                draft = replace(sheet, plan=tuple(c["name"] for c in data["cameras"]))
-
-                def correct(log):
-                    new = save_sheet(w, draft, target_name=name, original=sheet)
-                    group.save_layout(new, data)
-                    return new
-
-                self.run_task(correct, lambda new: self._select_new(new, Page.VIDEO))
-                return False
-        elif changed and w.status().has_calibration_toml:
+        if self.can_move and data["cameras"] != self.initial_layout["cameras"]:
             action = choice(self, "核对校准", "相机位置、朝向、镜头或成像设置是否发生了变化？",
                             "已变动或不确定", "仅更正记录")
             if not action:
                 return False
             moved = action == 1
-        group.save_layout(w, data, moved=moved)
-        if moved:
-            self.confirmed_calibration = None
+        try:
+            group.save_layout(w, data, moved=moved)
+        except (ValueError, OSError) as exc:
+            if confirm(self, "未保存机位", str(exc) + "　放弃修改将恢复上次保存的布置。", "放弃修改"):
+                self.placement.set_layout(self.initial_layout)
+                self.layout_dirty = False
+                return True
+            return False
         self.show_calibration_source(w.status())
         self.change_trial()
         return True
 
     def changed_setup(self):
         w = self.need()
-        if self.has_recordings or protected(w, read_sheet(w.project_dir)):
-            if not confirm(self, "机位变动", "新建一次试拍并重新布置机位。当前试次的录像和校准将保留。"):
-                return
-            self.confirmed_calibration = None
-            self._add_member(False, Page.LAYOUT)
-        else:
-            self.confirmed_calibration = None
-            group.save_layout(w, self.placement.value(), moved=True)
-            self.show_calibration_source(w.status())
-            self.go(Page.LAYOUT)
+        if not confirm(self, "机位变动", "移动后需要重新校准，旧参数会保留。", "重新布置"):
+            return
+        group.save_layout(w, self.placement.value(), moved=True)
+        self.show_calibration_source(w.status())
+        self.go(Page.LAYOUT)
 
     def allow_trial_switch(self):
-        if self.batch or self.setup.initial is None:
+        if not self.workspace or self.batch or self.setup.initial is None:
             return True
         try:
             if self.setup.read() == self.setup.initial:
                 return True
         except ValueError:
             pass
-        answer = choice(self, "切换试次", "当前试次的设置有修改，是否先保存？", "保存并切换", "放弃修改")
+        answer = choice(self, "切换项目", "当前项目的设置有修改，是否先保存？", "保存并切换", "放弃修改")
         return answer == 2 or (answer == 1 and self.save_settings())
 
     def calibration_key(self):
         return self.current_project, group.calibration_fingerprint(self.workspace.project_dir)
 
-    def create_trial(self):
-        w = self.need()
+    def derive_project(self, source):
         if not self.allow_trial_switch():
             return
+        w = ProjectWorkspace(source)
+        if w.status().is_batch:
+            raise ValueError("请选择独立项目。批处理目录请先按原结构导入。")
+        name, ok = text_input(self, "基于此项目新建", "项目名称", text=Path(group.derived_name(w)).name)
+        if not ok:
+            return
+        key = child(parent_of(source), name)
         status = w.status()
-        reuse = status.has_calibration_toml and not status.calibration_pending and not group.info(w).calibration_changed
-        key = self.calibration_key() if reuse else None
-        if reuse and key != self.confirmed_calibration:
-            action = choice(self, "本次连续拍摄", "机位、镜头、分辨率与拍摄方向是否和上次校准一致？",
+        fingerprint = group.calibration_fingerprint(w.project_dir)
+        reuse = False
+        if (fingerprint and not status.calibration_pending and not group.info(w).calibration_changed
+                and self.confirmed_calibration == (w.name, fingerprint)):
+            reuse = True
+        elif fingerprint and not status.calibration_pending and not group.info(w).calibration_changed:
+            answer = choice(self, "沿用原校准", "机位、镜头、分辨率与拍摄方向是否和原项目一致？",
                             "一致，沿用校准", "有变动或不确定")
-            if not action:
+            if not answer:
                 return
-            if action == 2:
-                return self._add_member(False, Page.LAYOUT)
-        self._add_member(reuse, Page.VIDEO, key=key)
-
-    def _select_new(self, member, destination):
-        self.choose_name(member.name)
-        self.go(destination)
-
-    def _add_member(self, reuse, destination, layout=None, key=None):
-        w = self.need()
+            reuse = answer == 1
 
         def done(member):
-            self.confirmed_calibration = key
-            self._select_new(member, destination)
+            self.choose_name(member.name)
+            self.confirmed_calibration = (member.name, fingerprint) if reuse else None
+            self.go(Page.VIDEO if reuse else Page.LAYOUT)
 
-        def create(log):
-            return group.create_member(w, reuse, layout=layout, expected_calibration=key[1] if key else None)
-
-        self.run_task(create, done)
+        self.run_task(lambda log: group.derive(w, key, reuse=reuse, expected_calibration=fingerprint), done)
 
     def save_recordings(self, original, draft, name):
         w = self.need()
@@ -357,12 +270,13 @@ class TrialFlow:
                 self.choose_name(target.name)
             else:
                 self.refresh_picker()
-                self.analysis_status.setText("\n".join(w.status().summary_lines()))
+                self.analysis_status.setText(w.status().summary_lines()[0])
+                self.analysis_status.setToolTip("\n".join(w.status().summary_lines()))
                 self.change_trial()
             self.open_video()
-            self.message(f"已保存「{group.info(target).title}」的录像。")
+            self.message(f"已保存「{target.name}」的录像。")
 
-        self.run_task(lambda log: save_sheet(w, draft, target_name=name, original=original), done,
+        self.run_task(lambda log: save_sheet(w, draft, original=original, preserve_history=True), done,
                       finally_=lambda: self.video.retry() if self.failure else None)
 
     def needs_calibration(self):
@@ -376,7 +290,13 @@ class TrialFlow:
             self.go(Page.CALIBRATION)
             self.message("进行三维分析前，请先完成本次机位的校准。")
         else:
-            self.go(Page.PARAMETERS)
+            self.go(Page.ANALYSIS)
+
+    def after_calibration(self):
+        if self.has_recordings and self.recordings_ready:
+            self.go(Page.ANALYSIS)
+        else:
+            self.open_video()
 
     def open_video(self):
         self.cameras.setCurrentIndex(0)
@@ -384,6 +304,8 @@ class TrialFlow:
         self.go(Page.VIDEO)
 
     def toggle_devices(self):
+        if not self.video.allow_leave():
+            return
         if self.cameras.currentIndex():
             self.open_video()
         else:

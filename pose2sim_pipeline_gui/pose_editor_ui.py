@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QDoubleSpinBox,
-    QInputDialog,
     QListView,
     QMessageBox,
     QPushButton,
@@ -24,10 +23,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import paths
 from .analysis_run import run_analysis
 from .lab_projects import fresh, videos
-from .lab_ui import Task, box, btn, check, col, combo, confirm, help_btn, label, line, note
-from .paths import CODE_ROOT, sanitize_project_name
+from .lab_ui import Task, box, btn, check, col, combo, confirm, help_btn, label, line, note, text_input
 from .pose_editor import ALIGNED, EMPTY, PENDING, Review, Session, has_poses
 from .runner import PipelineRunner
 
@@ -64,7 +63,7 @@ def _name(name):
 
 
 def _help():
-    path = CODE_ROOT / "docs" / "标点校对.md"
+    path = paths.CODE_ROOT / "docs" / "标点校对.md"
     return (
         path.read_text(encoding="utf-8")
         if path.is_file()
@@ -797,16 +796,16 @@ class Editor(QDialog):
             ):
                 return
         default = (
-            sanitize_project_name(self.session.trial.name)[:49]
+            self.session.trial.name[:49]
             + "_校对_"
             + datetime.now().strftime("%m%d_%H%M%S")
         )
-        name, ok = QInputDialog.getText(
-            self, "另存校对版", "新试次名称。将复制录像和二维数据，原试次保留。", text=default
-        )
+        name, ok = text_input(self, "另存校对版，保留原项目", "新项目名称", text=default)
         if not ok:
             return
         try:
+            folder = self.session.project.relative_to(paths.PROJECTS_DIR).parent
+            name = (folder / paths.project_leaf(name)).as_posix()
             fresh(name)
         except (ValueError, FileExistsError) as exc:
             _warn(self, exc)

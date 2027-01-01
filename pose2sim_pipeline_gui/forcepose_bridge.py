@@ -82,7 +82,11 @@ def find_pose_directory(trial: Path, camera: Path) -> Path | None:
 
 def result_root(trial: Path, camera: str) -> Path:
     relative = trial.resolve().relative_to(PROJECTS_DIR.resolve())
-    return OUTPUTS_DIR / relative.parts[0] / "forcepose" / Path(*relative.parts[1:]) / Path(camera).stem
+    # Only remaining components inside a project are batch-trial names.
+    depth = 1
+    while depth < len(relative.parts) and (PROJECTS_DIR.joinpath(*relative.parts[:depth]) / ".motionlab-folder").is_file():
+        depth += 1
+    return OUTPUTS_DIR.joinpath(*relative.parts[:depth]) / "forcepose" / Path(*relative.parts[depth:]) / Path(camera).stem
 
 
 def save_settings(trial: Path, settings: ForcePoseSettings) -> None:

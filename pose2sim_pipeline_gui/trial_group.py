@@ -42,6 +42,8 @@ class Member:
     # inventory intact. Bind the original by its existing filesystem ID.
     legacy_source: str = ""
     legacy_trial_id: str = ""
+    parent_id: str = ""
+    legacy_layout: bool = False
 
 
 def _plan(layout):
@@ -102,7 +104,8 @@ def _load(directory):
                 or type(member.revision) is not int or member.revision < 0
                 or (member.expired_calibration is not None and not isinstance(member.expired_calibration, str))
                 or (member.legacy_source and not re.fullmatch("[a-f0-9]{32}", member.legacy_trial_id))
-                or not member.title.strip()):
+                or (member.parent_id and not re.fullmatch("[a-f0-9]{32}", member.parent_id))
+                or type(member.legacy_layout) is not bool or not member.title.strip()):
             raise ValueError
         if member.layout is not None:
             _plan(member.layout)
@@ -129,12 +132,18 @@ def _key(directory):
     return f"{stat.st_dev}:{stat.st_ino}"
 
 
-def _index(parent):
+def _index(parent, *, keys=None):
     """Ignore malformed unrelated projects, but keep them visible as roots."""
     entries = {}
     legacy = {}
-    for file in parent.glob(f"*/{MEMBER.as_posix()}"):
-        directory = file.parents[1]
+    local = parent.is_relative_to(paths.PROJECTS_DIR)
+    if local:
+        from .project_folders import projects
+        candidates = [paths.PROJECTS_DIR / key for key in (projects() if keys is None else keys)]
+    else:
+        # External imports may only discover sibling metadata.
+        candidates = [p.parents[1] for p in parent.glob(f"*/{MEMBER.as_posix()}")]
+    for directory in candidates:
         if directory.name.startswith(".") or directory.resolve() != directory:
             continue
         try:
@@ -145,8 +154,8 @@ def _index(parent):
             entries[directory] = data
             if data.legacy_source:
                 legacy[data.legacy_source] = data
-    if legacy and parent == paths.PROJECTS_DIR:
-        for directory in parent.iterdir():
+    if legacy and local:
+        for directory in candidates:
             if directory in entries or not directory.is_dir() or directory.resolve() != directory:
                 continue
             source = legacy.get(_key(directory))
@@ -170,7 +179,7 @@ def _group(directory):
 
 
 def list_group(w: ProjectWorkspace) -> list[ProjectWorkspace]:
-    return [ProjectWorkspace(p.name) for p, _ in _group(w.project_dir)]
+    return [ProjectWorkspace(p.relative_to(paths.PROJECTS_DIR).as_posix()) for p, _ in _group(w.project_dir)]
 
 
 def root(w: ProjectWorkspace) -> ProjectWorkspace:
@@ -233,8 +242,8 @@ def save_layout(w: ProjectWorkspace, data: dict, *, moved: bool = False) -> None
         trial = w.project_dir
         sheet = recordings.read_sheet(trial)
         changed = sheet.plan != plan or not sheet.trial_id
-        if (changed or moved) and recordings.protected(w, sheet):
-            raise ValueError("该试次已有原片或结果，请先另存修正版。")
+        if moved and recordings.protected(w, sheet):
+            raise ValueError("本项目已有拍摄资料。重新拍摄请在项目列表中选择「基于此项目新建」。")
         expired = current.expired_calibration
         if moved:
             # Changing which of several old files is newest must not clear the warning.
@@ -243,6 +252,11 @@ def save_layout(w: ProjectWorkspace, data: dict, *, moved: bool = False) -> None
                            if p.is_file() and p.resolve() == p)
             expired = ",".join(sorted(invalid))
         member = replace(current, layout=data, expired_calibration=expired)
+        if not sheet.trial_id and recordings.protected(w, sheet):
+            # Legacy channels have no verified file-to-slot map. Never recreate
+            # normalized media or assign by the order of the old filenames.
+            _store(trial, replace(member, legacy_layout=True))
+            return
         if not changed:
             _store(trial, member)
             return
@@ -250,6 +264,8 @@ def save_layout(w: ProjectWorkspace, data: dict, *, moved: bool = False) -> None
         result = recordings.assess(final)
         if result.conflicts:
             raise ValueError("\n".join(result.conflicts))
+        if recordings.protected(w, sheet) and recordings.assess(sheet).ready != result.ready:
+            raise ValueError("修改后会改变已有分析的录像输入。请先在视频页核对原片对应关系。")
         _publish_layout(w, sheet, final, member)
 
 
@@ -293,7 +309,7 @@ def _publish_layout(w, old, new, member):
 def _available(prefix, suffix, reserved=()):
     for n in range(10000):
         tail = suffix + (f"_{n}" if n else "")
-        name = prefix[:80 - len(tail)] + tail
+        name = Path(prefix).with_name(Path(prefix).name[:80 - len(tail)] + tail).as_posix()
         if name in reserved:
             continue
         try:
@@ -342,7 +358,8 @@ def create_member(w: ProjectWorkspace, reuse: bool = False, *, layout=None,
         plan = _plan(layout) if layout is not None else sheet.plan
         group = _group(w.project_dir)
         number = max(m.number for _, m in group) + 1
-        name = _available(group[0][0].name, f"_试次{number:02d}")
+        prefix = group[0][0].relative_to(paths.PROJECTS_DIR).as_posix()
+        name = _available(prefix, f"_试次{number:02d}")
         member = Member(current.group_id, uuid4().hex, number, f"试次 {number:02d}", layout=layout,
                         **_legacy_ref(w.project_dir, current))
         excluded = set()
@@ -367,6 +384,53 @@ def create_member(w: ProjectWorkspace, reuse: bool = False, *, layout=None,
         return lab_projects.new_trial(w, name, reuse, prepare=prepare)
 
 
+def derived_name(w):
+    """Increment the leaf only. A classification never implies common settings."""
+    parent = Path(w.name).parent
+    leaf = Path(w.name).name
+    match = re.search(r"(\d+)$", leaf)
+    start = int(match[0]) + 1 if match else 2
+    prefix = leaf[:match.start()] if match else leaf + " "
+    for i in range(start, start + 10000):
+        tail = f"{i:02d}"
+        key = (parent / (prefix[:80-len(tail)] + tail)).as_posix()
+        try:
+            lab_projects.fresh(key)
+            return key
+        except FileExistsError:
+            continue
+    raise ValueError("请填写新项目的名称。")
+
+
+def derive(w, name, *, reuse=False, expected_calibration=None):
+    """Explicit project lineage, independent of the user's directory hierarchy."""
+    from .analysis_run import _exclusive
+
+    with _exclusive(w):
+        current = _identified(w)
+        sheet = recordings.read_sheet(w.project_dir)
+        if reuse:
+            if current.calibration_changed or calibration_fingerprint(w.project_dir) != expected_calibration:
+                raise ValueError("校准已变更，请重新核对。")
+            _check_calibration(w.project_dir, sheet.plan)
+        excluded = set(sheet.excluded) | recordings._identities(sheet)
+        if not sheet.trial_id:
+            excluded.update(recordings._digest(p) for p in
+                            {*(r.path for r in sheet.recordings), *lab_projects.videos(w.project_dir)})
+        member = Member(uuid4().hex, uuid4().hex, title=Path(name).name, layout=current.layout,
+                        parent_id=current.trial_id, inherited_calibration=expected_calibration if reuse else "")
+
+        def prepare(directory):
+            if reuse and calibration_fingerprint(directory) != expected_calibration:
+                raise ValueError("校准内容已改变，请重新核对。")
+            _store(directory, member)
+            recordings._write(directory, recordings.TrialSheet(
+                plan=sheet.plan, trial_id=member.trial_id, excluded=tuple(sorted(excluded))))
+
+        with publishing_member(w.project_dir, current):
+            return lab_projects.new_trial(w, name, reuse, prepare=prepare)
+
+
 def _legacy_ref(directory, member):
     if not (directory / MEMBER).exists():
         return dict(legacy_source=_key(directory), legacy_trial_id=member.trial_id)
@@ -388,7 +452,7 @@ def register_revision(trial, folder, current, sheet):
 
 def _copy_tree(source, destination, *, outputs=False):
     def reject_links(directory, names):
-        ignored = set()
+        ignored = {".motionlab-hidden"}
         if outputs and Path(directory) == source:
             # User files or build directories can coexist with desktop output.
             ignored = set(names).difference(RESULT_DIRECTORIES, ROOT_RESULT_FILES,
@@ -406,13 +470,17 @@ def _copy_tree(source, destination, *, outputs=False):
     shutil.copytree(source, destination, ignore=reject_links)
 
 
-def copy_group(target, source):
+def copy_group(target, source, *, single=False):
     """Clone all present members together, keeping take IDs but not workspace membership."""
-    if source.parent != paths.PROJECTS_DIR and not (source / MEMBER).exists():
+    if not source.is_relative_to(paths.PROJECTS_DIR) and not (source / MEMBER).exists():
         return False
     group = _group(source)
+    if single:
+        group = [(source, _identified(ProjectWorkspace(source.relative_to(paths.PROJECTS_DIR).as_posix())))]
     if not group[0][1].group_id:
         return False
+    if len({folder.name for folder, _ in group}) != len(group):
+        raise ValueError("关联项目存在同名目录，请分别导入或先重命名。")
     destinations = {group[0][0].name: target}
     for folder, member in group[1:]:
         suffix = f"_试次{member.number:02d}"
@@ -443,8 +511,10 @@ def copy_group(target, source):
                     recordings._write(staged, replace(sheet, revision_of=destinations[sheet.revision_of].name))
             pending.append((staged, w.project_dir))
             # An external folder name alone never authorizes reading ../outputs.
-            outputs = paths.OUTPUTS_DIR / folder.name
-            if folder.parent == paths.PROJECTS_DIR and outputs.is_dir():
+            if not folder.is_relative_to(paths.PROJECTS_DIR):
+                continue
+            outputs = paths.OUTPUTS_DIR / folder.relative_to(paths.PROJECTS_DIR)
+            if outputs.is_dir():
                 reports = Path(temp) / f"outputs{index}"
                 _copy_tree(outputs, reports, outputs=True)
                 pending.append((reports, w.output_dir))
