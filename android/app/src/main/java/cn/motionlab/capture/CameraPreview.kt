@@ -13,9 +13,9 @@ import java.util.concurrent.Executors
 internal class CameraPreview(
     val size: Size,
     private val handler: Handler,
-    private val rotation: () -> Int,
+    private val transform: () -> FocusFrame,
     private val wanted: () -> Boolean,
-    private val onPreview: (Bitmap, ByteArray, Int, Int) -> Unit
+    private val onPreview: (Bitmap, ByteArray, Int, Int, FocusFrame) -> Unit
 ) : AutoCloseable {
     private val pixels = PreviewPixels(size.width, size.height)
     private val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
@@ -51,9 +51,10 @@ internal class CameraPreview(
     private fun publish() {
         try {
             if (retired) return
-            val bitmap = pixels.snapshot(rotation())
+            val frame = transform()
+            val bitmap = pixels.snapshot(frame.rotation)
             if (retired) bitmap.recycle()
-            else onPreview(bitmap, pixels.nv21, size.width, size.height)
+            else onPreview(bitmap, pixels.nv21, size.width, size.height, frame)
         } catch (_: Exception) {
             // A retired preview consumer must never terminate a recording.
         } finally {

@@ -78,8 +78,23 @@ def recommend(phones):
 
 
 def config(cap):
-    return {**{k: cap[k] for k in KEYS}, "lockFocus": False, "lockExposure": False,
+    return {**{k: cap[k] for k in KEYS},
+            "lockFocus": cap.get("lockFocus") is True, "lockExposure": cap.get("lockExposure") is True,
             "stabilize": False, "audio": False}
+
+
+def camera_busy(status):
+    if status.get("cameraOpening") is True:
+        return "相机正在打开，请稍候"
+    if status.get("paused") is True:
+        if status.get("previewFailed") is True:
+            return "取景失败，请检查相机后点「••• → 恢复相机」"
+        return "相机已暂停，请点「••• → 恢复相机」"
+    return ""
+
+
+def seeking(status):
+    return status.get("focusState") == "seeking" or status.get("config", {}).get("focusState") == "seeking"
 
 
 @dataclass
@@ -164,6 +179,8 @@ class Coordinator:
             p = self.phone(d)
             if not p.online or p.status.get("state") not in ("idle", "saved", "error", "ready"):
                 raise ValueError(f"{sheet.plan[n-1]}尚未连接或正在使用，请检查手机。")
+            if problem := camera_busy(p.status):
+                raise ValueError(f"{sheet.plan[n-1]}　{problem}")
             if not any(all(c[k] == configs[d].get(k) for k in KEYS) for c in profiles(p.status)):
                 raise ValueError(f"{sheet.plan[n-1]}不支持所选参数，请重新选择。")
         self.active = dict(id=uuid4().hex, project=w.name, key=trial_key(w), plan=list(sheet.plan),
@@ -175,16 +192,52 @@ class Coordinator:
             self.phone(d).note = ""
             self.link.send(d, type="prepare", capture=self.active["id"], config=configs[d])
 
-    def ready(self, d):
+    def can_resume(self, d):
         p = self.phone(d)
-        return (p.online and p.status.get("state") == "ready"
-                and p.status.get("capture") == self.active.get("id")
-                and all(p.status.get("config", {}).get(k) == self.active["configs"][d][k] for k in KEYS))
+        return (not self.active and p.online and p.status.get("paused") is True
+                and p.status.get("cameraOpening") is not True and p.status.get("state") in ("idle", "saved", "error"))
+
+    def resume_camera(self, d):
+        if not self.can_resume(d):
+            return
+        self.link.images.pop(d, None)
+        self.link.send(d, type="resumeCamera")
+
+    def readiness_issue(self, d):
+        p = self.phone(d)
+        status = p.status
+        if not p.online:
+            return "手机离线，请检查连接"
+        if status.get("paused") is True:
+            return "相机已暂停，请取消准备后恢复相机"
+        if status.get("cameraOpening") is True:
+            return "相机正在打开，请稍候"
+        if d not in self.active.get("cameras", {}) or status.get("capture") != self.active["id"]:
+            return "等待手机确认本次准备"
+        if seeking(status):
+            return "正在对焦，请保持手机稳定。若未合焦，请在手机上重新点按"
+        if status.get("state") != "ready":
+            return "等待手机就绪"
+        actual = status.get("config", {})
+        requested = self.active["configs"][d]
+        if not all(actual.get(k) == requested[k] for k in KEYS):
+            return "参数不符，请取消准备并重新选择"
+        missing = [title for k, title in (("lockFocus", "对焦"), ("lockExposure", "曝光"))
+                   if requested.get(k) and actual.get(k) is not True]
+        if missing:
+            return "未确认锁定" + "和".join(missing) + "，请取消准备后重试或调整录像参数"
+        return ""
+
+    def ready(self, d):
+        return not self.readiness_issue(d)
 
     def start(self, w):
         a = self.active
-        if not a or self.started or not self.current(w) or not all(self.ready(d) for d in a["cameras"]):
+        if not a or self.started or not self.current(w):
             raise ValueError("请先确认每台手机已按所选参数准备完毕。")
+        for d, n in a["cameras"].items():
+            if problem := self.readiness_issue(d):
+                raise ValueError(f"{a['plan'][n-1]}　{problem}")
         sheet = self._check_target(w, a["cameras"])
         if list(sheet.plan) != a["plan"]:
             raise ValueError("机位已变更，请重新准备。")
@@ -262,6 +315,8 @@ class Coordinator:
         if not isinstance(state, str) or state not in STATES or not isinstance(msg.get("config", {}), dict):
             return
         previous = p.status
+        if camera_busy(msg) or camera_busy(previous):
+            self.link.images.pop(d, None)
         if "caps" not in msg and "caps" in previous:
             msg["caps"] = previous["caps"]
         p.status = msg
@@ -321,9 +376,11 @@ class Coordinator:
             elif kind == "received":
                 p.note = ""
                 self.changed += 1
-        for p in self.phones.values():
+        for d, p in self.phones.items():
             if p.online and time.monotonic() - p.last > 4:
                 p.online = False
+            if not p.online or camera_busy(p.status):
+                self.link.images.pop(d, None)
 
     def shutdown(self):
         if self.active and not self.started:

@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="200" android:viewportHeight="200">
+    <!-- Center the 128-unit Windows mark within Android's 66dp circular safe zone. -->
+    <group android:translateX="36" android:translateY="36">
+        <path android:fillColor="@color/motionlab_stride" android:pathData="@string/motionlab_stride_path" />
+        <path android:fillColor="@color/motionlab_body" android:pathData="@string/motionlab_body_path" />
+        <path android:fillColor="@color/motionlab_head" android:pathData="@string/motionlab_head_path" />
+    </group>
+</vector>

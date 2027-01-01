@@ -1,8 +1,10 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="48dp" android:height="48dp"
-    android:viewportWidth="48" android:viewportHeight="48">
-    <path android:fillColor="#252522" android:pathData="M10,2 H38 Q46,2 46,10 V38 Q46,46 38,46 H10 Q2,46 2,38 V10 Q2,2 10,2"/>
-    <path android:fillColor="#FFFFFF" android:pathData="M24,10 A14,14 0,1 1,23.999,10 Z"/>
-    <path android:fillColor="#252522" android:pathData="M24,14 A10,10 0,1 1,23.999,14 Z"/>
-    <path android:fillColor="#FFFFFF" android:pathData="M24,18 A6,6 0,1 1,23.999,18 Z"/>
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="112" android:viewportHeight="112">
+    <!-- Transparent notification mask. Android applies the status bar tint. -->
+    <group android:translateX="-8" android:translateY="-2">
+        <path android:fillColor="#FFFFFF" android:pathData="@string/motionlab_stride_path" />
+        <path android:fillColor="#FFFFFF" android:pathData="@string/motionlab_body_path" />
+        <path android:fillColor="#FFFFFF" android:pathData="@string/motionlab_head_path" />
+    </group>
 </vector>

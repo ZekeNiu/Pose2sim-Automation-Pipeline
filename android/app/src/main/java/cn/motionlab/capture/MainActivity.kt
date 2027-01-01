@@ -51,7 +51,16 @@ class MainActivity : Activity(), ServiceConnection {
                 else -> library()
             }
         }
-        phone.image.setOnClickListener { brightness() }
+        phone.image.onPoint = { view, x, y, lock -> service?.focus(view, x, y, lock) }
+        phone.autoFocus.setOnClickListener { phone.image.current?.let { service?.autoFocus(it) } }
+        phone.onCameraAction = { action ->
+            when (action) {
+                "pause" -> service?.pauseCamera()
+                "resume" -> service?.resumeCamera()
+                "hide" -> service?.hideLocal(true)
+                "show" -> service?.hideLocal(false)
+            }
+        }
         phone.menu.setOnClickListener { menu() }
         setContentView(phone)
         // PhoneWindow.getInsetsController() needs the decor installed by setContentView.
@@ -100,7 +109,8 @@ class MainActivity : Activity(), ServiceConnection {
         if (s.state in filming && overlay?.isShowing == true) overlay?.dismiss()
         phone.display(PhoneStatus("${Build.MODEL} · ${s.library.device.take(4).uppercase()}",
             s.status, s.note, s.transfer, filesDir.usableSpace, s.active, s.scan, s.paired,
-            SystemClock.elapsedRealtime() < identifyUntil, window.attributes.screenBrightness == 0.15f))
+            SystemClock.elapsedRealtime() < identifyUntil, window.attributes.screenBrightness == 0.15f,
+            s.paused, s.hidden, s.cameraOpening, s.focusState, s.resumedPreview, s.previewFailed))
     }
 
     private fun launch(scan: Boolean) {
@@ -128,7 +138,7 @@ class MainActivity : Activity(), ServiceConnection {
         val s = (binder as CaptureService.LocalBinder).service
         service = s
         s.refresh = ::render
-        if (visible) s.frame = phone.image::setImageBitmap
+        if (visible) s.frame = phone.image::showFrame
         s.identify = {
             identifyUntil = SystemClock.elapsedRealtime() + 3_000
             render()
@@ -144,7 +154,7 @@ class MainActivity : Activity(), ServiceConnection {
     override fun onStart() {
         super.onStart()
         visible = true
-        service?.frame = phone.image::setImageBitmap
+        service?.frame = phone.image::showFrame
     }
 
     override fun onStop() {

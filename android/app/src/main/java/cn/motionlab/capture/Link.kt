@@ -187,6 +187,7 @@ internal class Link(private val context: Context,
 
     fun changed() { update = true }
     val wantsPreview get() = running && enabled && current != null
+    fun clearPreview() { preview.set(null) }
     fun frame(data: ByteArray) { if (enabled && data.size < 250_000) preview.set(data) }
 
     override fun close() {

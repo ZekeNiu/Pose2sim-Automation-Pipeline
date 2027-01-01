@@ -9,6 +9,8 @@ from pathlib import Path
 from statistics import median
 from tempfile import NamedTemporaryFile
 
+from .capture_optics import observe_settings, setting_changes
+
 
 def _records(file):
     with file.open("rb") as stream:
@@ -120,6 +122,8 @@ def check_phone(folder: Path, capture: str, device: str) -> tuple[dict, dict]:
     samples = array("q")
     sensors = 0
     edges = [meta.get("firstNs"), meta.get("lastNs")]
+    timed = all(type(t) is int and t > 0 for t in edges) and edges[0] <= edges[1]
+    ranges = {}
     seen = [0, 0]
     first_encoder = last_encoder = None
     for row in _records(folder / "frames.jsonl"):
@@ -132,6 +136,9 @@ def check_phone(folder: Path, capture: str, device: str) -> tuple[dict, dict]:
             samples.append(row["pts_us"])
         elif row.get("kind") == "sensor":
             sensors += 1
+            t = row.get("sensor_ns")
+            if timed and type(t) is int and edges[0] <= t <= edges[1]:
+                observe_settings(ranges, row)
             for i, edge in enumerate(edges):
                 seen[i] += row.get("sensor_ns") == edge
     timeline = folder / "raw_pts.jsonl"
@@ -151,6 +158,10 @@ def check_phone(folder: Path, capture: str, device: str) -> tuple[dict, dict]:
         for edge, us, n in zip(edges, (first_encoder, last_encoder), seen))
     if meta.get("timeSource") == "sensor_realtime" and not linked:
         warnings.append("首末帧与传感器时间的对应依据不足，无法估计跨机时差。")
+    if linked:
+        report["sensor_ranges"] = ranges
+        if change := setting_changes(ranges):
+            warnings.append(change)
     if report["gap_count"]:
         warnings.append(f"{report['gap_count']} 处帧间隔超过中位数的 1.5 倍，最长 "
                         f"{report['max_interval_ms']:.1f} ms。变帧率也可能出现长间隔。")

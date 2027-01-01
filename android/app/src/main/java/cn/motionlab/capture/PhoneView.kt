@@ -23,7 +23,13 @@ internal data class PhoneStatus(
     val scanning: Boolean,
     val connected: Boolean,
     val identifying: Boolean,
-    val dimmed: Boolean
+    val dimmed: Boolean,
+    val paused: Boolean = false,
+    val hidden: Boolean = false,
+    val opening: Boolean = false,
+    val focus: FocusState? = null,
+    val resumedPreview: Boolean = false,
+    val previewFailed: Boolean = false
 )
 
 /** The preview and scrollable details share the space above a fixed primary action. */
@@ -66,9 +72,18 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         background = RippleDrawable(ColorStateList.valueOf(0x18000000), null, shape(ink, 12))
     }
     internal val main = button("", true)
-    internal val image = ImageView(context).apply {
-        scaleType = ImageView.ScaleType.FIT_CENTER
-        contentDescription = "手机取景画面，轻点调节屏幕亮度"
+    internal val image = FocusImage(context)
+    private fun overlayButton() = button("", true).apply {
+        textSize = 14f
+        background = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), shape(0xC421211F.toInt(), 11), null)
+        visibility = GONE
+    }
+    internal val cameraAction = overlayButton()
+    internal val autoFocus = overlayButton()
+    internal var onCameraAction: ((String) -> Unit)? = null
+    private val cover = label(16, Color.WHITE, 550).apply {
+        gravity = Gravity.CENTER
+        setPadding(dp(18), dp(16), dp(18), dp(16))
     }
     private val name = label(14, muted)
     private val preview = FrameLayout(context)
@@ -104,6 +119,13 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
             clipToOutline = true
             addView(image, FrameLayout.LayoutParams(-1, -1))
             addView(framing, FrameLayout.LayoutParams(-1, -1))
+            addView(cover, FrameLayout.LayoutParams(-1, -1))
+            for ((control, side) in listOf(cameraAction to Gravity.END, autoFocus to Gravity.START)) {
+                addView(control, FrameLayout.LayoutParams(-2, dp(48), Gravity.TOP or side).apply {
+                    setMargins(dp(10), dp(10), dp(10), dp(10))
+                })
+            }
+            cameraAction.setOnClickListener { (cameraAction.tag as? String)?.let { onCameraAction?.invoke(it) } }
             addView(previewText.apply {
                 background = shape(0xAC161614.toInt(), 8)
                 setPadding(dp(10), dp(6), dp(10), dp(6))
@@ -184,7 +206,7 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
             "${config.getInt("width")} × ${config.optInt("height")}   ·   ${config.optInt("fps")} 帧/秒" +
                 (if (config.optBoolean("audio")) "   ·   录音" else "") else ""
         val free = "可用空间 %.1f GB".format(ui.freeBytes / 1e9)
-        val changed = "$state / $lost / ${ui.active} / ${ui.scanning} / ${ui.identifying}"
+        val changed = "$state / $lost / ${ui.active} / ${ui.scanning} / ${ui.identifying} / ${ui.paused}"
         name.show(ui.identity)
         val adjust = if (ui.dimmed) "恢复" else "调暗"
         menu.show(if (running) adjust else "•••")
@@ -192,16 +214,41 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         menu.textSize = if (running) 13f else 16f
         menu.setPadding(dp(4), 0, dp(4), 0)
         val noPreview = (state == "ready" || running) && config?.optInt("previewWidth", -1) == 0
-        if (!ui.active || noPreview || state == "error") image.setImageDrawable(null)
+        val inUse = running || state == "preparing" || state == "ready"
+        val failedTake = state == "error" && ui.resumedPreview
+        val showing = ui.active && !noPreview && (state != "error" || failedTake) && !ui.paused && !ui.hidden
+        if (!showing) image.clearFrame()
+        val editable = showing && !ui.opening && !ui.scanning && !running && state != "preparing"
+        val focus = ui.focus?.takeIf { editable }
+        image.controls(focus, editable)
+        autoFocus.show(if (focus?.canAuto == true) "恢复自动" else "")
+        val action = when {
+            !ui.active || ui.scanning || noPreview -> null
+            inUse -> if (ui.hidden) "show" to "显示画面" else "hide" to "隐藏画面"
+            ui.paused -> "resume" to "恢复相机"
+            else -> "pause" to "暂停相机"
+        }
+        cameraAction.tag = action?.first
+        cameraAction.show(action?.second.orEmpty())
+        cover.show(when {
+            ui.previewFailed -> "取景失败，请检查相机后恢复"
+            ui.paused -> "相机已暂停"
+            ui.hidden -> if (running) "本机画面已隐藏" else "已隐藏取景画面"
+            ui.opening -> "正在打开相机…"
+            else -> ""
+        })
         framing.visibility = if (ui.scanning) VISIBLE else GONE
         previewText.show(when {
             ui.identifying -> ui.identity
-            state == "error" -> "取景已停止"
+            ui.paused || ui.opening -> ""
+            state == "error" && !failedTake -> "取景已停止"
             ui.scanning -> ""
             !ui.active -> "相机已关闭"
             noPreview -> "当前规格无实时预览"
             running && !ui.connected -> "连接中断  ·  本机录像"
             state == "recording" -> "已写入 ${data.optLong("frames")} 帧"
+            ui.hidden -> ""
+            focus != null && focus.state != "auto" -> focus.message
             state == "idle" && ui.connected -> "取景中  ·  尚未录像"
             state == "idle" -> "等待电脑连接"
             spec.isNotEmpty() && state != "saved" -> spec
@@ -209,6 +256,7 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         })
         val titleText = when {
             ui.identifying -> ui.identity
+            failedTake -> "上次采集异常"
             state == "error" -> "采集异常"
             ui.scanning -> "扫码连接电脑"
             !ui.active -> "尚未连接"
@@ -238,21 +286,28 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
             ui.scanning -> "在同一网络的电脑上点「现场采集 → 添加手机」。将配对码放在框中央，太小时请靠近。"
             !ui.active -> if (ui.connection == "尚未连接") "连接电脑后即可扫码配对。" else ui.connection
             lost -> ui.connection
+            ui.paused -> "保持连接，可在本机或电脑的机位菜单中恢复相机。"
+            state == "ready" && focus?.state == "seeking" -> "正在对焦，请稍候。"
             state == "ready" -> "等待电脑开始录像，请保持取景稳定。"
             state == "saved" -> ui.transfer.ifBlank { "正在核对原片，手机副本将保留。" }
             state == "recording" -> spec
             state == "starting" -> "正在等待第一帧写入。"
             state == "stopping" -> "请保持应用在前台。"
             state == "preparing" -> "正在试录并核实录像参数。"
-            else -> "在电脑分配机位，点机位旁的「••• → 录像参数」设置帧率和分辨率。"
+            else -> "在电脑分配机位，点「••• → 录像参数」设置帧率。"
         })
         detail.setTextColor(if (lost || state == "error") ochre else ink)
         indicator.show(when {
             state != "error" && issue.isNotBlank() -> issue
             state == "error" && ui.connected -> "请在电脑上调整后重新准备。"
             state == "recording" && lost -> "可在手机上结束录像，重连后回传原片。"
+            state == "recording" && ui.hidden -> "仍在本机录像，电脑预览不受影响。"
             state == "recording" -> "请保持应用在前台，断网时仍可手动停录。"
+            ui.paused && ui.transfer.isNotBlank() -> ui.transfer
             ui.active && !compact && !lost && state != "saved" && ui.transfer.isNotBlank() -> ui.transfer
+            state == "ready" && config?.optBoolean("lockFocus") == true && config.optBoolean("lockExposure") ->
+                "已锁定对焦和曝光"
+            state == "idle" && focus?.canTap == true -> "轻点画面对焦，长按锁定。"
             else -> ""
         })
         indicator.setTextColor(if (issue.isNotBlank()) ochre else muted)

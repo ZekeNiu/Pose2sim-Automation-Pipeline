@@ -13,7 +13,8 @@ from PySide6.QtNetwork import QNetworkInterface
 from PySide6.QtWidgets import QWidget, QGridLayout, QVBoxLayout, QSizePolicy, QFileDialog, QMenu, QPlainTextEdit, QProgressBar
 
 from . import trial_group as group
-from .capture_control import Coordinator, KEYS, profiles, config, recommend
+from .capture_control import Coordinator, KEYS, profiles, config, recommend, camera_busy, seeking
+from .capture_optics import lock_warning, optics_lines
 from .capture_store import CaptureStore
 from .capture_timing import Target, timing_report, visual_check
 from .lab_ui import btn, box, check, choice, combo, confirm, icon, label, line, note, prompt, scroll
@@ -106,21 +107,33 @@ def mode_text(c):
     return f"{c.get('width','?')} × {c.get('height','?')}  ·  {c.get('fps','?')} 帧/秒"
 
 
-def parameters(c):
+def parameters(c, *, detailed=False):
     if not c:
         return "尚未收到参数"
-    lines = [mode_text(c), f"{c.get('name', '镜头')}　{c.get('lens', '未知')}"]
-    for k, title, unit in (("physicalLens", "物理镜头", ""), ("focalLength", "焦距", " mm"),
-                           ("iso", "ISO", ""), ("rotation", "旋转", "°")):
+    lines = [mode_text(c)]
+    optics = optics_lines(c) if detailed else []
+    if optics:
+        lines.extend(optics)
+    else:
+        lines.append(f"{c.get('name', '镜头')}　{c.get('lens', '未知')}")
+        if c.get("physicalLens") is not None:
+            lines.append(f"物理镜头　{c['physicalLens']}")
+        if c.get("focalLength") is not None:
+            lines.append(f"焦距　{c['focalLength']} mm")
+    for k, title, unit in (("iso", "ISO", ""), ("rotation", "旋转", "°")):
         if c.get(k) is not None:
             lines.append(f"{title}　{c[k]}{unit}")
     if isinstance(c.get("exposureNs"), (int, float)):
         lines.append(f"曝光时间　{c['exposureNs']/1e6:.2f} ms")
     if isinstance(c.get("measuredFps"), (float, int)) and c["measuredFps"] > 0:
         lines.append(f"测得帧率　{c['measuredFps']:.2f} 帧/秒")
-    flags = [name for k, name in (("lockFocus", "锁定对焦"), ("lockExposure", "锁定曝光"),
-                                   ("stabilize", "电子防抖"), ("audio", "录音")) if c.get(k)]
-    lines.append("已启用　" + "、".join(flags) if flags else "未启用锁定、电子防抖或录音")
+    focus_label = "已对焦" if c.get("focusState") == "focused" else "锁定对焦"
+    flags = [name for k, name in (("lockFocus", focus_label), ("lockExposure", "锁定曝光"),
+                                   ("stabilize", "电子防抖"), ("audio", "录音")) if c.get(k) is True]
+    if flags:
+        lines.append("、".join(flags))
+    if warning := lock_warning(c):
+        lines.append(warning)
     if c.get("sensorTimeSource"):
         lines.append("传感器与手机时钟可比较" if c["sensorTimeSource"] == "realtime" else "传感器时钟来源未知")
     return "\n".join(lines)
@@ -253,6 +266,8 @@ class Tile(QWidget):
                 menu.addAction("查看录像参数", lambda: p.parameters(d))
             else:
                 menu.addAction("录像参数", lambda: p.settings(d))
+                if p.control.can_resume(d):
+                    menu.addAction("恢复相机", lambda: p.run(lambda: p.control.resume_camera(d)))
             menu.addAction("识别手机", lambda: p.control.link.send(d, type="identify"))
             menu.addAction("断开连接", lambda: p.control.link.send(d, type="disconnect")).setEnabled(not p.control.active)
             menu.addAction("取消配对", lambda: p.run(lambda: p.forget(d))).setEnabled(not p.control.active)
@@ -292,7 +307,8 @@ class Tile(QWidget):
         status = phone.status if online else {}
         match = active and status.get("capture") == active["id"]
         state = status.get("state") if match else ""
-        image = ctl.link.images.get(d) if online and ctl.preview else None
+        blocked = camera_busy(status)
+        image = ctl.link.images.get(d) if online and ctl.preview and not blocked else None
         if image and time.monotonic() - image[0] > 2:
             image = None
         caption = "未分配手机" if not d else "手机离线" if not online else "等待预览画面" if ctl.preview else "预览已关闭"
@@ -304,7 +320,10 @@ class Tile(QWidget):
                     and not p.host.video.editor and not p.host.busy):
                 source = next((t for t in p.host.video.tiles if t.camera == self.slot and t.recording
                                and t.recording.digest == row["files"][0]["sha256"]), None)
+        elif blocked:
+            caption = "正在打开相机" if status.get("cameraOpening") is True else "相机已暂停"
         elif match and status.get("config", {}).get("previewGeometry") == "none":
+            image = None
             caption = "当前规格无预览"
         self.image.show_preview(image, caption, source)
         self.progress.setVisible(bool(row and row["state"] == "receiving"))
@@ -335,9 +354,14 @@ class Tile(QWidget):
             text = event.get("message") or ("已在手机保存，等待回传" if event.get("kind") == "saved" else "待核对手机原片")
         elif not online:
             text = "离线，请在同一局域网打开采集端"
+        elif blocked and not (active and active["started"]):
+            text = ctl.readiness_issue(d) if active else blocked
+        elif active and not active["started"] and (state == "ready" or (state == "preparing" and seeking(status))):
+            text = ctl.readiness_issue(d) or "已就绪"
+            if text == "已就绪" and status.get("message"):
+                text += "　" + str(status["message"])
         elif active:
-            text = {"ready": "已就绪" if ctl.ready(d) else "参数不符，请取消准备并重新选择",
-                    "recording": "正在录像", "saved": "手机已保存", "error": "录制异常",
+            text = {"recording": "正在录像", "saved": "手机已保存", "error": "录制异常",
                     "starting": "正在开录", "stopping": "正在保存原片"}.get(state, "正在准备")
             if active["started"] and state == "ready":
                 text = "尚未开录，请检查手机"
@@ -351,23 +375,23 @@ class Tile(QWidget):
             text = f"在线　电量 {status.get('battery','—')}%"
             if isinstance(status.get("free"), int):
                 text += f"　可用 {status['free']/1e9:.1f} GB"
-        warning = any(x in text for x in ("提前", "异常", "中断", "确认", "不符", "尚未", "失败", "未能"))
+        warning = any(x in text for x in ("提前", "异常", "中断", "确认", "不符", "尚未", "失败", "未能", "暂停"))
         style = "color:#944b1f" if warning else "color:#20654a;font-weight:600" if text.startswith(("已就绪", "原片已校验")) else ""
         if style != self.status.styleSheet():
             self.status.setStyleSheet(style)
         self.status.setText(text)
-        cfg = status.get("config") if match else p.configs.get(d)
-        if row and row["meta"]:
-            cfg = row["meta"].get("config")
+        actual = (row or {}).get("meta", {}).get("config") or (status.get("config") if match else None)
+        cfg = actual or p.configs.get(d)
         desc = mode_text(cfg)
         rate = row["media"].get("fps") if row else None
         if isinstance(rate, (float, int)):
             desc = f"{row['media']['width']} × {row['media']['height']}  ·  实录 {rate:.2f} 帧/秒"
         elif cfg and isinstance(cfg.get("measuredFps"), (float, int)) and cfg["measuredFps"] > 0:
             desc += f"　当前 {cfg['measuredFps']:.1f}"
-        elif desc and not match:
+        elif desc and not actual:
             desc = "请求  " + desc
-        self.mode.setToolTip(parameters(cfg) + ("\n在「••• → 录像参数」调整镜头、分辨率和帧率。" if d and not locked else ""))
+        self.mode.setToolTip((parameters(actual) if actual else desc) +
+                             ("\n在「••• → 录像参数」调整镜头、分辨率和帧率。" if d and not locked else ""))
         self.mode.setText(desc)
         self.mode.setVisible(bool(desc))
 
@@ -615,15 +639,25 @@ class CapturePage(QWidget):
         picker.setCurrentIndex(next((i for i, c in enumerate(caps) if all(before.get(k) == c[k] for k in KEYS)), 0))
         flags = {key: check(title, before.get(key, False)) for key, title in (
             ("lockFocus", "锁定对焦"), ("lockExposure", "锁定曝光"), ("stabilize", "视频防抖"), ("audio", "录音"))}
+        # Keep deliberate choices when changing lens, never tick an unsupported lock.
+        first = caps[picker.currentIndex()]
+        wanted = {k: w.isChecked() for k, w in flags.items() if k == "audio" or first.get(k) is True}
+        for key, control in flags.items():
+            control.toggled.connect(lambda value, k=key: wanted.update({k: value}))
 
         def update():
+            cap = caps[picker.currentIndex()]
+            defaults = config(cap)
             for key, control in flags.items():
-                control.setEnabled(key == "audio" or bool(caps[picker.currentIndex()].get(key)))
+                supported = key == "audio" or cap.get(key) is True
+                control.setEnabled(supported)
+                with QSignalBlocker(control):
+                    control.setChecked(supported and wanted.get(key, defaults[key]))
         picker.currentIndexChanged.connect(update)
         update()
         layout.addWidget(picker)
         layout.addWidget(box(*flags.values()))
-        layout.addWidget(note("仅列出设备报告的模式。准备后检查生效设置，回传后核对实际帧率。录音需在手机端允许麦克风权限。"))
+        layout.addWidget(note("仅列出手机报告的模式。勾选的对焦和曝光锁定须在准备后生效，才能开录。录音需要麦克风权限。"))
         layout.addWidget(box(None, btn("取消", dlg.reject), btn("应用", dlg.accept, primary=True)))
         if dlg.exec():
             self.chosen.add(d)
@@ -631,15 +665,23 @@ class CapturePage(QWidget):
                                    **{k: w.isEnabled() and w.isChecked() for k, w in flags.items()})
 
     def parameters(self, d):
-        status = self.control.phone(d).status
         row = self.record["devices"].get(d, {}) if self.record else {}
         actual = row.get("meta", {}).get("config")
-        if not actual and self.control.active and status.get("capture") == self.control.active["id"]:
-            actual = status.get("config")
-        dlg, layout = prompt(self, "录像参数", 416)
+        ctl = self.control
+        if not actual and ctl.current(self.host.workspace) and d in ctl.active["cameras"]:
+            phone = ctl.phone(d)
+            capture = ctl.active["id"]
+            if ((not self.record or self.record["capture"] == capture)
+                    and phone.online and phone.status.get("capture") == capture):
+                actual = phone.status.get("config")
+        dlg, layout = prompt(self, "录像参数", 504)
         layout.addWidget(note("请求　" + mode_text(self.configs.get(d))))
-        layout.addWidget(label("手机回报\n" + parameters(actual), wrap=True))
+        body = QPlainTextEdit()
+        body.setReadOnly(True)
+        body.setPlainText("手机回报\n" + parameters(actual, detailed=True))
+        layout.addWidget(body, 1)
         layout.addWidget(box(None, btn("关闭", dlg.close)))
+        dlg.resize(570, min(520, self.screen().availableGeometry().height() - 64))
         dlg.setAttribute(Qt.WA_DeleteOnClose)
         dlg.show()
 
@@ -853,7 +895,9 @@ class CapturePage(QWidget):
         elif ctl.started:
             self.main.setText("再次请求停止" if active["stop"] else "结束全部录像")
             if count == len(active["cameras"]) and not active["stop"]:
-                status += "　可以做动作"
+                affected = [str(self.plan[n - 1]) for d, n in active["cameras"].items()
+                            if lock_warning(ctl.phone(d).status.get("config"))]
+                status += ("　锁定曾中断，请核对" + "、".join(affected)) if affected else "　可以做动作"
             elif not active["stop"]:
                 status += "　请核对未开录机位"
             self.summary.setText(status)
@@ -885,5 +929,6 @@ class CapturePage(QWidget):
             self.secondary.setText(f"改为 {count} 个机位")
             self.summary.setText(f"已连接 {count}/{len(self.plan)} 台" if peers else "添加手机后，按画面核对机位。")
             self.main.setText("准备录像")
-            self.main.setEnabled(not missing and all(self.configs.get(d) for d in self.assignments.values()))
+            self.main.setEnabled(not missing and all(self.configs.get(d) and not camera_busy(ctl.phone(d).status)
+                                                     for d in self.assignments.values()))
         self.secondary.setVisible(show_secondary)

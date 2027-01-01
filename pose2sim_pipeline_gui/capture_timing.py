@@ -8,6 +8,7 @@ from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QLineEdit
 
 from .lab_ui import box, btn, label, note, prompt
+from .capture_optics import lock_warning, optics_lines
 
 
 def estimate(slot, key):
@@ -79,6 +80,9 @@ def timing_report(data):
             out.extend(str(s) for s in media.get("warnings", []))
         out.append(slot["message"] or "待核对")
         meta = slot["meta"]
+        if warning := lock_warning(meta.get("config")):
+            out.append(warning)
+        out.extend(optics_lines(meta.get("config")))
         if meta.get("reason"):
             out.append(str(meta["reason"]))
         for ev in slot["events"]:

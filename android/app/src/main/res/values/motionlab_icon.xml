@@ -1,0 +1,20 @@
+<resources>
+    <!-- Original 128-unit paths and palette from pose2sim_pipeline_gui/lab_brand.py, mark(). -->
+    <color name="motionlab_background">#20221F</color>
+    <color name="motionlab_stride">#ADB0A5</color>
+    <color name="motionlab_body">#FCFCF5</color>
+    <color name="motionlab_head">#E4C790</color>
+
+    <string name="motionlab_stride_path" translatable="false">
+        M14,96 C37,93 51,79 58,63 C63,61 66,63 69,70 C57,94 36,99 14,96 Z
+    </string>
+    <string name="motionlab_body_path" translatable="false">
+        M18,58 C31,36 48,30 67,38 C78,42 83,38 89,29 C93,44 78,52 68,50
+        C65,50 62,52 59,57 C77,56 87,61 91,76 C94,88 99,96 111,101
+        C96,103 85,97 79,81 C75,69 66,68 44,71 C38,72 36,67 40,61
+        C43,55 48,49 52,46 C43,43 31,49 18,58 Z
+    </string>
+    <string name="motionlab_head_path" translatable="false">
+        M59,22.5 A9.5,9.5 0,1 1,78,22.5 A9.5,9.5 0,1 1,59,22.5 Z
+    </string>
+</resources>

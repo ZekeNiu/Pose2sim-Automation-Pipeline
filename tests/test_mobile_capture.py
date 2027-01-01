@@ -9,7 +9,8 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QDialog, QLabel
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLabel, QMenu, QPlainTextEdit
 from pose2sim_pipeline_gui import capture_control, capture_store, capture_timing, desktop, lab_capture
 from pose2sim_pipeline_gui import trial_recordings as recordings
 from test_trial_desktop import dashboard, settle
@@ -38,10 +39,12 @@ class Phones:
     def send(self, d, **cmd):
         self.commands.append((d, cmd))
 
-    def receive(self, d, state, capture="", fps=60, message=""):
+    def receive(self, d, state, capture="", fps=60, message="", **extra):
         mode = dict(width=1920, height=1080, fps=fps, lens="0", name="后置")
-        self.events.put(("status", d, dict(state=state, capture=capture, caps=[mode], config=mode, message=message,
-                                          battery=78, free=32000000000, _host=time.perf_counter_ns())))
+        status = dict(state=state, capture=capture, caps=[mode], config=mode, message=message,
+                      battery=78, free=32000000000, _host=time.perf_counter_ns())
+        status.update(extra)
+        self.events.put(("status", d, status))
 
 
 def view(w, name):
@@ -217,6 +220,164 @@ def test_profile_mismatch_does_not_enable_start(dashboard):
     assert not page.main.isEnabled() and "不符" in page.tiles[0].status.text()
     page.secondary.click()
     assert not ctl.active
+
+
+def test_paused_phone_resume_requires_explicit_idle_action(dashboard, monkeypatch):
+    page, ctl, net = init(dashboard)
+    a, b = net.ids[:2]
+    tile = page.tiles[0]
+    tile.image.pix = QPixmap(20, 20)
+    net.images[a] = net.images[b] = (time.monotonic(), b"")
+    net.receive(a, "idle", paused=True)
+    page.tick()
+    assert a not in net.images and b in net.images and tile.image.pix.isNull()
+    assert tile.picker.currentData() == a and page.assignments[1] == a
+    assert not page.main.isEnabled() and not page.missing()
+    assert "恢复相机" in tile.status.text() and "暂停" in tile.image.caption
+    with pytest.raises(ValueError, match="恢复相机"):
+        ctl.prepare(dashboard.workspace, {a: 1, b: 2}, page.configs)
+    assert not any(cmd["type"] == "resumeCamera" for _, cmd in net.commands)
+
+    class ResumeMenu(QMenu):
+        def exec(self, *_):
+            action, = [v for v in self.actions() if v.text() == "恢复相机"]
+            action.trigger()
+    monkeypatch.setattr(lab_capture, "QMenu", ResumeMenu)
+    tile.menu()
+    assert net.commands[-1] == (a, {"type": "resumeCamera"})
+    net.receive(a, "idle", paused=False, cameraOpening=True)
+    page.tick()
+    assert not page.main.isEnabled() and not ctl.can_resume(a)
+    assert "打开" in tile.status.text()
+    net.images[a] = (time.monotonic(), b"late preview")
+    net.receive(a, "idle")
+    page.tick()
+    assert a not in net.images and page.main.isEnabled()
+    page.main.click()
+    session = ctl.active["id"]
+    net.receive(a, "ready", session, paused=True)
+    net.receive(b, "ready", session)
+    page.tick()
+    assert not page.main.isEnabled() and "取消准备" in tile.status.text()
+    n = len(net.commands)
+    ctl.resume_camera(a)
+    assert len(net.commands) == n
+    page.secondary.click()
+
+
+def test_required_locks_and_focus_progress_block_start(dashboard):
+    page, ctl, net = init(dashboard)
+    a, b = net.ids[:2]
+    mode = dict(ctl.phone(a).status["caps"][0], lockFocus=True, lockExposure=True)
+    net.receive(a, "idle", caps=[mode])
+    page.tick()
+    assert page.configs[a]["lockFocus"] and page.configs[a]["lockExposure"]
+    assert not page.configs[b]["lockFocus"] and not page.configs[b]["lockExposure"]
+    assert "锁定对焦" not in page.tiles[0].mode.toolTip()
+    page.main.click()
+    session = ctl.active["id"]
+    net.receive(b, "ready", session)
+    for extra, hint in (
+        (dict(config=dict(mode, lockFocus=False)), "对焦"),
+        (dict(config=dict(mode, lockExposure=1)), "曝光"),
+        (dict(config=mode, focusState="seeking"), "正在对焦"),
+        (dict(config=dict(mode, focusState="seeking")), "正在对焦"),
+        (dict(config=mode, cameraOpening=True), "打开"),
+    ):
+        net.receive(a, "ready", session, caps=[mode], **extra)
+        page.tick()
+        assert not page.main.isEnabled() and not ctl.ready(a)
+        assert hint in page.tiles[0].status.text()
+        with pytest.raises(ValueError, match=hint):
+            ctl.start(dashboard.workspace)
+    assert not any(c["type"] == "start" for _, c in net.commands)
+    net.receive(a, "ready", session, caps=[mode], config=mode, focusState="locked")
+    page.tick()
+    assert page.main.isEnabled() and ctl.ready(a)
+    net.receive(b, "ready", session, focusState="seeking")
+    page.tick()
+    assert not page.main.isEnabled()
+    page.secondary.click()
+
+
+def test_lock_defaults_respect_capabilities_and_explicit_opt_out(dashboard, monkeypatch):
+    page, ctl, net = init(dashboard)
+    a = net.ids[0]
+    capable = dict(ctl.phone(a).status["caps"][0], lockFocus=True, lockExposure=True)
+    fixed = dict(capable, lens="2", lockFocus=False, lockExposure=False)
+    net.receive(a, "idle", caps=[capable, fixed])
+    page.tick()
+
+    def select(dlg):
+        picker = dlg.findChild(QComboBox)
+        boxes = [v for v in dlg.findChildren(QCheckBox) if v.text() in ("锁定对焦", "锁定曝光")]
+        assert len(boxes) == 2 and all(v.isChecked() for v in boxes)
+        picker.setCurrentIndex(1)
+        assert all(not v.isChecked() and not v.isEnabled() for v in boxes)
+        picker.setCurrentIndex(0)
+        assert all(v.isChecked() and v.isEnabled() for v in boxes)
+        for v in boxes:
+            v.setChecked(False)
+        return QDialog.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", select)
+    page.settings(a)
+    page.remember()
+    page.set_project()
+    page.tick()
+    assert a in page.chosen and not page.configs[a]["lockFocus"] and not page.configs[a]["lockExposure"]
+
+
+def test_optical_snapshot_comes_only_from_the_selected_take(dashboard):
+    page, ctl, net = init(dashboard)
+    a = net.ids[0]
+    page.main.click()
+    session = ctl.active["id"]
+    actual = dict(page.configs[a], physicalLens="3", focalLength=4.2,
+                  optics=dict(cameraId="0", intrinsicSpace="preCorrectionPx",
+                              frame=dict(physicalId="3", focalMm=4.2, intrinsicsPx=[1000, 1001, 512, 510, 0])))
+    net.receive(a, "ready", session, config=actual)
+    page.tick()
+
+    def details():
+        page.parameters(a)
+        dlg = next(d for d in page.findChildren(QDialog) if d.isVisible() and d.accessibleName() == "录像参数")
+        body = dlg.findChild(QPlainTextEdit)
+        assert body.isReadOnly() and dlg.height() <= 520
+        text = body.toPlainText()
+        dlg.close()
+        return text
+
+    text = details()
+    assert "主点 512 / 510" in text and text.count("4.2 mm") == text.count("物理镜头") == 1
+    slot = dict(meta={}, media={}, events=[], message="")
+    record = dict(devices={a: slot}, data={}, cameras={a: 1}, created_ns=time.time_ns(),
+                  capture=uuid4().hex, plan=["左"])
+    page.record = record
+    assert "尚未收到参数" in details()
+    slot["meta"] = {"config": dict(actual, optics=dict(actual["optics"], frame=dict(focalMm=2.7)))}
+    text = details()
+    assert "2.7 mm" in text and "4.2 mm" not in text
+    assert "2.7 mm" in capture_timing.timing_report(record)
+    assert "4.2 mm" in lab_capture.parameters(dict(focalLength=4.2), detailed=True)
+    page.record = None
+    page.secondary.click()
+
+
+def test_lock_loss_overrides_ready_for_motion_and_survives_final_snapshot(dashboard):
+    page, ctl, net, session = launch(dashboard)
+    a, b = net.ids[:2]
+    actual = dict(page.configs[a], lockExposure=True, exposureLockLost=True)
+    net.receive(a, "recording", session, config=actual)
+    net.receive(b, "recording", session)
+    page.tick()
+    assert "锁定曾中断" in page.summary.text() and "可以做动作" not in page.summary.text()
+    assert "曝光锁定曾中断" in lab_capture.parameters(actual)
+    assert page.main.isEnabled() and page.main.text() == "结束全部录像"
+    page.main.click()
+    for d in (a, b):
+        net.receive(d, "saved", session)
+    page.tick()
 
 
 def test_lost_start_does_not_block_later_takes(dashboard):

@@ -183,25 +183,30 @@ def test_incomplete_media_remains_in_inbox(take, tmp_path, videos, valid_video):
     assert store.status(CAPTURE)["devices"][LEFT]["state"] == "error"
 
 
-@pytest.mark.parametrize("case", ["consistent", "duplicate_sensor", "different_timeline"])
+@pytest.mark.parametrize("case", ["consistent", "duplicate_sensor", "different_timeline", "varying_focus"])
 def test_synthetic_timestamps_are_checked_against_file_and_sensor(tmp_path, videos, case):
     base = 10**9
     timeline = []
     for index in range(10):
         pts_us = round(index * 1e6 / 60)
         ns = base + pts_us * 1000
-        timeline.append(dict(kind="sensor", sensor_ns=ns))
+        timeline.append(dict(kind="sensor", sensor_ns=ns, exposure_ns=10000000, iso=200,
+                             focus_diopters=1.58 if case == "varying_focus" and index == 3 else 1.55))
         timeline.append(dict(kind="sample", pts_us=pts_us, encoder_us=ns // 1000))
     if case == "duplicate_sensor":
         timeline.append(timeline[0])
     elif case == "different_timeline":
         timeline[5]["pts_us"] += 3000
+    timeline.append(dict(kind="sensor", sensor_ns=ns+1000000, iso=300, focus_diopters=3.5))
     (tmp_path / "video.mp4").write_bytes(videos[LEFT])
     (tmp_path / "meta.json").write_text(json.dumps(dict(capture=CAPTURE, device=LEFT, frames=10,
             firstNs=base, lastNs=ns, timeSource="sensor_realtime")))
     (tmp_path / "frames.jsonl").write_text("".join(json.dumps(row) + "\n" for row in timeline))
     _, media = capture_media.check_phone(tmp_path, CAPTURE, LEFT)
-    assert media["clock_verified"] == (case == "consistent")
+    assert media["clock_verified"] == (case in ("consistent", "varying_focus"))
+    if case == "varying_focus":
+        assert "对焦 1.55–1.58 D" in media["warnings"][0] and "ISO" not in media["warnings"][0]
+        assert media["sensor_ranges"]["iso"] == (200, 200)
     assert bool(media["warnings"]) == (case != "consistent")
 
 

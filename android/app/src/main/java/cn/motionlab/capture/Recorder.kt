@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics as CC
@@ -33,6 +34,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * All mutable recorder state is owned by one looper. No Activity surface, network
@@ -42,9 +44,11 @@ internal class Recorder(
     private val context: Context,
     private val onState: (JSONObject) -> Unit,
     private val previewWanted: () -> Boolean,
-    private val onPreview: (Bitmap, ByteArray, Int, Int) -> Unit,
-    private val onFile: (String, File, File) -> Unit
+    private val onPreview: (Bitmap, ByteArray, Int, Int, FocusFrame) -> Unit,
+    private val onFile: (String, File, File) -> Unit,
+    private val onFocus: (FocusState) -> Unit
 ) : AutoCloseable {
+    private companion object { val sessions = AtomicLong() }
     private val manager = checkNotNull(context.getSystemService(CameraManager::class.java))
     private val power = checkNotNull(context.getSystemService(PowerManager::class.java))
     private val profiles by lazy { cameraProfiles(manager) }
@@ -53,6 +57,7 @@ internal class Recorder(
     private val previewWorker = HandlerThread("motionlab-preview").apply { start() }
     private val executor = Executor { command -> handler.post(command) }
     private var active: Take? = null
+    private var heldPoint: FocusTarget? = null
     private var closing = false
     @Volatile private var deviceOrientation = 0
     private val orientation = object : OrientationEventListener(context) {
@@ -62,7 +67,12 @@ internal class Recorder(
         }
     }.apply { if (canDetectOrientation()) enable() }
 
-    fun capabilities() = JSONObject().put("caps", JSONArray(profiles.map { it.describe() }))
+    private val CameraProfile.canLock get() =
+        lockFocus && characteristics[CC.LENS_INFO_MINIMUM_FOCUS_DISTANCE] != 0f
+
+    fun capabilities() = JSONObject().put("caps", JSONArray(profiles.map {
+        it.describe().put("lockFocus", it.canLock)
+    }))
 
     fun prepare(settings: JSONObject) {
         // Do not keep the transport object or any credentials in the media sidecar.
@@ -103,6 +113,18 @@ internal class Recorder(
 
     fun scanZoom(enlarge: Boolean) {
         handler.post { active?.setScanZoom(enlarge) }
+    }
+
+    fun pausePreview() {
+        handler.post { active?.takeIf { it.id.isEmpty() }?.release() }
+    }
+
+    fun focus(frame: FocusFrame, x: Float, y: Float, lock: Boolean) {
+        handler.post { active?.focusAt(frame, x, y, lock) }
+    }
+
+    fun autoFocus(frame: FocusFrame) {
+        handler.post { active?.returnToAuto(frame) }
     }
 
     override fun close() {
@@ -151,7 +173,26 @@ internal class Recorder(
         private var probeCount = 0
         private var probeRate = 0.0
         private var sawKey = false
-        private var locked = false
+        private var applied = false
+        private val optics = CameraEvidence(profile.lens, profile.characteristics)
+        private val serial = sessions.incrementAndGet()
+        private val af = FocusRun()
+        private val modes = profile.afModes
+        private val continuous = when {
+            previewOnly && Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE in modes -> Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            Q.CONTROL_AF_MODE_CONTINUOUS_VIDEO in modes -> Q.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE in modes -> Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            else -> null
+        }
+        private val supportsPoint = profile.canLock && continuous != null && Q.CONTROL_AF_MODE_AUTO in modes &&
+            (profile.characteristics[CC.CONTROL_MAX_REGIONS_AF] ?: 0) > 0
+        private val editable get() = state == "idle" || state == "ready"
+        private var focusMessage = ""
+        private var pendingAuto = false
+        private var focusTimer: Runnable? = null
+        private var lostFocus = false
+        private var lostExposure = false
+        private var physicalAtFocus: String? = null
         private var lastResult: TotalCaptureResult? = null
         private val times = SampleTimes(profile.realtime)
         private val recentSensors = ArrayDeque<JSONObject>()
@@ -162,6 +203,11 @@ internal class Recorder(
         private var audioOk = wantAudio && context.checkSelfPermission(
             Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         private var failedCaptures = 0
+        private val exposureLocked get() = lastResult?.let {
+            it[R.CONTROL_AE_LOCK] == true && it[R.CONTROL_AE_MODE] != R.CONTROL_AE_MODE_OFF &&
+                (it[R.CONTROL_AE_STATE] ?: R.CONTROL_AE_STATE_LOCKED) == R.CONTROL_AE_STATE_LOCKED
+        } == true
+        private val locksReady get() = !pendingAuto && af.ready(wantFocus, wantAE, exposureLocked)
 
         private fun rotation(): Int {
             val cc = profile.characteristics
@@ -172,15 +218,16 @@ internal class Recorder(
 
         private fun actual(): JSONObject {
             val result = lastResult
-            val focus = result?.get(R.CONTROL_AF_STATE)
             val p = preview
             return profile.describe()
                 .put("width", format?.getInteger(MediaFormat.KEY_WIDTH) ?: profile.size.width)
                 .put("height", format?.getInteger(MediaFormat.KEY_HEIGHT) ?: profile.size.height)
                 .put("rotation", clip?.rotation ?: rotation())
                 .put("measuredFps", if (times.count > 1) times.frameRate else probeRate)
-                .put("lockFocus", focus == R.CONTROL_AF_STATE_FOCUSED_LOCKED)
-                .put("lockExposure", result?.get(R.CONTROL_AE_LOCK) == true)
+                .put("lockFocus", af.confirmed).put("focusState", if (pendingAuto) "seeking" else af.state)
+                .put("focusSource", af.source)
+                .put("focusRegion", af.area?.region?.rect?.flattenToString()).put("focusLockLost", lostFocus)
+                .put("lockExposure", exposureLocked).put("exposureLockLost", lostExposure)
                 .put("stabilize", result?.get(R.CONTROL_VIDEO_STABILIZATION_MODE) ==
                     R.CONTROL_VIDEO_STABILIZATION_MODE_ON)
                 .put("opticalStabilization", result?.get(R.LENS_OPTICAL_STABILIZATION_MODE))
@@ -197,17 +244,22 @@ internal class Recorder(
                 .put("sensorTimeSource", if (profile.realtime) "realtime" else "unknown")
                 .put("sensorBounds", profile.characteristics[CC.SENSOR_INFO_ACTIVE_ARRAY_SIZE]?.flattenToString())
                 .put("encoder", profile.encoder).put("targetBitrate", profile.bitrate)
+                .put("optics", optics.json(lastResult))
         }
 
         fun publish(newState: String, reason: String = "") {
+            val changed = state != newState
             state = newState
+            if (changed) showFocus()
             val config = actual()
             val warnings = buildList {
                 if (reason.isNotBlank()) add(reason)
                 if (newState in listOf("ready", "starting", "recording", "saved")) {
                     if (wantAudio && !config.getBoolean("audio")) add("未能录音，视频仍保留")
-                    if (wantAE && !config.getBoolean("lockExposure")) add("未确认曝光锁定")
-                    if (wantFocus && !config.getBoolean("lockFocus")) add("未确认对焦锁定")
+                    if (lostExposure) add("录制期间曝光锁定曾中断")
+                    else if (wantAE && !config.getBoolean("lockExposure")) add("未确认曝光锁定")
+                    if (lostFocus) add("录制期间对焦锁定曾中断")
+                    else if (wantFocus && !af.confirmed) add("未确认对焦锁定")
                     if (wantStabilization && !config.getBoolean("stabilize")) add("未确认电子防抖")
                     if (preview == null && newState != "saved") add("当前规格仅录制，无实时预览")
                 }
@@ -304,7 +356,8 @@ internal class Recorder(
             }
             val size = profile.preview
             if (size != null && !omitPreview) {
-                val stream = CameraPreview(size, Handler(previewWorker.looper), ::rotation, previewWanted, onPreview)
+                val stream = CameraPreview(size, Handler(previewWorker.looper),
+                    { FocusFrame(serial, rotation()) }, previewWanted, onPreview)
                 preview = stream
                 outputs.add(OutputConfiguration(stream.surface))
             } else if (previewOnly) {
@@ -351,7 +404,168 @@ internal class Recorder(
             }
         }
 
-        private fun request(trigger: Boolean = false, zoom: Float? = null): Q {
+        private fun focusMap(): FocusMap? = runCatching {
+            val result = lastResult ?: return null
+            val cc = profile.characteristics
+            if (Build.VERSION.SDK_INT >= 30 && (result[R.CONTROL_ZOOM_RATIO] ?: 1f) != 1f) return null
+            if (Build.VERSION.SDK_INT >= 31 && (result[R.SCALER_ROTATE_AND_CROP] ?: 0) !=
+                R.SCALER_ROTATE_AND_CROP_NONE) return null
+            val rawSpace = cc[CC.DISTORTION_CORRECTION_AVAILABLE_MODES]?.any {
+                it != CM.DISTORTION_CORRECTION_MODE_OFF
+            } == true && result[R.DISTORTION_CORRECTION_MODE] == R.DISTORTION_CORRECTION_MODE_OFF
+            val array = if (rawSpace) cc[CC.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE]
+                else cc[CC.SENSOR_INFO_ACTIVE_ARRAY_SIZE]
+            val bounds = array?.let { Rect(0, 0, it.width(), it.height()) } ?: return null
+            FocusMap(bounds, result[R.SCALER_CROP_REGION], preview?.size ?: profile.size, profile.size)
+        }.getOrNull()
+
+        private fun showFocus(hint: String = focusMessage) {
+            if (active !== this) return
+            val point = supportsPoint && preview != null
+            val status = when {
+                !point && af.state == "auto" -> "unsupported"
+                pendingAuto -> "seeking"
+                else -> af.state
+            }
+            val text = hint.ifBlank {
+                when (status) {
+                    "seeking" -> "正在对焦"
+                    "locked" -> "对焦已锁定"
+                    "focused" -> "已对焦"
+                    "failed" -> "未能合焦，请重新点按"
+                    "unsupported" -> if (profile.characteristics[CC.LENS_INFO_MINIMUM_FOCUS_DISTANCE] == 0f)
+                        "固定焦点镜头" else "当前镜头不支持点按对焦"
+                    else -> "自动对焦"
+                }
+            }
+            runCatching {
+                onFocus(FocusState(serial, status, text, editable && point && lastResult != null,
+                    editable && af.engaged && continuous != null, af.area?.raw))
+            }
+        }
+
+        private fun focusChanged() {
+            showFocus()
+            if (state == "ready" || state == "recording") publish(state)
+        }
+
+        fun focusAt(frame: FocusFrame, x: Float, y: Float, lock: Boolean) {
+            if (serial != frame.session || !editable || !supportsPoint || preview == null) return
+            if (x !in 0f..1f || y !in 0f..1f) return
+            val map = focusMap() ?: return showFocus("取景正在调整，请稍后再点")
+            val physical = lastResult?.get(R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+            val target = map.target(profile.lens, physical, frame.raw(x, y))
+            val area = map.area(target) ?: return showFocus("该位置超出录像范围，请靠近画面中央")
+            heldPoint = if (lock) target else null
+            beginFocus(area, lock || wantFocus)
+        }
+
+        fun returnToAuto(frame: FocusFrame) {
+            if (serial == frame.session && editable && continuous != null) resetFocus()
+        }
+
+        private fun cancelFocusTimer() {
+            focusTimer?.let { handler.removeCallbacks(it) }
+            focusTimer = null
+        }
+
+        private fun afterFocus(ms: Long, action: () -> Unit) {
+            cancelFocusTimer()
+            val token = af.generation
+            val timer = Runnable {
+                if (active === this && token == af.generation && !busy) action()
+            }
+            focusTimer = timer
+            handler.postDelayed(timer, ms)
+        }
+
+        // A touch operation must not tear down the session, change AE or replace outputs.
+        private fun resetFocus(error: String = "") {
+            cancelFocusTimer()
+            heldPoint = null
+            val current = session ?: return
+            runCatching { current.capture(request(Q.CONTROL_AF_TRIGGER_CANCEL), results, handler) }
+            af.reset(error.isNotEmpty())
+            focusMessage = error
+            pendingAuto = error.isEmpty()
+            runCatching {
+                repeatingId = current.setRepeatingRequest(request(), results, handler)
+            }.onFailure {
+                pendingAuto = false
+                af.reset(true)
+                focusMessage = "未能恢复自动对焦，请重新准备"
+            }
+            if (pendingAuto) afterFocus(2000) {
+                pendingAuto = false
+                af.reset(true)
+                focusMessage = "未确认自动对焦，请重新准备"
+                focusChanged()
+            }
+            focusChanged()
+        }
+
+        private fun beginFocus(area: FocusArea?, hold: Boolean) {
+            val current = session ?: return
+            if (af.engaged) runCatching {
+                current.capture(request(Q.CONTROL_AF_TRIGGER_CANCEL), results, handler)
+            }
+            pendingAuto = false
+            focusMessage = ""
+            physicalAtFocus = lastResult?.get(R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+            af.begin(area, hold)
+            try {
+                repeatingId = current.setRepeatingRequest(request(), results, handler)
+                current.capture(request(Q.CONTROL_AF_TRIGGER_START), results, handler)
+            } catch (_: Exception) {
+                return resetFocus("镜头未接受对焦请求，请重试")
+            }
+            afterFocus(2500) { resetFocus("对焦超时，请改善照明后重试") }
+            focusChanged()
+        }
+
+        private fun prepareFocus() {
+            val target = heldPoint
+            if (target != null) {
+                val physical = lastResult?.get(R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                val area = if (supportsPoint && target.lens == profile.lens && physical == target.physical)
+                    focusMap()?.area(target) else null
+                if (area != null) return beginFocus(area, true)
+                heldPoint = null
+                return resetFocus("镜头或取景已改变，请重新长按锁定")
+            }
+            if (wantFocus && profile.canLock) beginFocus(null, true)
+            else showFocus()
+        }
+
+        private fun focusResult(request: Q, result: TotalCaptureResult) {
+            if (request.tag != af.generation) return
+            val value = result[R.CONTROL_AF_STATE]
+            if (pendingAuto && result[R.CONTROL_AF_MODE] == continuous &&
+                value != R.CONTROL_AF_STATE_FOCUSED_LOCKED && value != R.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
+                cancelFocusTimer()
+                pendingAuto = false
+                if (wantFocus) focusMessage = if (supportsPoint) "已恢复自动对焦，长按重新锁定后再开录"
+                    else "已恢复自动对焦，请在电脑重新准备"
+                focusChanged()
+            }
+            if (!af.engaged) return
+            val physical = result[R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID]
+            val changedLens = physicalAtFocus != null && physical != null && physicalAtFocus != physical
+            val observed = if (changedLens) R.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED else value
+            if (!af.observe(request.tag, result.frameNumber, request[Q.CONTROL_AF_TRIGGER], observed)) return
+            cancelFocusTimer()
+            when (af.state) {
+                "failed" -> {
+                    if (!busy) return resetFocus(if (changedLens) "镜头已切换，请重新长按锁定" else "未确认合焦，请重试")
+                    lostFocus = true
+                    focusMessage = "录像中对焦锁定中断"
+                }
+                "focused" -> afterFocus(3000) { if (editable) resetFocus() }
+            }
+            focusChanged()
+        }
+
+        private fun request(trigger: Int = Q.CONTROL_AF_TRIGGER_IDLE, zoom: Float? = null): Q {
             val builder = checkNotNull(camera).createCaptureRequest(
                 if (previewOnly) CameraDevice.TEMPLATE_PREVIEW else CameraDevice.TEMPLATE_RECORD)
             input?.let { builder.addTarget(it) }
@@ -359,16 +573,12 @@ internal class Recorder(
             val cc = profile.characteristics
             if (previewOnly && zoom != null && Build.VERSION.SDK_INT >= 30) builder.set(Q.CONTROL_ZOOM_RATIO, zoom)
             builder.set(Q.CONTROL_AE_TARGET_FPS_RANGE, profile.rate)
-            if (profile.lockExposure) builder.set(Q.CONTROL_AE_LOCK, locked && wantAE)
-            val mode = when {
-                previewOnly && Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE in profile.afModes -> Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                wantFocus && Q.CONTROL_AF_MODE_AUTO in profile.afModes -> Q.CONTROL_AF_MODE_AUTO
-                Q.CONTROL_AF_MODE_CONTINUOUS_VIDEO in profile.afModes -> Q.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE in profile.afModes -> Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                else -> null
-            }
+            if (profile.lockExposure) builder.set(Q.CONTROL_AE_LOCK, applied && wantAE)
+            val mode = if (af.engaged && Q.CONTROL_AF_MODE_AUTO in modes) Q.CONTROL_AF_MODE_AUTO else continuous
             if (mode != null) builder.set(Q.CONTROL_AF_MODE, mode)
-            if (trigger) builder.set(Q.CONTROL_AF_TRIGGER, Q.CONTROL_AF_TRIGGER_START)
+            builder.setTag(af.generation)
+            af.area?.let { builder.set(Q.CONTROL_AF_REGIONS, arrayOf(it.region)) }
+            if (trigger != Q.CONTROL_AF_TRIGGER_IDLE) builder.set(Q.CONTROL_AF_TRIGGER, trigger)
             if (profile.stabilize) builder.set(Q.CONTROL_VIDEO_STABILIZATION_MODE,
                 if (wantStabilization) Q.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 else Q.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
@@ -383,8 +593,16 @@ internal class Recorder(
             override fun onCaptureCompleted(
                 session: CameraCaptureSession, request: Q, result: TotalCaptureResult
             ) = safely {
-                if (previewOnly) return@safely
+                val first = lastResult == null
+                val wasLocked = exposureLocked
                 lastResult = result
+                if (previewOnly && first) prepareFocus()
+                focusResult(request, result)
+                if (previewOnly) return@safely
+                if (wantAE && wasLocked != exposureLocked) {
+                    if (busy && !exposureLocked) lostExposure = true
+                    if (state == "ready" || state == "recording") publish(state)
+                }
                 val ns = result[R.SENSOR_TIMESTAMP] ?: return@safely
                 times.sensor(ns)
                 val row = JSONObject().put("kind", "sensor")
@@ -394,10 +612,13 @@ internal class Recorder(
                     .put("rolling_ns", result[R.SENSOR_ROLLING_SHUTTER_SKEW])
                     .put("iso", result[R.SENSOR_SENSITIVITY])
                     .put("focal_mm", result[R.LENS_FOCAL_LENGTH])
-                    .put("focus_diopters", result[R.LENS_FOCUS_DISTANCE])
                     .put("af", result[R.CONTROL_AF_STATE])
+                    .put("af_mode", result[R.CONTROL_AF_MODE])
+                    .put("ae_lock", result[R.CONTROL_AE_LOCK])
+                    .put("ae_state", result[R.CONTROL_AE_STATE])
                     .put("crop", result[R.SCALER_CROP_REGION]?.flattenToString())
                     .put("physicalLens", result[R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID])
+                optics.annotate(row, result)
                 val file = clip
                 if (file != null) file.sensor(row)
                 else {
@@ -462,10 +683,11 @@ internal class Recorder(
             sawKey = sawKey || key
             val elapsed = us - firstProbeUs
             if (elapsed < 450_000) return
-            if (!locked && (wantFocus || wantAE)) {
-                locked = true
-                repeatingId = checkNotNull(session).setRepeatingRequest(request(), results, handler)
-                if (wantFocus && profile.lockFocus) session?.capture(request(true), results, handler)
+            if (!applied) {
+                applied = true
+                if (wantAE && profile.lockExposure)
+                    repeatingId = checkNotNull(session).setRepeatingRequest(request(), results, handler)
+                prepareFocus()
             }
             if (elapsed < 1_100_000 || format == null || !sawKey) return
             probeRate = (probeCount - 1) * 1_000_000.0 / elapsed
@@ -473,8 +695,7 @@ internal class Recorder(
                 retryWithoutPreview("请求每秒 ${profile.fps} 帧，试录约 ${probeRate.toInt()} 帧。请改善照明或降低帧率")
                 return
             }
-            if (wantFocus && profile.lockFocus && lastResult?.get(R.CONTROL_AF_STATE) ==
-                R.CONTROL_AF_STATE_ACTIVE_SCAN && elapsed < 2_500_000) return
+            if (af.state == "seeking" || (wantAE && !exposureLocked && elapsed < 2_500_000)) return
             val warning = risk(context.filesDir)
             if (warning != null) fail(warning) else {
                 publish("ready")
@@ -518,6 +739,10 @@ internal class Recorder(
 
         fun start(dir: File, atNs: Long, receivedNs: Long) = safely {
             if (state != "ready") return@safely
+            if (!locksReady) {
+                return@safely fail("未开录，请确认对焦和曝光状态后重新准备")
+            }
+            cancelFocusTimer()
             startRxNs = receivedNs
             val now = SystemClock.elapsedRealtimeNanos()
             require(atNs == 0L || atNs in now - 2_000_000_000L..now + 10_000_000_000L)
@@ -525,6 +750,7 @@ internal class Recorder(
             startTargetNs = atNs.takeIf { it > 0L } ?: now
             later(((atNs - now).coerceAtLeast(0) + 999_999L) / 1_000_000L) {
                 if (state != "starting") return@later
+                if (!locksReady) return@later fail("未开录，等待期间锁定中断，请重新准备")
                 check(dir.isDirectory && dir.name == id && dir.list()?.none {
                     it.startsWith("video.") || it.startsWith("meta.") || it.startsWith("frames.")
                 } == true)
@@ -606,6 +832,7 @@ internal class Recorder(
 
         fun release() {
             if (active !== this) return
+            cancelFocusTimer()
             active = null
             runCatching { session?.close() }
             runCatching { camera?.close() }

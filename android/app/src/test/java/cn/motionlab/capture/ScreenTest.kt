@@ -67,19 +67,31 @@ class ScreenTest {
         val folder = File("build/phone-ui").apply { mkdirs() }
         val sizes = listOf(412 to 892, 892 to 412, 320 to 568, 640 to 320)
         for ((w, h) in sizes) {
-            view.image.setImageBitmap(fixture(w > h))
-            val modes = listOf("scan", "idle", "ready", "recording", "lost", "saved", "error")
+            val picture = fixture(w > h)
+            val modes = listOf("scan", "idle", "paused", "locked", "ready", "recording", "hidden", "lost", "saved",
+                "error", "recovered", "unavailable")
             for (mode in modes) {
+                view.image.showFrame(picture, FocusFrame(7, 0))
                 val scan = mode == "scan"
                 val lost = mode == "lost"
-                val state = if (scan) "idle" else if (lost) "recording" else mode
+                val state = when (mode) {
+                    "scan", "locked", "paused" -> "idle"
+                    "hidden", "lost" -> "recording"
+                    "recovered" -> "error"
+                    "unavailable" -> "saved"
+                    else -> mode
+                }
+                val focus = if (mode == "locked") FocusState(7, "locked", "对焦已锁定", true, true, .55f to .42f)
+                    else FocusState(7, "auto", "自动对焦", true, false)
                 val data = message("status").put("state", state).put("frames", 743)
-                    .put("config", org.json.JSONObject().put("width", 1920).put("height", 1080).put("fps", 60))
+                    .put("config", org.json.JSONObject().put("width", 1920).put("height", 1080).put("fps", 60)
+                        .put("lockFocus", state == "ready").put("lockExposure", state == "ready"))
                     .put("message", if (mode == "error") "手机空间不足，请备份已有原片后腾出空间" else "")
                 view.display(PhoneStatus("REDMI Turbo 4 Pro · A032", data,
                     if (lost) "连接中断，正在重连，本机继续录像" else "已连接",
                     if (mode == "saved") "原片回传  67%" else "", 42_000_000_000L,
-                    true, scan, !scan && !lost, false, false))
+                    true, scan, !scan && !lost, false, false, mode in listOf("paused", "unavailable"),
+                    mode == "hidden", focus = focus, resumedPreview = mode == "recovered", previewFailed = mode == "unavailable"))
                 view.measure(View.MeasureSpec.makeMeasureSpec(2*w, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(2*h, View.MeasureSpec.EXACTLY))
                 view.layout(0, 0, 2*w, 2*h)
@@ -89,6 +101,18 @@ class ScreenTest {
                 assertTrue("main $w × $h $bounds", bounds.bottom <= 2*h && bounds.top >= 0 &&
                     bounds.width() >= 260 && bounds.height() >= 96)
                 assertTrue(view.image.width > 0 && view.image.height > 0)
+                assertEquals(mode == "locked", view.autoFocus.visibility == View.VISIBLE)
+                assertEquals(mode in listOf("idle", "locked", "saved", "ready", "recovered"), view.image.isClickable)
+                if (mode == "unavailable") {
+                    assertNull(view.image.drawable)
+                    assertEquals("恢复相机", view.cameraAction.text.toString())
+                }
+                assertEquals(!scan, view.cameraAction.visibility == View.VISIBLE)
+                if (mode == "paused" || mode == "hidden") assertNull(view.image.drawable)
+                if (mode == "paused") assertEquals("恢复相机", view.cameraAction.text.toString())
+                if (mode == "hidden") assertEquals("显示画面", view.cameraAction.text.toString())
+                if (mode == "ready" || mode == "recording") assertEquals("隐藏画面", view.cameraAction.text.toString())
+                if (mode == "locked") assertTrue(view.autoFocus.right < view.cameraAction.left)
                 if (state == "recording") {
                     assertEquals("结束本机录像", view.main.text.toString())
                     assertTrue(view.main.isEnabled)
@@ -98,6 +122,8 @@ class ScreenTest {
                 File(folder, "$mode-$w.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 bmp.recycle()
             }
+            view.image.clearFrame()
+            picture.recycle()
         }
     }
 }

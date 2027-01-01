@@ -47,7 +47,20 @@ class CaptureService : Service() {
     private var foreground = false
 
     internal var refresh: (() -> Unit)? = null
-    @Volatile internal var frame: ((Bitmap) -> Unit)? = null
+    @Volatile internal var frame: ((Bitmap, FocusFrame) -> Unit)? = null
+    @Volatile internal var focusState: FocusState? = null
+        private set
+    @Volatile internal var paused = false
+        private set
+    @Volatile internal var cameraOpening = false
+        private set
+    @Volatile internal var previewFailed = false
+        private set
+    internal val resumedPreview get() = previewOpen && !paused && !cameraOpening
+    @Volatile internal var hidden = false
+        private set
+    internal val canFocus get() = active && !paused && !cameraOpening && !hidden && !scanning &&
+        (state in setOf("idle", "ready", "saved") || (state == "error" && resumedPreview))
     internal var identify: (() -> Unit)? = null
     internal var note = "尚未连接"
         private set
@@ -112,7 +125,7 @@ class CaptureService : Service() {
     }
 
     private fun changed() {
-        val line = "${labels[state]}  ·  $note"
+        val line = if (paused) "相机已暂停  ·  $note" else "${labels[state]}  ·  $note"
         if (foreground && lastNotice != line) {
             lastNotice = line
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PERMISSION_GRANTED || Build.VERSION.SDK_INT < 33)
@@ -129,9 +142,17 @@ class CaptureService : Service() {
                 val copy = JSONObject(data.toString())
                 main.post { if (generation == gen) consume(copy) }
             },
-            { frame != null || link?.wantsPreview == true },
-            { bitmap, nv21, w, h -> if (generation == gen) process(bitmap, nv21, w, h, gen) },
-            { _, _, _ -> main.post { if (generation == gen) changed() } }
+            { !paused && ((!hidden && frame != null) || link?.wantsPreview == true) },
+            { bitmap, nv21, w, h, view ->
+                if (generation == gen && !paused) process(bitmap, nv21, w, h, view, gen)
+            },
+            { _, _, _ -> main.post { if (generation == gen) changed() } },
+            { focus -> main.post {
+                if (generation == gen && !paused) {
+                    focusState = focus
+                    changed()
+                }
+            } }
         )
         recorder = camera
         caps = camera.capabilities().getJSONArray("caps")
@@ -157,21 +178,23 @@ class CaptureService : Service() {
     }
 
     private fun preview() {
-        if (previewOpen || current.optString("state") in inFlight) return
+        if (paused || previewOpen || current.optString("state") in inFlight) return
         val first = (0 until caps.length()).map { caps.getJSONObject(it) }
             .firstOrNull { it.getInt("fps") == 30 && it.getString("lens") == caps.getJSONObject(0).getString("lens") }
             ?: caps.getJSONObject(0)
         previewOpen = true
+        previewFailed = false
+        cameraOpening = true
         recorder?.prepare(JSONObject(first.toString()).put("device", identity.device).put("capture", "")
             .put("audio", false).put("stabilize", false).put("lockFocus", false).put("lockExposure", false))
     }
 
-    private fun process(bitmap: Bitmap, nv21: ByteArray, width: Int, height: Int, gen: Int) {
+    private fun process(bitmap: Bitmap, nv21: ByteArray, width: Int, height: Int, view: FocusFrame, gen: Int) {
         // Keep at most one UI update and one scan/network job in flight. The local
         // view never waits for a JPEG, the network or a QR decode.
-        if (frame != null && drawing.compareAndSet(false, true)) {
+        if (!hidden && frame != null && drawing.compareAndSet(false, true)) {
             main.post {
-                try { if (gen == generation) frame?.invoke(bitmap) }
+                try { if (gen == generation && !paused && !hidden) frame?.invoke(bitmap, view) }
                 finally { drawing.set(false) }
             }
         }
@@ -188,7 +211,7 @@ class CaptureService : Service() {
                 if (scan == null) {
                     if (remote != null && remote === link && remote.wantsPreview) {
                         val bytes = ByteArrayOutputStream()
-                        if (bitmap.compress(Bitmap.CompressFormat.JPEG, 75, bytes)) remote.frame(bytes.toByteArray())
+                        if (bitmap.compress(Bitmap.CompressFormat.JPEG, 75, bytes) && !paused) remote.frame(bytes.toByteArray())
                     }
                     return@execute
                 }
@@ -198,6 +221,7 @@ class CaptureService : Service() {
                 main.post {
                     if (gen == generation && scanner === scan) {
                         scanner = null
+                        recorder?.scanZoom(false)
                         restore(destination)
                         attach(destination)
                     }
@@ -210,6 +234,8 @@ class CaptureService : Service() {
 
     private fun beginScan() {
         detach()
+        paused = false
+        hidden = false
         current = JSONObject().put("state", "idle").put("capture", "")
         scanner = PairScanner()
         note = "对准电脑上「添加手机」的配对码"
@@ -219,6 +245,27 @@ class CaptureService : Service() {
 
     private fun consume(data: JSONObject) {
         val incoming = data.optString("capture")
+        if (incoming.isEmpty()) {
+            if (paused || !previewOpen) return
+            val wasOpening = cameraOpening
+            cameraOpening = false
+            if (data.optString("state") == "error") {
+                previewOpen = false
+                if (!scanning) {
+                    previewFailed = true
+                    paused = true
+                    focusState = null
+                    link?.clearPreview()
+                    changed()
+                    return
+                }
+            }
+            if (id.isNotEmpty()) {
+                // Keep the last take's saved/error event separate from its replacement viewfinder.
+                if (wasOpening) changed()
+                return
+            }
+        }
         if (incoming != id || (state == "error" && incoming.isNotEmpty() && data.optString("state") == "idle")) return
         val old = state
         val next = data.getString("state")
@@ -226,14 +273,19 @@ class CaptureService : Service() {
         for (key in listOf("prepareRxNs", "startRxNs", "stopRxNs")) {
             current.optLong(key).takeIf { it > 0L }?.let { data.put(key, it) }
         }
+        val oldConfig = current.optJSONObject("config")
+        val newConfig = data.optJSONObject("config")
+        val lockChanged = oldConfig?.optBoolean("lockFocus") != newConfig?.optBoolean("lockFocus") ||
+            oldConfig?.optBoolean("lockExposure") != newConfig?.optBoolean("lockExposure")
         current = data
+        if (next !in inFlight) hidden = false
         if (next == "error" || next == "saved") previewOpen = false
         if (next == "error" && scanning) note = "无法取景，请检查相机权限或重试"
         if (incoming.isNotEmpty() && (next != old || next == "saved" || next == "error")) {
             val owner = peer ?: identity.load()
             if (owner != null) identity.remember(current, owner.pin)
         }
-        if (next != old) changed() else refresh?.invoke()
+        if (next != old || next == "idle" || lockChanged) changed() else refresh?.invoke()
         if (closing && next !in filming) shutdown()
         else if (next == "saved" && peer != null) preview()
     }
@@ -241,6 +293,9 @@ class CaptureService : Service() {
     private fun statusPacket(): JSONObject {
         val out = JSONObject(current.toString())
         return out.put("type", "status").put("caps", caps)
+            .put("paused", paused).put("cameraOpening", cameraOpening)
+            .put("previewFailed", previewFailed)
+            .put("focusState", focusState?.state)
             .put("audioPermission", mic).put("free", filesDir.usableSpace)
             .put("battery", battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
     }
@@ -273,6 +328,10 @@ class CaptureService : Service() {
             return
         }
         if (cmd == "identify") { identify?.invoke(); return }
+        if (cmd == "resumeCamera") {
+            if (paired && paused && !scanning && state !in inFlight) resumeCamera()
+            return
+        }
         if (!requested.matches(idPattern)) return
         val owner = peer ?: return
         val at = obj.optLong("atNs")
@@ -280,13 +339,14 @@ class CaptureService : Service() {
         try {
             when (cmd) {
                 "prepare" -> {
-                    if (state in filming || (state in inFlight && id == requested) || library.find(requested) != null) {
+                    if (paused || cameraOpening || state in filming || (state in inFlight && id == requested) || library.find(requested) != null) {
                         link?.changed()
                         return
                     }
                     current = JSONObject().put("state", "preparing").put("capture", requested).put("prepareRxNs", received)
                     identity.remember(current, owner.pin)
                     previewOpen = false
+                    focusState = null
                     val settings = obj.getJSONObject("config")
                     settings.put("capture", requested).put("device", identity.device)
                     recorder?.prepare(settings)
@@ -328,6 +388,7 @@ class CaptureService : Service() {
 
     private fun cancelPrepare() {
         recorder?.cancel(id)
+        hidden = false
         current = JSONObject().put("state", "idle").put("capture", "")
         peer?.let { identity.remember(current, it.pin) }
         previewOpen = false
@@ -337,6 +398,44 @@ class CaptureService : Service() {
     internal fun stopLocally() {
         if (state == "recording" || state == "starting")
             recorder?.stop(id, 0L, "手机端手动停止")
+    }
+
+    internal fun focus(view: FocusFrame, x: Float, y: Float, lock: Boolean) {
+        val focus = focusState ?: return
+        if (canFocus && focus.session == view.session && focus.canTap)
+            recorder?.focus(view, x, y, lock)
+    }
+
+    internal fun autoFocus(view: FocusFrame) {
+        val focus = focusState ?: return
+        if (canFocus && focus.session == view.session && focus.canAuto)
+            recorder?.autoFocus(view)
+    }
+
+    // A tap from the old screen must never release the camera of an incoming take.
+    internal fun pauseCamera() {
+        if (!active || scanning || paused || state in inFlight) return
+        paused = true
+        hidden = false
+        previewOpen = false
+        cameraOpening = false
+        focusState = null
+        link?.clearPreview()
+        recorder?.pausePreview()
+        changed()
+    }
+
+    internal fun resumeCamera() {
+        if (!active || scanning || !paused || state in inFlight) return
+        paused = false
+        preview()
+        changed()
+    }
+
+    internal fun hideLocal(hide: Boolean) {
+        if (!active || paused || state !in inFlight) return
+        hidden = hide
+        refresh?.invoke()
     }
 
     internal fun retry(id: String) {
@@ -383,6 +482,11 @@ class CaptureService : Service() {
         recorder?.close()
         recorder = null
         previewOpen = false
+        cameraOpening = false
+        paused = false
+        previewFailed = false
+        hidden = false
+        focusState = null
         current = JSONObject().put("state", "idle").put("capture", "")
         scanner = null
         foreground = false
