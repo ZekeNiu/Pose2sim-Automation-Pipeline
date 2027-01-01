@@ -8,7 +8,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent / "阶段功能清单.md"
-DEST = HERE.parents[1] / "outputs" / "MotionLab-阶段功能清单.html"
+DEST = HERE.parents[1] / "MotionLab-Local" / "MotionLab-阶段功能清单.html"
 STATUS = {"已具备", "部分可用", "待验证", "待实现", "按需", "待确认"}
 
 
@@ -104,7 +104,7 @@ def main():
             staged = Path(temp) / DEST.name
             staged.write_bytes(output)
             staged.replace(DEST)
-    print(f"{DEST.name}  {len(data['tasks'])} entries, {len(data['questions'])} review questions")
+    print(f"{DEST}  {len(data['tasks'])} entries, {len(data['questions'])} review questions")
 
 
 if __name__ == "__main__":

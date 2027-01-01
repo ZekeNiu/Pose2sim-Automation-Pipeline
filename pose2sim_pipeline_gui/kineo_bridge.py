@@ -397,7 +397,7 @@ def calibrate(
     log("核对相机、输入文件及解算组件。")
     cameras, fps = _describe(videos, known)
     runtime.verify_runtime(options.intrinsics == "moge")
-    scratch = assert_under_workspace(OUTPUTS_DIR / "_kineo")
+    scratch = assert_under_workspace(WORKSPACE_ROOT / ".lab" / "kineo")
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="solve-") as temporary:
         job = Path(temporary)

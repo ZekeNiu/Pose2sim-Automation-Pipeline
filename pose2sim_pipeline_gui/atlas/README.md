@@ -4,13 +4,14 @@
 
 ## 重建图谱
 
-1. 将上游版本 `b6da5cd4a98309b62ee9ffc7720c77a8e18cee40` 的 `MuscularSystem100.fbx` 和 `SkeletalSystem100.fbx` 放入同一目录。`build_atlas.py` 核对两份文件的 SHA-256。读取器只处理这个版本的 FBX 7400 节点、局部变换和材质。
+1. 将上游版本 `b6da5cd4a98309b62ee9ffc7720c77a8e18cee40` 的 `MuscularSystem100.fbx` 和 `SkeletalSystem100.fbx` 放入 `MotionLab-Local/build/atlas-work/`。`build_atlas.py` 核对两份文件的 SHA-256。读取器只处理这个版本的 FBX 7400 节点、局部变换和材质。
 2. 在独立构建环境使用 Python 3.11、NumPy 1.26.4、SciPy 1.15.3、fast-simplification 0.2.0。运行时直接读取 NPZ，构建依赖无需随应用分发。
 3. 在仓库根目录运行以下命令。检查新文件后再决定是否替换随程序分发的图谱。
 
 ```powershell
-python -B pose2sim_pipeline_gui/atlas/build_atlas.py outputs/atlas-work outputs/atlas-work/rebuilt.npz --audit outputs/atlas-work/material_audit.tsv
-python -B pose2sim_pipeline_gui/atlas/build_bones.py outputs/atlas-work outputs/atlas-work/bone_atlas.npz
+$work = 'MotionLab-Local/build/atlas-work'
+python -B pose2sim_pipeline_gui/atlas/build_atlas.py $work "$work/rebuilt.npz" --audit "$work/material_audit.tsv"
+python -B pose2sim_pipeline_gui/atlas/build_bones.py $work "$work/bone_atlas.npz"
 python -B -m pytest tests/test_lab_anatomy.py tests/test_lab_abdominal.py tests/test_lab_muscle_colors.py tests/test_lab_bone_atlas.py
 ```
 

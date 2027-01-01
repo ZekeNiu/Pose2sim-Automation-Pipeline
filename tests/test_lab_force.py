@@ -374,3 +374,20 @@ def test_export_requires_per_motion_pairing_and_handles_opt_out_or_broken_data(t
     web, book = report.generate_reports(trial, target, selected=motion)
     with closing(load_workbook(book, read_only=True)) as workbook:
         assert "force" not in _subjects(web)[0] and "统计摘要" in workbook.sheetnames
+
+
+def test_prior_storage_only_bridge_version_rechecks_entire_manifest(tmp_path, monkeypatch):
+    trial, settings, out, motion = _case(tmp_path, monkeypatch)
+    meta = json.loads((out/"metadata.json").read_text(encoding="utf-8"))
+    source = next(Path(name) for name in meta["signature_files"] if name.endswith("forcepose_bridge.py"))
+    current = file_hash(Path(bridge.__file__))
+    assert current in force._BRIDGE_V1
+    _write(source, "old adapter location code")
+    meta["input_signature"] = bridge.signature(settings, list(map(Path,meta["signature_files"])))
+    _write(out/"metadata.json",json.dumps(meta))
+    assert not force.load_force(trial,motion=motion).current
+    monkeypatch.setattr(force, "_BRIDGE_V1", (current, file_hash(source)))
+    source.unlink()
+    assert force.load_force(trial,motion=motion).linked
+    _write(trial/"videos"/settings.camera,"different recording")
+    assert not force.load_force(trial,motion=motion).current

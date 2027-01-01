@@ -158,6 +158,8 @@ def main() -> None:
     parser.add_argument("--preview", action="store_true", help="Allow drafts without the final documentation")
     args = parser.parse_args()
     payload = OUT / "runtime.zip"
+    if not payload.is_file():
+        raise FileNotFoundError(f"Restore the verified runtime cache at {payload} or run packaging/runtime.py first.")
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     write_icon()
     compile_launcher(payload, version)

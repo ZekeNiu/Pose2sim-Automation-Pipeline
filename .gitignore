@@ -1,6 +1,7 @@
 # User data and generated outputs
 /projects/**
 !/projects/.gitkeep
+/MotionLab-Local/
 /outputs/**
 !/outputs/.gitkeep
 /assets/checkerboards/generated/**

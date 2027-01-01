@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
-from .lab_ui import box, btn, check, label, line
+from .lab_ui import box, btn, label, line
 from .trial_recordings import TrialSheet, assess, camera_name
 
 
@@ -38,7 +38,6 @@ class RecordingEditor(QWidget):
         self.issues = label("", "status", True)
         self.issues.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.issues.setAccessibleName("机位核对结果")
-        self.same_take = check("确认属于同一次拍摄")
         self.save = btn("", None, primary=True)
         self.cancel = btn("取消", None)
         layout = QVBoxLayout(self)
@@ -46,8 +45,7 @@ class RecordingEditor(QWidget):
         layout.setSpacing(9)
         layout.addWidget(self.issues)
         layout.addWidget(line())
-        layout.addWidget(box(self.same_take, None, self.order, self.cancel, self.save))
-        self.same_take.toggled.connect(self._update)
+        layout.addWidget(box(None, self.order, self.cancel, self.save))
         self.set_items(draft.recordings)
 
     @property
@@ -64,9 +62,7 @@ class RecordingEditor(QWidget):
         occupied = {r.camera for r in self.items}
         self.available = [i for i in range(1, self.count + 1) if i not in occupied]
         self.order.setVisible(len(self.items) > 1 and 0 in occupied and bool(self.available))
-        self.same_take.setVisible(len(self.items) > 1)
-        self.same_take.setChecked(False)
-        self._update()
+        self.validate()
         self.changed.emit(new_previews)
 
     def choose(self, row, camera):
@@ -81,7 +77,8 @@ class RecordingEditor(QWidget):
             new_previews=False,
         )
 
-    def _update(self):
+    def validate(self) -> bool:
+        """Recheck the current draft when clips change and immediately before saving."""
         self.status = assess(self.result_sheet)
         problem = next(iter(self.status.conflicts), "")
         for item in self.items:
@@ -98,9 +95,7 @@ class RecordingEditor(QWidget):
         removed = {r.path for r in self.original.recordings} - {r.path for r in rows}
         message = problem
         if not problem:
-            if self.protected and (self.dirty or self.repair):
-                message = "原录像和已有结果将保留在历史中。重新分析前请核对校准。"
-            elif removed:
+            if removed and not self.protected:
                 message = "保存后，移出的原片将归档。"
             elif rows and all(item.camera for item in rows) and not self.status.ready:
                 message = self.status.issues[0]
@@ -108,9 +103,11 @@ class RecordingEditor(QWidget):
         self.issues.setText(message)
         self.issues.setToolTip(message)
         self.issues.setVisible(bool(message))
-        action = "确认分配" if self.status.ready else "暂存录像" if rows else "移除录像"
+        if len(rows) > 1:
+            action = "确认同次拍摄并分配" if self.status.ready else "确认同次拍摄并暂存"
+        else:
+            action = "确认分配" if self.status.ready else "暂存录像" if rows else "移除录像"
         self.save.setText(action)
-        self.save.setEnabled(
-            bool(rows or self.original.recordings) and (self.dirty or self.repair) and not problem
-            and (len(rows) < 2 or self.same_take.isChecked())
-        )
+        valid = bool(rows or self.original.recordings) and (self.dirty or self.repair) and not problem
+        self.save.setEnabled(valid)
+        return valid

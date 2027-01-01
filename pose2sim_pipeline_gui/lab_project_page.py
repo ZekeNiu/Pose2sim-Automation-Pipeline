@@ -1,16 +1,17 @@
 """Project picker. Categories are real folders, never an analysis workspace."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QFileSystemWatcher, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QListWidget, QListWidgetItem, QMenu,
     QStyle, QStyledItemDelegate,
 )
 
-from . import project_folders as folders, paths, trial_group as group
+from . import project_folders as folders, project_locations, paths, trial_group as group
 from .lab_projects import copy_project, demo_project, fresh
 from .lab_ui import box, btn, choice, col, confirm, icon, label, line, prompt, text_input
 from .workspace import ProjectWorkspace
@@ -75,6 +76,105 @@ class ProjectList(QListWidget):
 
 
 class ProjectPage:
+    def watch_projects(self):
+        self.project_watcher = QFileSystemWatcher(self)
+        self.project_timer = QTimer(self, singleShot=True, interval=350)
+        self.project_timer.timeout.connect(self.sync_projects)
+        self.project_watcher.directoryChanged.connect(self.schedule_sync)
+        self.location_issues = {}
+        self.syncing_projects = False
+        return self.sync_projects(startup=True)
+
+    def schedule_sync(self, *_):
+        # Only direct children of categories are monitored. Never watch frame trees.
+        self.project_timer.start()
+
+    def sync_projects(self, *, startup=False):
+        if self.syncing_projects:
+            return ""
+        if self.busy or (self.list.isVisible() and self.list.state() == QAbstractItemView.DraggingState):
+            self.schedule_sync()
+            return ""
+        self.project_timer.stop()
+        self.syncing_projects = True
+        try:
+            changes = project_locations.synchronize()
+            self.location_issues = changes.blocked
+            existing = set(self.project_watcher.directories())
+            wanted = {str(path) for path in changes.watched}
+            if existing - wanted:
+                self.project_watcher.removePaths(sorted(existing - wanted))
+            if wanted - existing:
+                self.project_watcher.addPaths(sorted(wanted - existing))
+            self.folder = changes.moved.get(self.folder, self.folder)
+            while self.folder and paths.PROJECTS_DIR / self.folder not in changes.watched:
+                self.folder = parent_of(self.folder)
+            name = self.prefs.value("recent", "") if startup else self.current_project
+            new = changes.moved.get(name, name)
+            if name and new != name and not startup:
+                self._follow_project(new)
+                self.message(f"项目已移动到「{new}」。")
+            elif name and (new in changes.blocked or new in changes.missing or
+                           not (paths.PROJECTS_DIR / new).is_dir()):
+                if not startup:
+                    self._detach_project()
+                self.message(changes.blocked.get(new, f"未找到「{name}」，原有结果和历史仍保留。"))
+                new = ""
+            selection = self.list.currentItem()
+            selected = selection.data(Qt.UserRole) if selection else None
+            scroll = self.list.verticalScrollBar().value()
+            self.refresh_picker()
+            if selected:
+                selected = changes.moved.get(selected, selected)
+                for index in range(self.list.count()):
+                    if self.list.item(index).data(Qt.UserRole) == selected:
+                        self.list.setCurrentRow(index)
+                        self.list.verticalScrollBar().setValue(scroll)
+                        break
+            self.update_controls()
+            if changes.issues:
+                self.message("\n".join(changes.issues))
+            return new
+        except (ValueError, OSError) as exc:
+            if self.workspace and not self.workspace.project_dir.is_dir():
+                self._detach_project()
+            if startup:
+                self.refresh_picker()
+            self.message(f"无法同步项目位置。{exc}")
+            return ""
+        finally:
+            self.syncing_projects = False
+
+    def _detach_project(self):
+        from .lab_trial_view import Page
+
+        self.workspace = self.trial = None
+        self.current_project = ""
+        self.layout_dirty = False
+        self.trials.clear()
+        self.setup.initial = None
+        self.video.set_trial(None, [])
+        self.go(Page.PROJECT)
+        self.update_controls()
+
+    def _follow_project(self, name):
+        """Rebind file-backed views while retaining edits to this measurement."""
+        old = self.workspace.project_dir
+        new = paths.PROJECTS_DIR / name
+        layout = self.placement.value() if self.layout_dirty else None
+        draft = self.video.editor.result_sheet if self.video.editor else None
+        index = self.trials.currentIndex()
+        self.choose_name(name, keep_fields=True)
+        if self.batch and 0 <= index < self.trials.count():
+            self.trials.setCurrentIndex(index)
+        if layout is not None:
+            self.placement.set_layout(layout)
+            self.layout_dirty = True
+        if draft:
+            rows = tuple(replace(r, path=new / r.path.relative_to(old))
+                         if r.path.is_relative_to(old) else r for r in draft.recordings)
+            self.video.edit(draft=replace(draft, recordings=rows))
+
     def project_page(self):
         self.folder = ""
         self.list = ProjectList()
@@ -137,11 +237,19 @@ class ProjectPage:
                 item = QListWidgetItem(icon("folder" if is_dir else "book"), Path(key).name, self.list)
                 item.setData(Qt.UserRole, key)
                 item.setData(Qt.UserRole + 1, is_dir)
-                item.setToolTip(str(paths.PROJECTS_DIR / key))
+                if key in getattr(self, "location_issues", {}):
+                    item.setToolTip(self.location_issues[key])
+                    item.setIcon(icon("folder" if is_dir else "book", "#955024"))
+                else:
+                    item.setToolTip(str(paths.PROJECTS_DIR / key))
                 if key == self.current_project:
                     self.list.setCurrentItem(item)
 
     def select_project(self, item):
+        issue = self.location_issues.get(item.data(Qt.UserRole))
+        if issue:
+            self.message(issue)
+            return
         if not item.data(Qt.UserRole + 1):
             name = item.data(Qt.UserRole)
             if name != self.current_project:
@@ -155,6 +263,9 @@ class ProjectPage:
         if not item:
             return
         key = item.data(Qt.UserRole)
+        if key in self.location_issues:
+            self.message(self.location_issues[key])
+            return
         if item.data(Qt.UserRole + 1):
             self.browse(key)
         else:
@@ -180,7 +291,7 @@ class ProjectPage:
         name, ok = text_input(self, "新建文件夹", "文件夹名称")
         if ok:
             folders.create_folder(child(self.folder, name))
-            self.refresh_picker()
+            self.sync_projects()
 
     def create(self):
         if not self.allow_trial_switch():
@@ -189,6 +300,7 @@ class ProjectPage:
         if ok:
             w = fresh(child(self.folder, name))
             w.create()
+            self.sync_projects()
             self.choose_name(w.name)
             self.open_project(w.name)
 
@@ -233,6 +345,9 @@ class ProjectPage:
         if not item:
             return
         key, directory = item.data(Qt.UserRole), item.data(Qt.UserRole + 1)
+        if key in self.location_issues:
+            self.message(self.location_issues[key])
+            return
         name = Path(key).name
         menu = QMenu(self.list)
         actions = {}

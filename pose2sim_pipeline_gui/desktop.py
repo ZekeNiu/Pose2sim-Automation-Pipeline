@@ -8,7 +8,7 @@ from datetime import datetime
 import sys
 import traceback
 
-from PySide6.QtCore import QSignalBlocker, Qt, QUrl, QTimer, QSize, QSettings
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QUrl, QTimer, QSize, QSettings
 from PySide6.QtGui import QDesktopServices, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -248,8 +248,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.setCentralWidget(
             box(rail, (col(bar, (sheet, 1), footer, gap=1, margins=(0, 0, 14, 3)), 1), gap=0, name="shell")
         )
-        self.refresh_picker()
-        name = self.prefs.value("recent", "")
+        name = self.watch_projects()
         if name and name in list_projects():
             try:
                 self.choose_name(name)
@@ -259,6 +258,11 @@ class LabWindow(TrialFlow, QMainWindow):
                 self.message(f"上次项目未能载入，请核对配置或选择其他项目。{exc}")
         self.go(Page.PROJECT)
         QTimer.singleShot(30, self.accelerator)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow() and hasattr(self, "project_timer"):
+            self.schedule_sync()
 
     def accelerator(self):
         self.gpu_status = enable_cuda()
@@ -526,6 +530,7 @@ class LabWindow(TrialFlow, QMainWindow):
         finally:
             if finish:
                 finish()
+            self.schedule_sync()
 
     def cancel(self):
         if self.cancel_fn:
@@ -629,7 +634,7 @@ class LabWindow(TrialFlow, QMainWindow):
 
         self.run_task(work, lambda _: self.message(f"{purpose}完成，请重启应用。"), finally_=self.check)
 
-    def choose_name(self, name):
+    def choose_name(self, name, *, keep_fields=False):
         if not name or self.busy:
             return
         incoming = ProjectWorkspace(name)
@@ -641,7 +646,7 @@ class LabWindow(TrialFlow, QMainWindow):
             self.confirmed_calibration = None
         self.workspace = incoming
         try:
-            self.reload_project()
+            self.reload_project(keep_fields=keep_fields)
         except Exception:
             self.workspace = previous
             if previous is not None and previous.name != name:
@@ -684,26 +689,33 @@ class LabWindow(TrialFlow, QMainWindow):
         self.to_video.setToolTip(summary)
         self.setup.summary.setToolTip(self.calibration_hint)
 
-    def reload_project(self):
+    def reload_project(self, *, keep_fields=False):
         w = self.workspace
         self.folder = w.name.rpartition("/")[0]
         self.refresh_picker()
         status = w.status()
         self.batch = status.is_batch
-        self.setup.load(
-            settings_from_config(w.name, load_config(w.project_dir / "Config.toml"))
-            if status.has_config
-            else PipelineSettings(w.name)
-        )
+        if keep_fields:
+            from dataclasses import replace
+            self.setup.settings = replace(self.setup.settings, project_name=w.name)
+            if self.setup.initial:
+                self.setup.initial = replace(self.setup.initial, project_name=w.name)
+        else:
+            self.setup.load(
+                settings_from_config(w.name, load_config(w.project_dir / "Config.toml"))
+                if status.has_config
+                else PipelineSettings(w.name)
+            )
         self.load_members()
         self.show_calibration_source(status)
         self.analysis_status.setText(status.summary_lines()[0])
         self.analysis_status.setToolTip("\n".join(status.summary_lines()))
-        self.addresses.clear()
-        self.cam_sync.setChecked(False)
-        self.offsets.clear()
-        self.record.setChecked(False)
-        self.full_run.setChecked(False)
+        if not keep_fields:
+            self.addresses.clear()
+            self.cam_sync.setChecked(False)
+            self.offsets.clear()
+            self.record.setChecked(False)
+            self.full_run.setChecked(False)
         self.change_trial()
         self.prefs.setValue("recent", w.name)
         self.prefs.sync()

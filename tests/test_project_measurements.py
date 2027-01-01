@@ -146,3 +146,58 @@ def test_legacy_unmarked_parent_after_moving_only_child(project):
     folders.move(source.name, "冬训/运动员 1/第一拍")
     original = workspace.ProjectWorkspace("冬训/运动员 1/第一拍")
     assert group.info(original).group_id == group.info(sibling).group_id
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_add_positions_to_existing_channels_without_retiring_results(project, monkeypatch, raw, reverse):
+    trial = project.project_dir
+    for i in (1, 2):
+        write(trial / f"videos/cam{i:02d}.mp4", f"working {i}".encode())
+        if raw:
+            write(trial / f"source/videos/cam{i:02d}.mov", f"raw {i}".encode())
+    write(trial / "calibration/scene.toml", b"prior calibration")
+    write(trial / "kinematics/jump.mot", b"prior motion")
+    write(trial / "pose/cam01_json/frame.json", b"prior pose")
+    write(project.output_dir / "reports/overview.html", b"prior report")
+    write(project.output_dir / "forcepose/cam01/latest.json", b"prior force")
+    lab_projects.remember_inputs(project)
+    before = snap(project)
+    stamps = {p:p.stat().st_mtime_ns for p in before}
+    group.save_layout(project, LAYOUT)
+    old = media.read_sheet(trial)
+    assert all(not r.camera for r in old.recordings)
+    draft = replace(old, recordings=tuple(replace(r, camera=3-i if reverse else i)
+                                         for i,r in enumerate(old.recordings,1)))
+    monkeypatch.setattr(workspace,"normalize_video",lambda *a: pytest.fail("unexpected encoding"))
+    assert media.keeps_inputs(trial,old,draft)
+    media.save_sheet(project,draft,original=old,preserve_history=True)
+    saved = media.read_sheet(trial)
+    names = ("侧方","正面") if reverse else ("正面","侧方")
+    assert saved.plan == names == group._plan(group.info(project).layout)
+    assert media.inspect_sheet(trial,saved,verify=True).complete
+    assert media.inspect_sheet(trial,saved).complete
+    assert not group.calibration_changed(trial) and not lab_projects.inputs_changed(project)
+    assert not (paths.WORKSPACE_ROOT / ".lab/history" / project.name).exists()
+    assert before.items() <= snap(project).items()
+    assert all(p.stat().st_mtime_ns == t for p,t in stamps.items())
+    changed = replace(saved, recordings=tuple(replace(r,camera=3-r.camera) for r in saved.recordings))
+    assert not media.keeps_inputs(trial,saved,changed)
+
+
+def test_same_names_from_different_source_are_not_annotations(project,tmp_path):
+    old = analysed(project,tmp_path)
+    new = write(tmp_path / "fresh/cam01.mp4",b"unrelated")
+    draft = replace(old, recordings=(media.Recording(new,1),old.recordings[1]))
+    assert not media.keeps_inputs(project.project_dir,old,draft)
+    media.save_sheet(project,draft,original=old,preserve_history=True)
+    assert not project.status().has_kinematics and group.info(project).calibration_changed
+    assert next((paths.WORKSPACE_ROOT/".lab/history"/project.name).rglob("jump.mot")).read_bytes()==b"motion"
+
+
+def test_changed_during_confirmation_cannot_silently_retire_analysis(project,tmp_path):
+    old = analysed(project,tmp_path)
+    swap = replace(old,recordings=tuple(replace(r,camera=3-r.camera) for r in old.recordings))
+    before = snap(project)
+    with pytest.raises(ValueError,match="重新打开"):
+        media.save_sheet(project,swap,original=old,preserve_history=True,allow_archive=False)
+    assert snap(project)==before

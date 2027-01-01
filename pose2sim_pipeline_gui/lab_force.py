@@ -313,6 +313,20 @@ def read_samples(result, meta) -> ForceSeries:
     return ForceSeries(result, settings, times, newtons, per_kg, segments, edge, frames)
 
 
+# The v1 manifest included the *entire* adapter. The only change between
+# these reviewed builds is result_root (where reports are stored). Retain
+# each released source digest including its original line endings. Unknown
+# adapter edits require a fresh review before linking an older report.
+_BRIDGE_V1 = (
+    "a198579006996b41fd3104e0f394511bafa898b3669a80b9475d7a5d1c95e928",  # through 0.11
+    "013b361ebbf5eef0f67162d9e7a03859bcdb67759100e16af28603a0a4f4236b",
+    "30b57e651f73052b0c386db122f5f505b6cb1ac7e8f4d0fed6c6a0bac6e57a87",  # 0.12
+    "e3ba5401783fbf89040c9f5db8b6230f268344b63fbbda4f037d1a9463b31b5d",
+    "3487a5b85ae93edd07a0f2ca779b39d38105fcedaa312f303ca0f74f7f4f2986",  # 0.12.1
+    "65eeeed0f662d0438e257f4be1b2014ef614c4364878502aca1ba3b0469af8c4",
+)
+
+
 def _current(trial, settings, meta, stop, original):
     """Recompute v1 signatures using original *labels* and local file *contents*.
 
@@ -369,15 +383,24 @@ def _current(trial, settings, meta, stop, original):
         return False
     digest = hashlib.sha256(json.dumps(settings.to_dict(), sort_keys=True).encode())
     digest.update(bridge.ADAPTER_VERSION.encode())
+    candidates = [digest]
     for name in sorted(inventory):
         if stop.is_set():
             return False
         content = file_hash(inventory[name])
         if inventory[name] == bridge.WEIGHTS_PATH and content != meta["model_sha256"]:
             return False
-        digest.update(str(name).encode("utf-8"))
-        digest.update(content.encode())
-    return digest.hexdigest() == meta["input_signature"]
+        # Recompute complete historical manifests with the same data, labels,
+        # worker, preprocessing, model and settings. No archived path is read.
+        versions = (content,)
+        if (inventory[name] == Path(bridge.__file__) and content in _BRIDGE_V1
+                and bridge.ADAPTER_VERSION == "forcepose-2d-v1"):
+            versions = _BRIDGE_V1
+            candidates = [digest.copy() for _ in versions]
+        for i, candidate in enumerate(candidates):
+            candidate.update(str(name).encode("utf-8"))
+            candidate.update((content if len(versions) == 1 else versions[i]).encode())
+    return any(candidate.hexdigest() == meta["input_signature"] for candidate in candidates)
 
 
 def motion_intervals(trial, series, meta, motion, stop=None):

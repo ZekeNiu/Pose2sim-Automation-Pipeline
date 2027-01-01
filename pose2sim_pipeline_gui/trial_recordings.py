@@ -218,7 +218,7 @@ def inspect_sheet(trial, sheet, *, verify=False):
         label = camera_name(sheet.plan, item.camera)
         files = [("原片", item.path, item.original_stat, item.digest)]
         if result.ready:
-            target = trial / "videos" / f"cam{item.camera:02d}.mp4"
+            target = _working_path(trial, item)
             working.add(target)
             files.append(("工作录像", target, item.working_stat, item.working_digest))
         for kind, path, stamp, digest in files:
@@ -396,6 +396,123 @@ def _prepare(folder, trial, sheet, previous):
     _write(folder, staged)
 
 
+def _working_path(trial, row):
+    # An old project can contain only a working AVI/MOV and no separate raw copy.
+    mp4 = trial / "videos" / f"cam{row.camera:02d}.mp4"
+    if not mp4.exists() and row.digest and row.digest == row.working_digest:
+        return trial / "videos" / row.path.name
+    return mp4
+
+
+def _annotation_order(trial, previous, draft):
+    """Pair operator-selected positions with unchanged, existing analysis channels."""
+    if not draft.recordings or not assess(draft).ready:
+        return None
+    old = {r.path: r for r in previous.recordings}
+    if len(old) != len(draft.recordings) or set(old) != {r.path for r in draft.recordings}:
+        return None
+    active = videos(trial)
+    if len(active) != len(old):
+        return None
+    if previous.trial_id:
+        # An explicit swap of *known* channels is a correction of analysis inputs.
+        if any(old[r.path].camera != r.camera for r in draft.recordings):
+            return None
+        if not inspect_sheet(trial, previous).ready:
+            return None
+        return tuple(range(len(active)))
+    order = {}
+    for r in draft.recordings:
+        match = re.fullmatch(r"cam([0-9]{2})", r.path.stem)
+        if not match or r.path.parent not in (trial / RAW, trial / "videos"):
+            return None
+        channel = int(match[1])
+        if not 1 <= channel <= len(active) or channel in order:
+            return None
+        work = active[channel-1]
+        if work.stem != r.path.stem or (work != r.path and work.suffix.lower() != ".mp4"):
+            return None
+        if not draft.plan and channel != r.camera:
+            return None
+        order[channel] = r.camera - 1
+    return tuple(order[i+1] for i in range(len(active)))
+
+
+def keeps_inputs(trial, previous, draft):
+    """Cheap preflight for the save prompt. Content is verified by the worker."""
+    return _annotation_order(trial, previous, draft) is not None
+
+
+def _save_annotation(trial, previous, final, member, order):
+    from .trial_group import publishing_member
+
+    if previous.trial_id:
+        if not inspect_sheet(trial, previous, verify=True).ready:
+            raise ValueError("录像内容已变化，请重新打开项目核对原片。")
+        # Preserve verified evidence even if the editor rebuilt the rows.
+        rows = {r.path: r for r in previous.recordings}
+        final = replace(final, recordings=tuple(rows[r.path] for r in final.recordings))
+    else:
+        if final.plan:
+            final = replace(final, plan=tuple(final.plan[i] for i in order))
+            if member.layout:
+                slots = member.layout["cameras"]
+                member = replace(member, layout=dict(member.layout, cameras=[slots[i] for i in order]))
+        incoming = {r.camera: r for r in final.recordings}
+        work = videos(trial)
+        rows = []
+        for number, position in enumerate(order, 1):
+            item = incoming[position+1]
+            source, active = item.path, work[number-1]
+            if any(p.resolve() != p or not p.is_file() for p in (source, active)):
+                raise ValueError("原片或工作录像位置异常，请核对项目目录。")
+            raw_stat, active_stat = _stamp(source), _stamp(active)
+            raw_digest = _digest(source)
+            digest = raw_digest if source == active else _digest(active)
+            if (not raw_stat[0] or not active_stat[0] or
+                    raw_stat != _stamp(source) or active_stat != _stamp(active)):
+                raise ValueError("核对期间录像发生变化，请重新打开项目。")
+            rows.append(Recording(source, number, item.origin or str(source), raw_digest, digest,
+                                  raw_stat, active_stat))
+        final = replace(final, recordings=tuple(rows))
+        result = assess(final)
+        if result.conflicts:
+            raise ValueError("\n".join(result.conflicts))
+        _check_other_trials(trial, final, previous, final.recordings)
+    record = trial / RECORD
+    if assert_under_workspace(record) != record:
+        raise ValueError("原片目录指向其他位置。")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=trial, prefix=".annotate-") as tmp:
+        stage = Path(tmp)
+        _write(stage, final)
+        copies = []
+        for row in final.recordings:
+            if row.path.parent == trial / RAW:
+                continue
+            dst = record.parent / row.path.name
+            if dst.exists() or dst.is_symlink():
+                raise ValueError(f"原片位置已占用，请先核对 {dst.name}。")
+            copy = stage / RAW / row.path.name
+            shutil.copy2(row.path, copy)
+            if _digest(copy) != row.digest or _stamp(copy) != row.original_stat:
+                raise ValueError("未能完整保留原片，请检查剩余空间。")
+            copies.append((copy, dst))
+        if read_sheet(trial) != previous:
+            raise ValueError("录像记录已更新，请重新打开项目。")
+        moved = []
+        try:
+            with publishing_member(trial, replace(member, legacy_layout=False)):
+                for copy, dst in copies:
+                    copy.rename(dst)
+                    moved.append((copy, dst))
+                (stage / RECORD).replace(record)
+        except Exception:
+            for copy, dst in reversed(moved):
+                dst.rename(copy)
+            raise
+
+
 def _replace_inputs(w, runs, current, final, previous):
     """Commit a corrected take with its entire prior input/result set recoverable."""
     from datetime import datetime
@@ -432,7 +549,7 @@ def _replace_inputs(w, runs, current, final, previous):
             shutil.rmtree(_safe(stage), ignore_errors=True)
 
 
-def save_sheet(w, sheet, *, target_name="", original=None, preserve_history=False):
+def save_sheet(w, sheet, *, target_name="", original=None, preserve_history=False, allow_archive=True):
     """Prepare away from live directories and publish only after all checks."""
     from .analysis_run import _exclusive
     from .trial_group import _identified, _plan, publishing_member, register_revision
@@ -466,6 +583,12 @@ def save_sheet(w, sheet, *, target_name="", original=None, preserve_history=Fals
         if current.layout and _plan(current.layout) != final.plan:
             raise ValueError("机位布置与录像计划不一致，请先在机位页完成调整。")
         if archived:
+            order = _annotation_order(trial, previous, final)
+            if order is not None:
+                _save_annotation(trial, previous, final, current, order)
+                return w
+            if not allow_archive:
+                raise ValueError("原录像或结果已改变。请重新打开项目，核对后再保存。")
             _replace_inputs(w, runs, current, final, previous)
             return w
         for p in (trial / RAW, trial / "videos", trial / "source/_archive"):

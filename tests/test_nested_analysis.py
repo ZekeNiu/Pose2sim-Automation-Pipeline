@@ -66,8 +66,9 @@ def test_review_creates_sibling_even_for_batch_child(monkeypatch, child):
 
 
 def _batch(tmp_path, monkeypatch):
+    # Establish the legacy batch boundary before the force result is written.
+    (tmp_path / "original/projects/project/videos").mkdir(parents=True)
     trial, _, out, motion = _case(tmp_path, monkeypatch)
-    (trial.parent / "videos").mkdir()
     return trial, out, motion
 
 
@@ -99,7 +100,7 @@ def test_single_project_force_result_with_other_owner_is_not_reassigned(tmp_path
     trial.rename(paths.PROJECTS_DIR / "训练/test")
     manual = paths.OUTPUTS_DIR / "训练/test/forcepose"
     manual.parent.mkdir(parents=True)
-    out.parents[1].rename(manual)
+    lab_projects._publish_project(out.parents[1], manual)
     assert force.load_force(paths.PROJECTS_DIR / "训练/test") is None
     tree.move("训练/test", "训练/一组/test")
     assert force.load_force(paths.PROJECTS_DIR / "训练/一组/test") is None
@@ -115,7 +116,7 @@ def test_force_move_rollback_and_single_project_origin(tmp_path, monkeypatch):
     trial.rename(standalone)
     force_root = paths.OUTPUTS_DIR / key / "forcepose"
     force_root.parent.mkdir(parents=True)
-    out.parents[1].rename(force_root)
+    lab_projects._publish_project(out.parents[1], force_root)
     folder = force_root / "cam01/run"
     meta = json.loads((folder / "metadata.json").read_bytes())
     meta["source_video"] = str(standalone / "videos/cam01.mp4")

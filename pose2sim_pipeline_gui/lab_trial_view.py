@@ -276,7 +276,9 @@ class TrialFlow(ProjectPage):
             self.open_video()
             self.message(f"已保存「{target.name}」的录像。")
 
-        self.run_task(lambda log: save_sheet(w, draft, original=original, preserve_history=True), done,
+        approved = self.video.archive_approval is draft
+        self.run_task(lambda log: save_sheet(w, draft, original=original, preserve_history=True,
+                                              allow_archive=approved), done,
                       finally_=lambda: self.video.retry() if self.failure else None)
 
     def needs_calibration(self):

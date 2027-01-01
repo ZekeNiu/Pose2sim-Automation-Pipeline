@@ -7,9 +7,10 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 
+from runtime import APPS, OUT, ROOT
 
-OUT = Path(__file__).resolve().parents[1] / "outputs" / "_installer"
 SETUP = OUT / "MotionLab-Setup-x64.exe"
 
 
@@ -34,22 +35,24 @@ def isolated_env(root: Path, install: Path) -> dict[str, str]:
 
 
 def main() -> None:
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     parser = argparse.ArgumentParser()
     parser.add_argument("--keep", action="store_true", help="Keep the extracted installation")
     parser.add_argument(
-        "--portable", action="store_true", help="Deliver the tested copy at outputs/_installer/MotionLab"
+        "--portable", action="store_true", help="Keep a tested installation under MotionLab-Local/apps"
     )
     parser.add_argument("--model-home", type=Path, help="Run the sample using an existing, verified TORCH_HOME")
     parser.add_argument(
-        "--portable-name", default="MotionLab", help="New directory name inside the build directory"
+        "--portable-name", default=f"MotionLab-{version}",
+        help="New directory under MotionLab-Local/apps (default: %(default)s)"
     )
     args = parser.parse_args()
     if Path(args.portable_name).name != args.portable_name or args.portable_name in {"", ".", ".."}:
-        parser.error("Expected a single empty directory name")
+        parser.error("Expected one new directory name under MotionLab-Local/apps")
     if args.keep:
         verify_setup(args, Path(tempfile.mkdtemp(prefix="qa-", dir=OUT)))
         return
-    # The portable application lives alongside this scratch workspace.
+    # The portable application is outside this scratch workspace.
     # Only the freshly created, private test directory is disposable.
     with tempfile.TemporaryDirectory(prefix="qa-", dir=OUT) as scratch:
         root = Path(scratch).resolve()
@@ -59,7 +62,9 @@ def main() -> None:
 
 
 def verify_setup(args, root: Path) -> None:
-    install = OUT / args.portable_name if args.portable else root / "MotionLab 桌面"
+    if args.portable:
+        APPS.mkdir(exist_ok=True, parents=True)
+    install = APPS / args.portable_name if args.portable else root / "MotionLab 桌面"
     if install.exists():
         raise FileExistsError(f"Please preserve the existing portable copy: {install}")
     env = isolated_env(root, install)
@@ -207,10 +212,11 @@ app.processEvents()
 editor = window.video.editor
 assert editor and editor.isVisible() and not editor.isWindow()
 assert [r.camera for r in editor.items] == [0, 0]
+assert editor.save.isEnabled() and editor.save.text() == "确认同次拍摄并暂存"
 assert all("设备" in tile.caption.text() for tile in window.video.tiles)
 window.video.tiles[0].picker.setCurrentIndex(2)
 editor.order.click()
-editor.same_take.click()
+assert editor.save.isEnabled() and editor.save.text() == "确认同次拍摄并分配"
 editor.save.click()
 settle()
 assert not window.video.editor and len(window.video.tiles) == 2

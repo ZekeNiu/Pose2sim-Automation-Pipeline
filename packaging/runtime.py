@@ -17,7 +17,9 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-OUT = ROOT / "outputs" / "_installer"
+LOCAL = ROOT / "MotionLab-Local"
+OUT = LOCAL / "build"
+APPS = LOCAL / "apps"
 LOCK = HERE / "runtime-versions.txt"
 SITE = "runtime/Lib/site-packages/"
 CPYTHON = "cpython-3.11.15-windows-x86_64-none"
@@ -205,7 +207,7 @@ def main() -> None:
     parser.add_argument("--site", type=Path, default=OUT / "pypi")
     parser.add_argument("--python-dir", type=Path, default=OUT / "uv-python" / CPYTHON)
     parser.add_argument("--opensim-archive", type=Path)
-    parser.add_argument("--pose2sim-wheel", type=Path, default=ROOT / "outputs" / "_upgrade_pose2sim_051" / P2S)
+    parser.add_argument("--pose2sim-wheel", type=Path)
     parser.add_argument("--ffmpeg-dir", type=Path, default=Path(shutil.which("ffmpeg") or ".").parent)
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)

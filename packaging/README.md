@@ -1,6 +1,15 @@
 # Windows x64 桌面版构建
 
-给用户的操作说明在 [安装与迁移](../docs/安装与迁移.md)。以下命令在源码根目录的 PowerShell 中运行。打包工作区和构建产物均位于已忽略的 `outputs/_installer`。
+给用户的操作说明在 [安装与迁移](../docs/安装与迁移.md)。以下命令在源码根目录的 PowerShell 中运行。`outputs/` 只用于项目结果。本机构建、程序与交付资料放在独立的 `MotionLab-Local/` 中，不提交到 Git。
+
+| 相对于 `MotionLab-Local/` 的路径 | 用途 |
+| --- | --- |
+| `build/` | 运行时缓存、编译工具、安装包暂存和隔离测试 |
+| `apps/MotionLab-0.12.1/` | 供桌面快捷方式启动的免注册程序，各版本独立 |
+| `deliveries/MotionLab_0.12.1/` | 本版验证通过的安装包、摘要和核验记录 |
+| `MotionLab-阶段功能清单.html` | 运行 `python -B docs/checklist/render.py` 生成的离线清单 |
+
+表中以 0.12.1 为例。后续版本按 `pyproject.toml` 的实际版本替换目录名。迁移旧构建目录时，先区分仍在使用的程序、构建缓存与待核验资料。增量构建可将已核对的 `runtime.zip` 放入 `MotionLab-Local/build/` 后直接复用。
 
 ## 增量构建
 
@@ -11,17 +20,17 @@ python -B -X utf8 packaging\build.py
 python -B -X utf8 packaging\test_setup.py
 ```
 
-构建会生成 `MotionLab-Setup-x64.exe` 和同名 `.sha256` 文件。开发中暂缺部分说明文档时可对构建命令加 `--preview`，此命令也会重建同名安装器。只有在所有文件齐备、去掉该标志并重新验证后才可交付。构建根目录中的 `MotionLab.exe` 是中间产物，需与安装器展开的目录树配套运行。
+构建会在 `MotionLab-Local/build/` 生成 `MotionLab-Setup-x64.exe` 和同名 `.sha256` 文件。开发中暂缺部分说明文档时可对构建命令加 `--preview`，此命令也会重建同名暂存包。只有在所有文件齐备、去掉该标志并重新验证后才可交付。构建根目录中的 `MotionLab.exe` 是中间产物，需与安装器展开的目录树配套运行。
 
 `test_setup.py` 使用全新的临时安装目录、工作区和精简 PATH。脚本以 `/S /PORTABLE` 静默安装，跳过注册表和系统快捷方式，检查启动器、真实 OpenSim 模型、示例视频、Caliscope、桌面窗口和工作区保留，并验证环境管理菜单和联合校准选项。最后运行卸载程序并清理临时测试目录。加 `--keep` 可保留安装副本。加 `--model-home <目录>` 可使用已校验的平衡档模型执行完整示例，目录应为 `hub` 的上一级。
 
-要生成便于直接运行的本机免注册副本，使用 `python -B -X utf8 packaging\test_setup.py --portable --portable-name MotionLab-0.12.0`。程序写入 `outputs/_installer/MotionLab-0.12.0` 并保留验证过的目录，入口为 `MotionLab.exe`。已有同名目录时会停止，避免覆盖旧副本。后续交付按实际版本替换目录名。此模式不写系统快捷方式，验证通过后需将本机已有的 MotionLab 桌面快捷方式、工作目录和图标一并更新到新目录，并从快捷方式核实实际运行版本。
+要生成便于直接运行的本机免注册副本，使用 `python -B -X utf8 packaging\test_setup.py --portable --portable-name MotionLab-0.12.1`。程序写入 `MotionLab-Local/apps/MotionLab-0.12.1/` 并保留验证过的目录，入口为 `MotionLab.exe`。已有同名目录时会停止，避免覆盖旧副本。此模式不写系统快捷方式，验证通过后需将本机已有的 MotionLab 桌面快捷方式、工作目录和图标一并更新到新目录，并从快捷方式核实实际运行版本。
 
 ### 交付后收尾
 
-- `outputs/_installer` 同时容纳构建输入、暂存文件和可能由桌面直接启动的程序。保留增量构建用的 `runtime.zip`，按重建成本决定下载缓存的去留。不要整目录清理。
-- 默认保留当前和上一稳定版的完整程序。清理更早的免注册版前，核对 `.portable`、程序版本、独立安装包摘要、运行进程、用户新增文件、桌面入口与回退依赖。优先使用对应版本的卸载程序。旧快捷方式要等恢复到原路径后才能使用。
-- 正式交付目录的安装包及摘要核验通过后，可以回收同内容的暂存包。再次运行 `test_setup.py` 前，先构建当前源码，或在源码与交付版本相符时把该版安装包和摘要放回 `outputs/_installer`。验证脚本会核对源码与安装内容。
+- 把通过验证的安装包、摘要与核验记录归入 `MotionLab-Local/deliveries/MotionLab_0.12.1/`。核对归档包的 SHA-256 后，可回收同内容的暂存包。再次运行 `test_setup.py` 前，先构建当前源码，或在源码与交付版本相符时把该版安装包和摘要放回 `MotionLab-Local/build/`。验证脚本会核对源码与安装内容。
+- 保留 `build/runtime.zip` 供增量构建，按重建成本决定下载缓存的去留。保留 `apps/` 下当前和上一稳定版的完整程序。核对运行进程、桌面入口、程序版本及回退依赖后再处理旧安装包。移走程序后，指向旧路径的快捷方式也需更新。
+- 清理更早的免注册程序前，核对 `.portable`、程序版本、用户新增文件和回退依赖。优先使用对应版本的卸载程序。
 - 按[工作空间管理](../docs/工作空间管理.md)复核临时安装、开发候选及测试资料。保留仍被复测读取的输入和关键证据。
 
 构建机有 Visual Studio 2022 或更新版的 MSVC x64 工具时，打包器将 `geometry.cpp` 编译为本机显示加速库，并将它列入安装、卸载清单。MSVC 仅用于构建。找不到工具链时使用 NumPy 与 SciPy 实现。运行速度随构建方式而异，发布验证应记录实际加载的实现。
@@ -31,7 +40,7 @@ python -B -X utf8 packaging\test_setup.py
 构建机还需 [uv](https://docs.astral.sh/uv/)、Gyan FFmpeg 8.1.1 full x64 和联网能力。FFmpeg 目录需保留原包的 `README.txt`、`LICENSE` 与 `bin` 子目录。以下步骤使用全新、独立的 uv 目录，保留现有 Python 与 Conda 环境。
 
 ```powershell
-$out = Join-Path (Get-Location) 'outputs\_installer'
+$out = Join-Path (Get-Location) 'MotionLab-Local\build'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $env:UV_CACHE_DIR = Join-Path $out 'uv-cache'
 $env:UV_PYTHON_INSTALL_DIR = Join-Path $out 'uv-python'

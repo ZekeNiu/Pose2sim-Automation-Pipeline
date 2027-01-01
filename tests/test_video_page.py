@@ -124,13 +124,13 @@ def test_unknown_plan_assign_and_retry_preserves_new_material(page, clips, monke
     assert len(page.editor.items) == 2 and not page.editor.result_sheet.plan
     assert not any(r.camera for r in page.editor.items)
     page.editor.order.click()
-    page.editor.same_take.click()
+    assert page.editor.save.text() == "确认同次拍摄并分配"
     page.editor.save.click()
     assert not page.editor and page.allow_leave()
     page.retry()
     assert [r.camera for r in page.editor.items] == [1, 2]
     assert [r.path for r in page.editor.items] == clips
-    page.editor.same_take.click()
+    assert page.editor.save.text() == "确认同次拍摄并分配"
     page.editor.save.click()
     assert len(saved) == 2
     original, draft, name = saved[-1]
@@ -276,7 +276,7 @@ def test_malformed_drop_does_not_publish_or_replace_existing_slots(page, clips, 
     assert not page.editor and not changes and "无法添加" in page.issue.text()
     page.add_files([clips[1]], camera=1)
     assert "归档" in page.editor.issues.text()
-    assert not page.issue.isVisible() and not page.editor.same_take.isVisible()
+    assert not page.issue.isVisible() and page.editor.save.text() == "暂存录像"
     assert page.editor.save.isEnabled()
     page.editor.cancel.click()
     assert not page.editor and not changes and page.tiles[0].recording.camera == 1

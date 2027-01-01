@@ -81,10 +81,12 @@ def find_pose_directory(trial: Path, camera: Path) -> Path | None:
 
 
 def result_root(trial: Path, camera: str) -> Path:
+    from .project_folders import is_category
+
     relative = trial.resolve().relative_to(PROJECTS_DIR.resolve())
     # Only remaining components inside a project are batch-trial names.
     depth = 1
-    while depth < len(relative.parts) and (PROJECTS_DIR.joinpath(*relative.parts[:depth]) / ".motionlab-folder").is_file():
+    while depth < len(relative.parts) and is_category(PROJECTS_DIR.joinpath(*relative.parts[:depth])):
         depth += 1
     return OUTPUTS_DIR.joinpath(*relative.parts[:depth]) / "forcepose" / Path(*relative.parts[depth:]) / Path(camera).stem
 

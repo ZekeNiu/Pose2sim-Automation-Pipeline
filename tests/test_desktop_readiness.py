@@ -328,7 +328,7 @@ def immediate_job(work, done, finally_=None, cancel=None):
 
 
 def test_environment_navigation_probes_once_per_window(ui, status, monkeypatch, tmp_path):
-    from pose2sim_pipeline_gui import desktop
+    from pose2sim_pipeline_gui import desktop, paths
 
     register, wait = ui
     calls = []
@@ -343,6 +343,10 @@ def test_environment_navigation_probes_once_per_window(ui, status, monkeypatch, 
     )
     for i in (1, 2):
         root = tmp_path / str(i)
+        # The directory watcher also loads the workspace-local position index.
+        for key, folder in (("WORKSPACE_ROOT", ""), ("PROJECTS_DIR", "projects"),
+                            ("OUTPUTS_DIR", "outputs"), ("GENERATED_CHECKERBOARD_DIR", "boards")):
+            monkeypatch.setattr(paths, key, root / folder)
         monkeypatch.setattr(desktop, "WORKSPACE_ROOT", root)
         monkeypatch.setattr(readiness, "WORKSPACE_ROOT", root)
         window = register(desktop.LabWindow())

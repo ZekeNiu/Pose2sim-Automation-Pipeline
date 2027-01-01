@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from . import trial_recordings
 from .lab_canvas import CameraView
 from .lab_projects import videos
 from .lab_recording_dialog import RecordingEditor, folder_hint
@@ -254,7 +255,7 @@ class VideoPage(QWidget):
     def __init__(self):
         super().__init__()
         self.tiles = []
-        self.path = self.pending = self.editor = None
+        self.path = self.pending = self.editor = self.archive_approval = None
         self.history = btn("历史", None, kind="flat")
         self.notes = btn("备注", self._note, "book", kind="flat")
         self.import_clips = btn("导入录像", self.browse, "add")
@@ -554,15 +555,9 @@ class VideoPage(QWidget):
         if not source.camera or assess(draft).conflicts:
             self.edit(draft=draft)
             return
-        if self.protected:
-            action = "交换" if destination is not None else "调整"
-            if not confirm(
-                self, f"{action}机位",
-                f"保存「{self._title}」的新对应关系？原录像和已有结果将保留在历史中。请核对校准后重新分析。",
-                action + "并保存",
-            ):
-                return
-        self._save(draft)
+        action = "交换" if destination is not None else "调整"
+        if self._confirm_change(draft, action + "机位", action + "并保存"):
+            self._save(draft)
 
     def remove(self, row):
         if not self.editable:
@@ -572,10 +567,10 @@ class VideoPage(QWidget):
         if self.editor:
             self.editor.set_items(rows)
             return
-        warning = "原录像和已有结果将保留在历史中。" if self.protected else "原片将归档。"
+        draft = replace(self.sheet, recordings=tuple(rows))
         filename = Path(source.origin or source.path).name
-        if confirm(self, "移除录像", f"从「{self._title}」移除「{filename}」？{warning}", "移除"):
-            self._save(replace(self.sheet, recordings=tuple(rows)))
+        if self._confirm_change(draft, "移除录像", "移除", filename):
+            self._save(draft)
 
     def edit(self, *, draft=None, paths=()):
         if not self.editable:
@@ -626,14 +621,43 @@ class VideoPage(QWidget):
             self._cancel()
         return True
 
+    def _confirm_change(self, draft, title, action, removed=""):
+        """Check protected inputs on commit only, never during preview or assignment."""
+        try:
+            archive = self.protected and not trial_recordings.keeps_inputs(self.path, self.sheet, draft)
+        except (OSError, ValueError) as exc:
+            self.problem(f"无法核对原录像，请检查文件后重试。{exc}")
+            return False
+        if removed:
+            text = f"从「{self._title}」移除「{removed}」？"
+            if not self.protected:
+                text += "原片将归档。"
+        elif archive:
+            text = f"保存「{self._title}」的录像更改？"
+        else:
+            return True
+        if archive:
+            text += "原录像和已有结果将保留在历史中。请核对校准后重新分析。"
+        approved = confirm(self, title, text, action)
+        if approved and archive:
+            self.archive_approval = draft
+        return approved
+
     def _accept(self):
+        if not self.editor.validate():
+            return
         draft = self.editor.result_sheet
+        if not self._confirm_change(draft, "更改录像", "保存更改"):
+            return
         self._cancel()
         self._save(draft)
 
     def _save(self, draft):
         self.pending = draft
-        self.save_requested.emit(self.sheet, draft, "")
+        try:
+            self.save_requested.emit(self.sheet, draft, "")
+        finally:
+            self.archive_approval = None
 
     def retry(self):
         if self.pending:
