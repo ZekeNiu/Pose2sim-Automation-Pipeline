@@ -44,8 +44,13 @@ class MainActivity : Activity(), ServiceConnection {
             val s = service ?: return@setOnClickListener
             when {
                 s.state in filming -> s.stopLocally()
+                s.joinNetwork != null -> {
+                    if (WifiJoin.permitted(this)) s.acceptWifi()
+                    else requestPermissions(WifiJoin.permissions(), 23)
+                }
                 s.scan -> s.disconnect()
                 !s.active -> launch(false)
+                !s.paired && s.state in setOf("ready", "preparing") -> s.disconnect()
                 !s.paired -> launch(true)
                 s.state in setOf("ready", "preparing") -> brightness()
                 else -> library()
@@ -87,7 +92,10 @@ class MainActivity : Activity(), ServiceConnection {
         if (!preparing || !s.paired)
             actions[if (window.attributes.screenBrightness == 0.15f) "恢复亮度" else "调暗屏幕"] = ::brightness
         if (!s.paired || preparing) actions["手机原片"] = ::library
-        if (!s.active || s.paired) actions["重新扫码"] = { launch(true) }
+        if (!preparing && !s.scan) actions["重新扫码"] = {
+            s.declineWifi("已取消加入网络")
+            launch(true)
+        }
         if (!s.mic && !preparing)
             actions["允许电脑开启录音"] = { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 22) }
         if (s.active && !s.scan) actions["断开连接"] = { s.disconnect() }
@@ -98,7 +106,13 @@ class MainActivity : Activity(), ServiceConnection {
                 .setPositiveButton("取消配对") { _, _ -> s.disconnect(forget = true) }.show()
         }
         val entries = actions.keys.toTypedArray()
-        overlay = AlertDialog.Builder(this).setTitle("${getString(R.string.brand)}  ${BuildConfig.VERSION_NAME}")
+        val info = TextView(this).apply {
+            val d = resources.displayMetrics.density
+            setPadding((24*d).toInt(), (20*d).toInt(), (22*d).toInt(), (12*d).toInt())
+            text = "${getString(R.string.brand)}   ${BuildConfig.VERSION_NAME}\n${Build.MODEL} · ${s.library.device.take(4).uppercase()}    可用 %.1f GB".format(filesDir.usableSpace/1e9)
+            textSize = 16f
+        }
+        overlay = AlertDialog.Builder(this).setCustomTitle(info)
             .setItems(entries) { _, i ->
                 if (s.state !in filming) actions[entries[i]]?.invoke()
             }.setNegativeButton("关闭", null).show()
@@ -110,7 +124,7 @@ class MainActivity : Activity(), ServiceConnection {
         phone.display(PhoneStatus("${Build.MODEL} · ${s.library.device.take(4).uppercase()}",
             s.status, s.note, s.transfer, filesDir.usableSpace, s.active, s.scan, s.paired,
             SystemClock.elapsedRealtime() < identifyUntil, window.attributes.screenBrightness == 0.15f,
-            s.paused, s.hidden, s.cameraOpening, s.focusState, s.resumedPreview, s.previewFailed))
+            s.paused, s.hidden, s.cameraOpening, s.focusState, s.resumedPreview, s.previewFailed, s.joinNetwork))
     }
 
     private fun launch(scan: Boolean) {
@@ -125,6 +139,11 @@ class MainActivity : Activity(), ServiceConnection {
 
     override fun onRequestPermissionsResult(request: Int, permissions: Array<out String>, grants: IntArray) {
         super.onRequestPermissionsResult(request, permissions, grants)
+        if (request == 23) {
+            if (WifiJoin.permitted(this)) service?.acceptWifi()
+            else service?.declineWifi("未获得联网权限。可手动连接同一网络，改扫普通配对码。")
+            return
+        }
         if (grants.firstOrNull() != PERMISSION_GRANTED) {
             if (request == 21) toast("请允许使用相机，然后点「连接电脑」重试。")
             else if (request == 22) toast("未授权麦克风，仍可录制无声视频。")

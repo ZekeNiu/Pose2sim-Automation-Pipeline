@@ -558,6 +558,10 @@ class LabWindow(TrialFlow, QMainWindow):
             if not confirm(self, "仍有手机未确认停录", "退出后手机可能继续录像。请先在手机上停止，或重新打开软件连接后核对。", "仍然退出"):
                 event.ignore()
                 return
+        elif ctl and ctl.hotspot.access and getattr(ctl.link, "transfers", {}):
+            if not confirm(self, "仍在回传手机原片", "退出会关闭临时采集网络并中断回传。重新建网并扫码后可以续传。", "仍然退出"):
+                event.ignore()
+                return
         if ctl:
             ctl.shutdown()
         self.mobile.timer.stop()

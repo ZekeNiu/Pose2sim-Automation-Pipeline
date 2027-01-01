@@ -98,6 +98,29 @@ def _local(address):
     return ip.is_private and not ip.is_unspecified and not ip.is_multicast
 
 
+_PHONE_NETWORKS = tuple(ipaddress.ip_network(n) for n in
+                        ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"))
+
+
+def phone_endpoint(address):
+    """Match the Android endpoint parser, including link-local IPv4."""
+    try:
+        ip = ipaddress.IPv4Address(address)
+    except (TypeError, ValueError):
+        return False
+    return any(ip in network for network in _PHONE_NETWORKS)
+
+
+def pairing_offer(link, address, access=None):
+    """Build a short-lived invitation independently of its delivery channel."""
+    if access is not None and access.host != address:
+        raise ValueError("采集网络已改变，请刷新配对码。")
+    offer = dict(link.invite(address))
+    if access is not None:
+        offer["wifi"] = dict(ssid=access.ssid, passphrase=access.passphrase)
+    return offer
+
+
 class _Discovery(asyncio.DatagramProtocol):
     def __init__(self, link):
         self.link = link

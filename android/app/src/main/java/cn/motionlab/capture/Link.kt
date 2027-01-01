@@ -24,6 +24,7 @@ internal class Link(private val context: Context,
                     private val onCommand: (JSONObject) -> Unit,
                     private val onProgress: (String) -> Unit) : Closeable {
     @Volatile private var running = true
+    @Volatile private var join: WifiJoin? = null
     @Volatile private var control: Wire? = null
     @Volatile private var upload: Wire? = null
     @Volatile private var current: Endpoint? = null
@@ -38,6 +39,7 @@ internal class Link(private val context: Context,
     // A Wi-Fi link without Internet may not be Android's default route.
     @Suppress("DEPRECATION")
     private fun wifi(host: String? = null): Network? {
+        join?.let { return it.requireNetwork() }
         val cm = context.getSystemService(ConnectivityManager::class.java)
         val destination = host?.let { InetAddress.getByName(it) }
         return cm.allNetworks.firstOrNull { net ->
@@ -54,9 +56,32 @@ internal class Link(private val context: Context,
     }
 
     fun run(peer: Endpoint) {
+        if (peer.wifi != null) {
+            val request = WifiJoin(context, { available ->
+                if (!available) closeChannels()
+                if (running) onConnected(null, if (available) "已加入采集网络，正在连接电脑"
+                    else "采集网络中断，正在等待恢复，请检查热点")
+            }, { notice ->
+                if (running) onConnected(null, notice)
+                close()
+            })
+            join = request
+            onConnected(null, "请在系统提示中确认加入采集网络")
+            request.start(peer.wifi)
+            if (!running) return
+        }
+        // Only the system's network request needs the Wi-Fi credentials.
+        start(peer.copy(wifi = null))
+    }
+
+    private fun start(peer: Endpoint) {
         thread(name = "phone-control") {
             var endpoint = peer
             while (running) {
+                if (join?.available == false) {
+                    Thread.sleep(250)
+                    continue
+                }
                 var discover = false
                 try {
                     Wire(endpoint, ::connect).use { wire ->
@@ -89,13 +114,14 @@ internal class Link(private val context: Context,
                     }
                 } catch (e: PeerError) {
                     if (running) onConnected(null, e.notice.ifBlank { "连接被拒绝，请重新扫码" })
-                    running = false
+                    close()
                     break
                 } catch (_: SSLException) {
                     if (running) onConnected(null, "无法验证电脑身份，正在查找已配对的电脑")
                     discover = true
                 } catch (_: Exception) {
-                    if (running) onConnected(null, if (endpoint.paired) "连接中断，正在重连" else "无法连接，请检查局域网和电脑防火墙")
+                    if (running && join?.available != false)
+                        onConnected(null, if (endpoint.paired) "连接中断，正在重连" else "无法连接，请检查局域网和电脑防火墙")
                     discover = true
                 } finally {
                     current = null
@@ -105,7 +131,8 @@ internal class Link(private val context: Context,
                     runCatching { upload?.close() }
                 }
                 if (running) {
-                    if (discover) endpoint = endpoint.discover { wifi()?.bindSocket(it) } ?: endpoint
+                    if (discover && join?.available != false)
+                        endpoint = endpoint.discover { wifi()?.bindSocket(it) } ?: endpoint
                     Thread.sleep(1_200)
                 }
             }
@@ -122,6 +149,7 @@ internal class Link(private val context: Context,
         thread(name = "phone-status") {
             var last = 0L
             var lastPreview = 0L
+            var announced: Wire? = null
             while (running) {
                 val wire = control
                 if (wire != null && current != null) {
@@ -129,7 +157,12 @@ internal class Link(private val context: Context,
                         val t = SystemClock.elapsedRealtime()
                         if (update || t - last >= 1_000) {
                             update = false
-                            wire.send(status())
+                            // The desktop retains capabilities until the next connection.
+                            // Never put a full mode table ahead of each clock reply.
+                            val packet = status()
+                            if (announced === wire) packet.remove("caps")
+                            wire.send(packet)
+                            announced = wire
                             last = t
                         }
                         if (enabled && t - lastPreview >= 200) {
@@ -192,10 +225,19 @@ internal class Link(private val context: Context,
 
     override fun close() {
         running = false
+        join?.close()
+        closeChannels()
+    }
+
+    private fun closeChannels() {
+        val oldControl = control
+        val oldUpload = upload
         current = null
+        enabled = false
+        clearPreview()
         thread(name = "phone-disconnect") {
-            runCatching { control?.close() }
-            runCatching { upload?.close() }
+            runCatching { oldControl?.close() }
+            runCatching { oldUpload?.close() }
         }
     }
 }

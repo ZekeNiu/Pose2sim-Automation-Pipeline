@@ -27,6 +27,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
 import org.json.JSONArray
@@ -67,12 +68,7 @@ internal class Recorder(
         }
     }.apply { if (canDetectOrientation()) enable() }
 
-    private val CameraProfile.canLock get() =
-        lockFocus && characteristics[CC.LENS_INFO_MINIMUM_FOCUS_DISTANCE] != 0f
-
-    fun capabilities() = JSONObject().put("caps", JSONArray(profiles.map {
-        it.describe().put("lockFocus", it.canLock)
-    }))
+    fun capabilities() = JSONObject().put("caps", JSONArray(profiles.map { it.describe() }))
 
     fun prepare(settings: JSONObject) {
         // Do not keep the transport object or any credentials in the media sidecar.
@@ -82,7 +78,12 @@ internal class Recorder(
         handler.post {
             if (closing || active?.busy == true) return@post
             val capture = config.optString("capture")
-            val profile = runCatching { profiles.firstOrNull { it.matches(config) } }.getOrNull()
+            val selected = profiles.firstOrNull { it.matches(config) }
+            // The service normally selects a 30 fps viewfinder. If that mode cannot
+            // preview, use a previewable mode on this lens for idle/scanning only.
+            val profile = if (capture.isEmpty() && selected != null && selected.preview == null)
+                profiles.firstOrNull { it.lens == selected.lens && it.preview != null } ?: selected
+            else selected
             active?.release()
             if (profile == null) {
                 onState(JSONObject().put("state", "error").put("capture", capture)
@@ -147,8 +148,7 @@ internal class Recorder(
 
     private inner class Take(
         val profile: CameraProfile,
-        val requested: JSONObject,
-        val omitPreview: Boolean = false
+        val requested: JSONObject
     ) {
         val id = requested.optString("capture")
         private var state = "preparing"
@@ -184,7 +184,7 @@ internal class Recorder(
             Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE in modes -> Q.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             else -> null
         }
-        private val supportsPoint = profile.canLock && continuous != null && Q.CONTROL_AF_MODE_AUTO in modes &&
+        private val supportsPoint = profile.lockFocus && continuous != null && Q.CONTROL_AF_MODE_AUTO in modes &&
             (profile.characteristics[CC.CONTROL_MAX_REGIONS_AF] ?: 0) > 0
         private val editable get() = state == "idle" || state == "ready"
         private var focusMessage = ""
@@ -219,9 +219,11 @@ internal class Recorder(
         private fun actual(): JSONObject {
             val result = lastResult
             val p = preview
+            val encoded = format?.let { Size(it.getInteger(MediaFormat.KEY_WIDTH), it.getInteger(MediaFormat.KEY_HEIGHT)) }
+                ?: profile.size
             return profile.describe()
-                .put("width", format?.getInteger(MediaFormat.KEY_WIDTH) ?: profile.size.width)
-                .put("height", format?.getInteger(MediaFormat.KEY_HEIGHT) ?: profile.size.height)
+                .put("width", encoded.width)
+                .put("height", encoded.height)
                 .put("rotation", clip?.rotation ?: rotation())
                 .put("measuredFps", if (times.count > 1) times.frameRate else probeRate)
                 .put("lockFocus", af.confirmed).put("focusState", if (pendingAuto) "seeking" else af.state)
@@ -237,6 +239,7 @@ internal class Recorder(
                 .put("physicalLens", result?.get(R.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID))
                 .put("audio", audioOk && !audioFailed)
                 .put("previewWidth", p?.size?.width ?: 0).put("previewHeight", p?.size?.height ?: 0)
+                .put("previewAspectMatches", p?.size?.sameAspect(encoded))
                 .put("previewGeometry", if (p == null) "none" else "shared_request_unverified_crop")
                 .put("failedCaptures", failedCaptures)
                 .put("earlyKeyframes", times.earlyKeys).put("lastEarlyKeyNs", times.lastEarlyNs)
@@ -300,13 +303,19 @@ internal class Recorder(
             }
         }
 
-        private fun retryWithoutPreview(message: String) {
-            if (!busy && !previewOnly && !omitPreview && preview != null) {
+        // A retry owns a fresh set of callbacks. Old callbacks and timeouts cannot
+        // release the replacement. Neither ready nor filming may renegotiate streams.
+        private fun retry(next: CameraProfile?, message: String) {
+            if (active !== this) return
+            if (!closing && state == "preparing" && next != null) {
                 release()
-                active = Take(profile, requested, omitPreview = true)
+                active = Take(next, requested)
                 active!!.open()
             } else fail(message)
         }
+
+        private fun retryPreview(message: String) =
+            retry(profile.alternatePreview(previewOnly), message)
 
         @SuppressLint("MissingPermission")
         fun open() = safely {
@@ -325,7 +334,7 @@ internal class Recorder(
                 }
             })
             if (!previewOnly) later(8_000) {
-                if (state == "preparing") retryWithoutPreview("未获得稳定录像画面，请尝试较低帧率")
+                if (state == "preparing") retryPreview("未获得稳定录像画面，请尝试较低帧率")
             }
         }
 
@@ -333,33 +342,24 @@ internal class Recorder(
             camera = device
             val outputs = mutableListOf<OutputConfiguration>()
             if (!previewOnly) {
-                val encoder = MediaCodec.createByCodecName(profile.encoder)
-                codec = encoder
-                val media = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
-                    profile.size.width, profile.size.height)
-                media.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                media.setInteger(MediaFormat.KEY_BIT_RATE, profile.bitrate)
-                media.setInteger(MediaFormat.KEY_FRAME_RATE, profile.fps)
-                media.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                media.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                encoder.setCallback(videoCallback, handler)
-                encoder.configure(media, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                val surface = encoder.createInputSurface()
-                input = surface
-                val output = OutputConfiguration(surface)
-                if (Build.VERSION.SDK_INT >= 33) {
-                    output.timestampBase = OutputConfiguration.TIMESTAMP_BASE_SENSOR
+                try {
+                    outputs.add(configureEncoder())
+                } catch (error: Exception) {
+                    if (error !is IOException && error !is IllegalArgumentException &&
+                        error !is IllegalStateException) throw error
+                    return retry(profile.alternateEncoder(), "无法启用录像编码器，请降低分辨率或帧率")
                 }
-                outputs.add(output)
-                encoder.start()
             }
             val size = profile.preview
-            if (size != null && !omitPreview) {
-                val stream = CameraPreview(size, Handler(previewWorker.looper),
-                    { FocusFrame(serial, rotation()) }, previewWanted, onPreview)
-                preview = stream
-                outputs.add(OutputConfiguration(stream.surface))
+            if (size != null) {
+                try {
+                    val stream = CameraPreview(size, Handler(previewWorker.looper),
+                        { FocusFrame(serial, rotation()) }, previewWanted, onPreview)
+                    preview = stream
+                    outputs.add(OutputConfiguration(stream.surface))
+                } catch (_: RuntimeException) {
+                    return retryPreview("当前镜头无法预览，请尝试其他录像规格")
+                }
             } else if (previewOnly) {
                 fail("当前镜头无法预览，请尝试其他镜头")
                 return
@@ -369,21 +369,48 @@ internal class Recorder(
                     override fun onConfigured(configured: CameraCaptureSession) {
                         if (active !== this@Take) configured.close() else safely {
                             session = configured
-                            repeatingId = configured.setRepeatingRequest(request(), results, handler)
+                            try {
+                                repeatingId = configured.setRepeatingRequest(request(), results, handler)
+                            } catch (_: IllegalArgumentException) {
+                                return@safely retryPreview("无法同时使用所选录像参数，请调整后重试")
+                            }
                             if (previewOnly) publish("idle")
                         }
                     }
                     override fun onConfigureFailed(configured: CameraCaptureSession) {
                         configured.close()
-                        if (active === this@Take) retryWithoutPreview("镜头不支持所选录像规格，请调整后重试")
+                        if (active === this@Take) retryPreview("镜头不支持所选录像规格，请调整后重试")
                     }
                 })
-            setup.sessionParameters = request()
             try {
+                setup.sessionParameters = request()
                 device.createCaptureSession(setup)
             } catch (_: IllegalArgumentException) {
-                retryWithoutPreview("无法组合所选镜头与帧率，请调整录像规格")
+                retryPreview("无法组合所选镜头与帧率，请调整录像规格")
             }
+        }
+
+        private fun configureEncoder(): OutputConfiguration {
+            val encoder = MediaCodec.createByCodecName(profile.encoder)
+            codec = encoder
+            val media = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
+                profile.size.width, profile.size.height)
+            media.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            media.setInteger(MediaFormat.KEY_BIT_RATE, profile.bitrate)
+            media.setInteger(MediaFormat.KEY_FRAME_RATE, profile.fps)
+            media.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            media.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            encoder.setCallback(videoCallback, handler)
+            encoder.configure(media, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = encoder.createInputSurface()
+            input = surface
+            val output = OutputConfiguration(surface)
+            if (Build.VERSION.SDK_INT >= 33) {
+                output.timestampBase = OutputConfiguration.TIMESTAMP_BASE_SENSOR
+            }
+            encoder.start()
+            return output
         }
 
         // Scan requests are confined to a preview-only session. Preparing a take creates
@@ -533,7 +560,7 @@ internal class Recorder(
                 heldPoint = null
                 return resetFocus("镜头或取景已改变，请重新长按锁定")
             }
-            if (wantFocus && profile.canLock) beginFocus(null, true)
+            if (wantFocus && profile.lockFocus) beginFocus(null, true)
             else showFocus()
         }
 
@@ -645,7 +672,7 @@ internal class Recorder(
         private val videoCallback = object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
             override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
-                fail("手机录像编码中断，请检查设备温度并尝试较低帧率")
+                retry(profile.alternateEncoder(), "手机录像编码中断，请检查设备温度并尝试较低帧率")
             }
             override fun onOutputFormatChanged(codec: MediaCodec, media: MediaFormat) {
                 if (active === this@Take) format = media
@@ -692,7 +719,7 @@ internal class Recorder(
             if (elapsed < 1_100_000 || format == null || !sawKey) return
             probeRate = (probeCount - 1) * 1_000_000.0 / elapsed
             if (probeRate < profile.fps * 0.90) {
-                retryWithoutPreview("请求每秒 ${profile.fps} 帧，试录约 ${probeRate.toInt()} 帧。请改善照明或降低帧率")
+                retryPreview("请求每秒 ${profile.fps} 帧，试录约 ${probeRate.toInt()} 帧。请改善照明或降低帧率")
                 return
             }
             if (af.state == "seeking" || (wantAE && !exposureLocked && elapsed < 2_500_000)) return

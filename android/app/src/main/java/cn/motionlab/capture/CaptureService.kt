@@ -30,6 +30,9 @@ class CaptureService : Service() {
     private val drawing = AtomicBoolean()
     @Volatile private var lastImage = 0L
     @Volatile private var scanner: PairScanner? = null
+    private var invitation: Endpoint? = null
+    private val expireInvitation = Runnable { declineWifi("配对码已超时，请刷新后重新扫码") }
+    internal val joinNetwork get() = invitation?.wifi?.ssid
     private val identity by lazy { Identity(this) }
     internal val library by lazy { Recordings(File(filesDir, "captures"), identity.device) }
     private var recorder: Recorder? = null
@@ -97,7 +100,7 @@ class CaptureService : Service() {
         }
         try {
             if (recorder == null) initialize()
-            if (state !in filming) {
+            if (state !in inFlight && invitation == null) {
                 if (action == "scan") beginScan()
                 else if (link == null && !scanning) {
                     val controller = identity.load()
@@ -222,8 +225,16 @@ class CaptureService : Service() {
                     if (gen == generation && scanner === scan) {
                         scanner = null
                         recorder?.scanZoom(false)
-                        restore(destination)
-                        attach(destination)
+                        if (destination.wifi == null) {
+                            restore(destination)
+                            attach(destination)
+                        } else {
+                            invitation = destination
+                            note = "等待确认加入采集网络"
+                            changed()
+                            // Only keep a pending offer in memory, never in saved app state.
+                            main.postDelayed(expireInvitation, 120_000)
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -233,6 +244,7 @@ class CaptureService : Service() {
     }
 
     private fun beginScan() {
+        if (state in inFlight) return
         detach()
         paused = false
         hidden = false
@@ -240,6 +252,23 @@ class CaptureService : Service() {
         scanner = PairScanner()
         note = "对准电脑上「添加手机」的配对码"
         preview()
+        changed()
+    }
+
+    internal fun acceptWifi() {
+        val destination = invitation ?: return
+        if (!active || state in inFlight || !WifiJoin.permitted(this)) return
+        main.removeCallbacks(expireInvitation)
+        invitation = null
+        restore(destination)
+        attach(destination)
+    }
+
+    internal fun declineWifi(message: String) {
+        if (invitation == null) return
+        main.removeCallbacks(expireInvitation)
+        invitation = null
+        note = message
         changed()
     }
 
@@ -459,6 +488,8 @@ class CaptureService : Service() {
     }
 
     private fun detach() {
+        main.removeCallbacks(expireInvitation)
+        invitation = null
         if (state in setOf("preparing", "ready")) {
             recorder?.cancel(id)
             val idle = JSONObject().put("state", "idle").put("capture", "")

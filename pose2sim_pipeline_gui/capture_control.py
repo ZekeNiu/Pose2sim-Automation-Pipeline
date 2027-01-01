@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from . import paths, project_locations, trial_group, trial_recordings
 from .capture_link import Link, atomic_json
+from .capture_hotspot import Hotspot
 
 
 class Clock:
@@ -54,16 +55,21 @@ def profiles(status):
 
 
 def recommend(phones):
-    """Prefer a shared regular 60 fps mode, leaving faster specialist modes selectable."""
+    """Seek shared modes without forcing all cameras down to a slow or tiny stream."""
     groups = []
     for phone in phones:
         caps = profiles(phone)
-        main = next((c["lens"] for c in caps if "主摄" in str(c.get("name"))), None)
-        if main is None:
-            main = next((c["lens"] for c in caps if "后置" in str(c.get("name"))), None)
-        if main is not None:
-            caps = [c for c in caps if c["lens"] == main]
-        groups.append(caps)
+        rear = [c for c in caps if any(tag in str(c.get("name")) for tag in ("后置", "主摄"))]
+        caps = rear or caps
+        # These are recommendation preferences only. Manual mode selection always
+        # retains the full phone report, including rates outside these targets.
+        regular = [c for c in caps if c["fps"] >= 24]
+        usable = [c for c in regular if min(c["width"], c["height"]) >= 720]
+        pool = usable or regular or caps
+        standard = [c for c in pool if 30 <= c["fps"] <= 60]
+        pool = standard or pool
+        main = next((c["lens"] for c in pool if "主摄" in str(c.get("name"))), None)
+        groups.append([c for c in pool if c["lens"] == main] if main is not None else pool)
     if not groups or not all(groups):
         return []
     def mode(c):
@@ -119,6 +125,7 @@ class Coordinator:
     def __init__(self, store, link=None):
         self.store = store
         self.link = link or Link(store)
+        self.hotspot = Hotspot()
         self.file = paths.workspace_path(paths.WORKSPACE_ROOT / ".lab/mobile-session.json")
         self.phones = {}
         self.active = {}
@@ -386,4 +393,5 @@ class Coordinator:
         if self.active and not self.started:
             self.stop()
         self.link.close()
+        self.hotspot.close()
         self.archive.shutdown(wait=False)

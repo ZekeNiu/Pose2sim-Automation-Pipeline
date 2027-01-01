@@ -328,6 +328,79 @@ def test_lock_defaults_respect_capabilities_and_explicit_opt_out(dashboard, monk
     assert a in page.chosen and not page.configs[a]["lockFocus"] and not page.configs[a]["lockExposure"]
 
 
+def test_mode_choices_follow_reported_lens_size_and_rate(dashboard, monkeypatch):
+    page, ctl, net = init(dashboard)
+    a = net.ids[0]
+    full = dict(ctl.phone(a).status["caps"][0], fpsMin=60, lockExposure=True, lockFocus=True)
+    other = dict(full, width=2560, height=1440, fps=48, fpsMin=15, stabilize=True)
+    fixed = dict(full, lens="4", width=1280, height=960, fps=30, fpsMin=30, lockFocus=False)
+    net.receive(a, "idle", caps=[full, dict(full, fps=30, fpsMin=30), other, fixed])
+    page.tick()
+
+    def select(dlg):
+        dlg.setAttribute(Qt.WA_DontShowOnScreen)
+        dlg.show()
+        QApplication.processEvents()
+        lens, size, rate = dlg.findChildren(QComboBox)
+        assert [p.accessibleName() for p in (lens, size, rate)] == ["镜头", "分辨率", "帧率"]
+        assert lens.count() == 2 and lens.itemText(0) != lens.itemText(1)
+        assert size.count() == 2 and size.currentText() == "1920 × 1080"
+        assert rate.count() == 2 and rate.currentText() == "60 帧/秒"
+        rate.setCurrentIndex(1)
+        assert rate.currentText() == "30 帧/秒"
+        lens.setCurrentIndex(1)
+        assert size.count() == 1 and size.currentText() == "1280 × 960"
+        assert rate.count() == 1 and rate.currentText() == "30 帧/秒"
+        lens.setCurrentIndex(0)
+        assert size.currentText() == "1920 × 1080" and rate.currentText() == "30 帧/秒"
+        size.setCurrentIndex(size.findText("2560 × 1440"))
+        assert rate.count() == 1 and "15–48" in rate.currentText()
+        assert next(c for c in dlg.findChildren(QCheckBox) if c.text() == "视频防抖").isEnabled()
+        view(dlg, "mode-variable")
+        dlg.accept()
+        return QDialog.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", select)
+    page.settings(a)
+    assert page.configs[a] == capture_control.config(other)
+    assert a in page.chosen
+
+    def cancel(dlg):
+        lens, size, rate = dlg.findChildren(QComboBox)
+        assert size.currentText() == "2560 × 1440" and "15–48" in rate.currentText()
+        lens.setCurrentIndex(1)
+        return QDialog.Rejected
+
+    monkeypatch.setattr(QDialog, "exec", cancel)
+    page.settings(a)
+    assert page.configs[a] == capture_control.config(other)
+
+
+def test_recommendation_does_not_force_slow_or_tiny_shared_modes():
+    full = dict(width=1920, height=1080, fps=60, lens="0", name="后置")
+    low = dict(full, fps=15)
+    tiny = dict(full, width=320, height=240)
+    hd = dict(full, width=1280, height=720)
+    common = [low, tiny]
+    selected = capture_control.recommend([dict(caps=common + [full]), dict(caps=common + [hd])])
+    assert selected == [full, hd]
+    assert capture_control.recommend([dict(caps=[low, full])]) == [full]
+    assert capture_control.recommend([dict(caps=[low])]) == [low]
+    assert capture_control.recommend([dict(caps=[tiny])]) == [tiny]
+    assert capture_control.recommend([dict(caps=[tiny, dict(full, lens="1")])])[0]["lens"] == "1"
+
+
+def test_recorded_preview_and_range_disclosure_for_old_and_new_phones():
+    params = dict(width=1920, height=1080, fps=60, previewWidth=640, previewHeight=480)
+    report = lab_capture.parameters(params, detailed=True)
+    assert "与录像宽高比不同" in report and "下限未确认" in report
+    report = lab_capture.parameters(dict(params, fpsMin=15, previewHeight=360), detailed=True)
+    assert "15–60" in report and "实际裁切未核实" in report
+    report = lab_capture.parameters(dict(params, fpsMin=60, previewHeight=0, previewWidth=0), detailed=True)
+    assert "固定帧率" in report and "没有实时预览" in report
+    assert "下限未确认" in lab_capture.parameters(dict(params, fpsMin=True), detailed=True)
+
+
 def test_optical_snapshot_comes_only_from_the_selected_take(dashboard):
     page, ctl, net = init(dashboard)
     a = net.ids[0]
@@ -569,3 +642,99 @@ def test_dialogs_and_disposable_pairing_code(dashboard, monkeypatch):
     page.settings(net.ids[0])
     page.devices()
     assert inspected == ["添加手机", "录像参数", "设备管理"]
+
+
+def test_temporary_invites_are_scoped_and_manual_fallback_excludes_credentials(dashboard, monkeypatch):
+    import json
+    from PySide6.QtWidgets import QPushButton
+    from pose2sim_pipeline_gui.capture_hotspot import Access
+
+    segno = pytest.importorskip("segno")
+    page, ctl, net = init(dashboard)
+    access = Access("192.168.52.1", "MotionLab-TEST", "example-for-test")
+    hotspot = ctl.hotspot
+    monkeypatch.setattr(hotspot, "_status", ("ready", access, ""))
+    monkeypatch.setattr(lab_capture, "_networks", lambda: [("原网络", "192.168.3.10"), ("虚拟网络", access.host)])
+    net.loop, net.pair, net.transfers = True, "", {}
+    codes = []
+    generate = segno.make
+
+    def make(payload, **options):
+        codes.append(json.loads(payload))
+        return generate(payload, **options)
+
+    def invite(address):
+        net.pair = uuid4().hex
+        net.expiry = time.monotonic() + 120
+        return dict(v=1, host=address, port=49382, pin="0"*64, pair=net.pair)
+
+    net.invite = invite
+    net.cancel_pairing = lambda: setattr(net, "pair", "")
+    monkeypatch.setattr(segno, "make", make)
+
+    def inspect(dlg):
+        dlg.setAttribute(Qt.WA_DontShowOnScreen)
+        dlg.show()
+        QApplication.processEvents()
+        box = dlg.findChild(QComboBox)
+        assert box.count() == 2
+        assert codes[-1]["host"] == access.host
+        assert codes[-1]["wifi"] == dict(ssid=access.ssid, passphrase=access.passphrase)
+        assert not any(access.passphrase in v.text() for v in dlg.findChildren(QLabel))
+        view(dlg, "temporary-pair-synthetic")
+        old = net.pair
+        dlg.findChild(QCheckBox).click()
+        assert codes[-1]["host"] == access.host and "wifi" not in codes[-1] and net.pair != old
+        assert any(access.passphrase in v.text() for v in dlg.findChildren(QLabel))
+        box.setCurrentIndex(0)
+        assert not any(access.passphrase in v.text() for v in dlg.findChildren(QLabel))
+        assert codes[-1]["host"] == "192.168.3.10" and "wifi" not in codes[-1]
+        box.setCurrentIndex(1)
+        net.transfers = {"pending": object()}
+        monkeypatch.setattr(lab_capture, "confirm", lambda *a: True)
+        next(b for b in dlg.findChildren(QPushButton) if b.text() == "关闭网络").click()
+        assert hotspot.access == access
+        dlg.reject()
+        return QDialog.Rejected
+
+    monkeypatch.setattr(QDialog, "exec", inspect)
+    lab_capture.pair_dialog(page)
+    assert not net.pair and hotspot.access == access
+    net.transfers.clear()
+    assert lab_capture._stop_hotspot(page, ctl)
+
+
+def test_no_router_can_open_network_or_recover_after_error(dashboard, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+    from pose2sim_pipeline_gui.capture_hotspot import Access
+
+    pytest.importorskip("segno")
+    page, ctl, net = init(dashboard)
+    monkeypatch.setattr(lab_capture, "_networks", lambda: [])
+    net.loop, net.pair, net.expiry = True, "", time.monotonic() + 120
+    net.cancel_pairing = lambda: setattr(net, "pair", "")
+    access = Access("192.168.52.1", "MotionLab-TEST", "example-for-test")
+    attempts = iter([("error", None, "无法建网"), ("ready", access, "")])
+    monkeypatch.setattr(ctl.hotspot, "start", lambda: setattr(ctl.hotspot, "_status", next(attempts)))
+
+    def invite(address):
+        assert address == access.host
+        net.pair = uuid4().hex
+        return dict(v=1, host=address, port=49382, pin="0"*64, pair=net.pair)
+
+    def inspect(dlg):
+        dlg.setAttribute(Qt.WA_DontShowOnScreen)
+        dlg.show()
+        create = next(b for b in dlg.findChildren(QPushButton) if b.text() == "创建采集网络")
+        assert not net.pair and create.isVisible()
+        create.click()
+        assert not net.pair and any(v.text() == "无法建网" for v in dlg.findChildren(QLabel))
+        create.click()
+        assert net.pair and not create.isVisible()
+        dlg.reject()
+        return QDialog.Rejected
+
+    net.invite = invite
+    monkeypatch.setattr(QDialog, "exec", inspect)
+    lab_capture.pair_dialog(page)
+    assert not net.pair

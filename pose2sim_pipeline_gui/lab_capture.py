@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import io
-import ipaddress
 import json
 import time
 import sys
@@ -16,6 +15,7 @@ from . import trial_group as group
 from .capture_control import Coordinator, KEYS, profiles, config, recommend, camera_busy, seeking
 from .capture_optics import lock_warning, optics_lines
 from .capture_store import CaptureStore
+from .capture_link import pairing_offer, phone_endpoint
 from .capture_timing import Target, timing_report, visual_check
 from .lab_ui import btn, box, check, choice, combo, confirm, icon, label, line, note, prompt, scroll
 from .workspace import ProjectWorkspace, list_projects
@@ -31,67 +31,148 @@ def _animate():
 
 def _networks():
     items = []
+    kinds = QNetworkInterface.InterfaceType
+    rank = {kinds.Wifi: 0, kinds.Ethernet: 1}
     for interface in QNetworkInterface.allInterfaces():
         if not interface.flags() & QNetworkInterface.IsUp:
             continue
         for e in interface.addressEntries():
             ip = e.ip()
-            if ip.toIPv4Address() and not ip.isLoopback() and ipaddress.ip_address(ip.toString()).is_private:
-                items.append((f"{interface.humanReadableName()}　{ip.toString()}", ip.toString()))
-    return sorted(items, key=lambda pair: (not pair[1].startswith("192.168."), "virtual" in pair[0].lower()))
+            if phone_endpoint(ip.toString()):
+                items.append((rank.get(interface.type(), 2), f"{interface.humanReadableName()}　{ip.toString()}", ip.toString()))
+    return [(name, host) for _, name, host in sorted(items)]
+
+
+def _stop_hotspot(parent, ctl):
+    if ctl.active or getattr(ctl.link, "transfers", {}):
+        return False
+    if confirm(parent, "关闭采集网络？", "使用此网络的手机将断开，重新建网后需要再次扫码。请先核对原片已收齐。", "关闭网络"):
+        if not ctl.active and not getattr(ctl.link, "transfers", {}):
+            ctl.hotspot.stop()
+            return True
+    return False
 
 
 def pair_dialog(page):
     import segno
 
-    link = page.control.link
+    ctl = page.control
+    link, hotspot = ctl.link, ctl.hotspot
+    if ctl.active:
+        return
     link.open()
-    networks = _networks()
-    dialog, layout = prompt(page, "添加手机", 450)
-    layout.addWidget(note("电脑和手机接入同一 Wi-Fi 或热点。在手机上打开「MotionLab」，扫描下方二维码。每个码仅可配对一部手机。"))
-    network = combo(networks)
-    image = label("")
-    image.setFixedHeight(286)
-    image.setAlignment(Qt.AlignCenter)
-    status = note("")
+    access = hotspot.access
+    networks = [(name, host) for name, host in _networks() if not access or host != access.host]
+    dialog, layout = prompt(page, "添加手机", 476)
+    local = "temporary"
+    network = combo(networks + [("本机临时采集网络　·　无需路由器", local)])
+    network.setAccessibleName("采集网络")
+    if hotspot.state in ("ready", "starting", "stopping"):
+        network.setCurrentIndex(network.count() - 1)
     layout.addWidget(network)
+    hint = note("")
+    layout.addWidget(hint)
+    image = label("")
+    side = max(166, min(306, page.screen().availableGeometry().height() - 356))
+    image.setFixedHeight(side)
+    image.setAlignment(Qt.AlignCenter)
+    image.setTextFormat(Qt.PlainText)
     layout.addWidget(image)
+    status = note("")
+    status.setTextFormat(Qt.PlainText)
     layout.addWidget(status)
     timer = QTimer(dialog)
+    shown = None
 
-    def generate():
-        if not networks or not link.loop:
-            image.setText(link.error or ("请先连接局域网。" if not networks else "正在启用手机连接…"))
+    def clear():
+        nonlocal shown
+        link.cancel_pairing()
+        shown = None
+        image.clear()
+        status.clear()
+
+    def update(force=False):
+        nonlocal shown
+        temporary = network.currentData() == local
+        state = hotspot.state
+        access = hotspot.access if temporary else None
+        manual.setVisible(access is not None)
+        if not access:
+            with QSignalBlocker(manual):
+                manual.setChecked(False)
+        start.setVisible(temporary and state in ("idle", "error"))
+        stop.setVisible(temporary and state in ("starting", "ready"))
+        busy = bool(ctl.active or getattr(link, "transfers", {}))
+        start.setEnabled(not busy)
+        stop.setEnabled(not busy)
+        renew.setVisible(not temporary or access is not None)
+        renew.setEnabled(bool(link.loop) and not link.error)
+        if temporary and not access:
+            clear()
+            hint.setText("为本次采集创建仅供本地通信的 Wi-Fi。退出软件后网络关闭，手机原片保留。")
+            image.setText({"starting": "正在创建采集网络…", "stopping": "正在关闭采集网络…",
+                           "error": "未能创建采集网络"}.get(state, "手机靠近电脑，开启 Wi-Fi 后扫码"))
+            status.setText(hotspot.error or ("请等录像与回传结束。" if busy else
+                           "需要支持 Wi-Fi Direct 的网卡。使用中请勿开启系统移动热点。"))
             return
-        code = link.invite(network.currentData())
+        if not link.loop or link.error:
+            clear()
+            hint.setText("请保持手机和电脑可以互相访问。")
+            image.setText("正在启用手机连接…" if not link.error else "连接不可用")
+            status.setText(link.error)
+            return
+        host = access.host if access else network.currentData()
+        key = (host, access.ssid if access else None, manual.isChecked())
+        if shown == key and not force:
+            if not link.pair:
+                dialog.accept()
+                return
+            if time.monotonic() < link.expiry:
+                return
+        clear()
+        code = pairing_offer(link, host, None if manual.isChecked() else access)
+        if access and not manual.isChecked():
+            hint.setText(f"用手机 MotionLab 扫码，点「加入并配对」。\n请确认网络名为 {access.ssid}。")
+            status.setText("二维码含临时网络口令，请勿分享。每部手机使用一个新码，两分钟内有效。")
+        elif access:
+            hint.setText("先在手机系统设置中连接下方网络，再用 MotionLab 扫码。")
+            status.setText(f"{access.ssid}　密码  {access.passphrase}")
+        else:
+            hint.setText("手机与电脑接入可互访的局域网后，用手机 MotionLab 扫码。")
+            status.setText("每个码可配对一部手机，两分钟内有效。连接超时请检查网卡和防火墙。")
         buf = io.BytesIO()
         qr = segno.make(json.dumps(code, separators=(",", ":")), micro=False)
-        qr.save(buf, kind="png", scale=max(1, 280 // qr.symbol_size()[0]))
+        qr.save(buf, kind="png", scale=max(1, side // qr.symbol_size()[0]))
         pixmap = QPixmap()
         pixmap.loadFromData(buf.getvalue())
         image.setPixmap(pixmap)
-        status.setText("两分钟内有效。扫码困难可调高屏幕亮度。若连接超时，请核对网卡、局域网互访和防火墙。")
+        shown = key
 
-    def refresh():
-        if not networks or link.error:
-            generate()
-        elif link.loop and not link.pair:
-            if image.pixmap().isNull():
-                generate()
-            else:
-                dialog.accept()
-        elif link.pair and time.monotonic() >= link.expiry:
-            generate()
-    timer.timeout.connect(refresh)
-    timer.start(300)
-    network.currentIndexChanged.connect(generate)
-    generate()
-    layout.addWidget(box(btn("刷新二维码", generate, kind="flat"), None, btn("关闭", dialog.reject)))
+    def create():
+        if not ctl.active and not getattr(link, "transfers", {}):
+            hotspot.start()
+            update()
+
+    def end():
+        if _stop_hotspot(dialog, ctl):
+            update()
+
+    manual = check("手动连接并显示临时密码")
+    manual.toggled.connect(lambda _: update(True))
+    layout.addWidget(manual)
+    start = btn("创建采集网络", create, primary=True)
+    stop = btn("关闭网络", end, kind="flat")
+    renew = btn("刷新二维码", lambda: update(True), kind="flat")
+    layout.addWidget(box(start, stop, renew, None, btn("完成", dialog.reject)))
+    network.currentIndexChanged.connect(lambda _: update(True))
+    timer.timeout.connect(update)
     try:
+        update()
+        timer.start(300)
         dialog.exec()
     finally:
         timer.stop()
-        link.cancel_pairing()
+        clear()
         dialog.deleteLater()
 
 
@@ -111,6 +192,19 @@ def parameters(c, *, detailed=False):
     if not c:
         return "尚未收到参数"
     lines = [mode_text(c)]
+    if detailed:
+        fps, low = c.get("fps"), c.get("fpsMin")
+        if type(fps) is int and type(low) is int and 0 < low <= fps:
+            lines.append(f"相机目标　{low}–{fps} 帧/秒（可变）" if low < fps else "相机目标　固定帧率")
+        else:
+            lines.append("相机帧率下限未确认")
+        pw, ph, w, h = (c.get(k) for k in ("previewWidth", "previewHeight", "width", "height"))
+        if all(type(n) is int and 0 < n <= 16384 for n in (pw, ph, w, h)):
+            same = pw * h == ph * w and c.get("previewAspectMatches") is not False
+            hint = "宽高比一致，实际裁切未核实" if same else "与录像宽高比不同，请用原片核对取景范围"
+            lines.append(f"预览　{pw} × {ph}　{hint}")
+        elif pw == 0 and ph == 0:
+            lines.append("此规格没有实时预览")
     optics = optics_lines(c) if detailed else []
     if optics:
         lines.extend(optics)
@@ -617,6 +711,20 @@ class CapturePage(QWidget):
     def devices(self):
         peers = self.control.link.devices()
         dialog, layout = prompt(self, "设备管理", 520)
+        hotspot = self.control.hotspot
+        access = hotspot.access
+        if access:
+            def stop():
+                if _stop_hotspot(dialog, self.control):
+                    dialog.accept()
+            close = btn("关闭网络", stop, kind="flat")
+            close.setEnabled(not self.control.active and not getattr(self.control.link, "transfers", {}))
+            layout.addWidget(box((label("采集网络　" + access.ssid, wrap=True), 1), close))
+        elif hotspot.state == "starting":
+            layout.addWidget(box((label("正在创建采集网络…"), 1),
+                                 btn("取消创建", lambda: (hotspot.stop(), dialog.close()), kind="flat")))
+        elif hotspot.error:
+            layout.addWidget(note(hotspot.error))
         for d in peers:
             status = "在线" if self.control.phone(d).online else "离线"
             layout.addWidget(box((label(device_name(peers, d), wrap=True), 1), label(status, "muted"),
@@ -628,41 +736,92 @@ class CapturePage(QWidget):
         dialog.exec()
 
     def settings(self, d):
+        from .lab_ui import form
+
         caps = profiles(self.control.phone(d).status)
         if not caps:
             self.host.message("手机尚未报告录像能力，请确认相机权限和网络连接。")
             return
-        dlg, layout = prompt(self, "录像参数", 460)
-        before = self.configs.get(d, config(caps[0]))
-        picker = combo([(f"{c.get('name', c['lens'])}　{mode_text(c)}", i) for i, c in enumerate(caps)])
-        picker.setAccessibleName("镜头、分辨率与帧率")
-        picker.setCurrentIndex(next((i for i, c in enumerate(caps) if all(before.get(k) == c[k] for k in KEYS)), 0))
+        dlg, layout = prompt(self, "录像参数", 480)
+        before = self.configs.get(d, {})
+        first = next((c for c in caps if all(before.get(k) == c[k] for k in KEYS)), None)
+        if first is None:
+            first = recommend([{"caps": caps}])[0]
+            before = config(first)
+        names = {c["lens"]: str(c.get("name") or c["lens"]) for c in caps}
+        modes = {(c["lens"], c["width"], c["height"], c["fps"]): c for c in caps}
+        lens = combo([(f"{title} · {key}" if list(names.values()).count(title) > 1 else title, key)
+                      for key, title in names.items()])
+        lens.setCurrentIndex(list(names).index(first["lens"]))
+        size, rate = combo([]), combo([])
+        fields = (("镜头", lens), ("分辨率", size), ("帧率", rate))
+        for title, picker in fields:
+            picker.setAccessibleName(title)
+        layout.addWidget(form(*fields))
         flags = {key: check(title, before.get(key, False)) for key, title in (
             ("lockFocus", "锁定对焦"), ("lockExposure", "锁定曝光"), ("stabilize", "视频防抖"), ("audio", "录音"))}
         # Keep deliberate choices when changing lens, never tick an unsupported lock.
-        first = caps[picker.currentIndex()]
         wanted = {k: w.isChecked() for k, w in flags.items() if k == "audio" or first.get(k) is True}
         for key, control in flags.items():
             control.toggled.connect(lambda value, k=key: wanted.update({k: value}))
 
+        def selected():
+            w, h = size.currentData()
+            return modes[lens.currentData(), w, h, rate.currentData()]
+
         def update():
-            cap = caps[picker.currentIndex()]
+            cap = selected()
             defaults = config(cap)
             for key, control in flags.items():
                 supported = key == "audio" or cap.get(key) is True
                 control.setEnabled(supported)
                 with QSignalBlocker(control):
                     control.setChecked(supported and wanted.get(key, defaults[key]))
-        picker.currentIndexChanged.connect(update)
-        update()
-        layout.addWidget(picker)
+
+        def rates():
+            preferred = rate.currentData() or first["fps"]
+            options = [c for c in modes.values() if c["lens"] == lens.currentData()
+                       and (c["width"], c["height"]) == size.currentData()]
+            best = next((c for c in options if c["fps"] == preferred), None) or recommend([{"caps": options}])[0]
+            with QSignalBlocker(rate):
+                rate.clear()
+                for c in sorted(options, key=lambda c: -c["fps"]):
+                    low, fps = c.get("fpsMin"), c["fps"]
+                    if type(low) is int and 0 < low <= fps:
+                        title = f"{low}–{fps} 帧/秒（可变）" if low < fps else f"{fps} 帧/秒"
+                    else:
+                        title = f"{fps} 帧/秒（下限未确认）"
+                    rate.addItem(title, fps)
+                    if c is best:
+                        rate.setCurrentIndex(rate.count() - 1)
+            update()
+
+        def resolutions():
+            preferred = size.currentData() or (first["width"], first["height"])
+            options = [c for c in caps if c["lens"] == lens.currentData()]
+            sizes = sorted({(c["width"], c["height"]) for c in options}, key=lambda s: (-s[0]*s[1], s))
+            if preferred not in sizes:
+                best = recommend([{"caps": options}])[0]
+                preferred = best["width"], best["height"]
+            with QSignalBlocker(size):
+                size.clear()
+                for w, h in sizes:
+                    size.addItem(f"{w} × {h}", (w, h))
+                size.setCurrentIndex(sizes.index(preferred))
+            rates()
+
+        lens.currentIndexChanged.connect(resolutions)
+        size.currentIndexChanged.connect(rates)
+        rate.currentIndexChanged.connect(update)
+        resolutions()
         layout.addWidget(box(*flags.values()))
-        layout.addWidget(note("仅列出手机报告的模式。勾选的对焦和曝光锁定须在准备后生效，才能开录。录音需要麦克风权限。"))
+        layout.addWidget(note("准备后核对实际帧率。勾选的锁定项须生效才能开录。录音需麦克风权限。"))
         layout.addWidget(box(None, btn("取消", dlg.reject), btn("应用", dlg.accept, primary=True)))
         if dlg.exec():
             self.chosen.add(d)
-            self.configs[d] = dict(config(caps[picker.currentIndex()]),
+            self.configs[d] = dict(config(selected()),
                                    **{k: w.isEnabled() and w.isChecked() for k, w in flags.items()})
+        dlg.deleteLater()
 
     def parameters(self, d):
         row = self.record["devices"].get(d, {}) if self.record else {}
@@ -869,6 +1028,7 @@ class CapturePage(QWidget):
         self.preview.setVisible(live)
         self.add.setEnabled(not a)
         self.network.setEnabled(not a)
+        self.network.setText("设备管理 · 已建网" if ctl.hotspot.access else "设备管理")
         self.legacy.setEnabled(not a)
         ctl.preview_enabled(self.preview.isChecked() and live)
         if not self.locked():

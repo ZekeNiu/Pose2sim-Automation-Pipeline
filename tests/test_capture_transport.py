@@ -13,10 +13,31 @@ import pytest
 
 from pose2sim_pipeline_gui import trial_recordings as recordings, workspace
 from pose2sim_pipeline_gui.capture_control import Coordinator
-from pose2sim_pipeline_gui.capture_link import Link, MAX_CHUNK
+from pose2sim_pipeline_gui.capture_link import Link, MAX_CHUNK, pairing_offer, phone_endpoint
+from pose2sim_pipeline_gui.capture_hotspot import Access
 from pose2sim_pipeline_gui.capture_store import CaptureStore
 from test_capture_store import CAMERAS, LEFT, RIGHT, digest, export, videos
 from test_project_folders import isolated
+
+
+def test_pairing_uses_only_supported_local_endpoints():
+    for address in ("192.168.1.7", "10.2.3.4", "172.30.1.9", "169.254.4.4"):
+        assert phone_endpoint(address)
+    for address in ("0.0.0.0", "::1", "172.32.1.1", "192.0.2.1", "127.0.0.1", "invalid"):
+        assert not phone_endpoint(address)
+
+
+def test_only_transient_copy_carries_matching_wifi_invitation():
+    access = Access("192.168.52.1", "MotionLab-TEST", "example-for-test")
+    source = {"host": access.host}
+    class FakeLink:
+        def invite(self, host):
+            assert host == source["host"]
+            return source
+    with pytest.raises(ValueError, match="网络已改变"):
+        pairing_offer(FakeLink(), "10.0.0.1", access)
+    assert pairing_offer(FakeLink(), access.host, access)["wifi"]["ssid"] == access.ssid
+    assert "wifi" not in source and "wifi" not in pairing_offer(FakeLink(), access.host)
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows DPAPI protects the controller key")

@@ -26,8 +26,29 @@ internal fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 internal fun ByteArray.base64(): String = Base64.getEncoder().encodeToString(this)
 internal fun ByteArray.sha256() = MessageDigest.getInstance("SHA-256").digest(this).hex()
 
+/** Only the optional, transient Wi-Fi part of a pairing code. No credential in logs or storage. */
+internal class WifiInvite(val ssid: String, val passphrase: String) {
+    init {
+        require(ssid.isNotBlank() && ssid.length <= 32 && ssid.none(Char::isISOControl) &&
+            Charsets.UTF_8.newEncoder().canEncode(ssid) && ssid.toByteArray().size <= 32)
+        require(passphrase.length in 8..63 && passphrase.all { it in ' '..'~' })
+    }
+
+    companion object {
+        fun parse(obj: JSONObject): WifiInvite {
+            // The v1 nested object specifies WPA2-Personal only. Never downgrade another mode.
+            require(obj.length() == 2)
+            val ssid = obj.opt("ssid")
+            val passphrase = obj.opt("passphrase")
+            require(ssid is String && passphrase is String)
+            return WifiInvite(ssid, passphrase)
+        }
+    }
+}
+
 /** A QR code authenticates a specific controller. Broadcast replies only suggest an address. */
-internal data class Endpoint(val host: String, val port: Int, val pin: String, val credential: String) {
+internal data class Endpoint(val host: String, val port: Int, val pin: String, val credential: String,
+                             val wifi: WifiInvite? = null) {
     val paired get() = credential.length == 64
 
     init {
@@ -37,7 +58,10 @@ internal data class Endpoint(val host: String, val port: Int, val pin: String, v
         require((address.isSiteLocalAddress || address.isLinkLocalAddress) && address.hostAddress == host)
         require(port in 1..65535 && pin.matches(digestPattern))
         require(credential.matches(idPattern) || credential.matches(digestPattern))
+        require(!paired || wifi == null)
     }
+
+    override fun toString() = "Endpoint(paired=$paired, wifi=${wifi != null})"
 
     fun toJson(): JSONObject = JSONObject().put("v", 1).put("host", host).put("port", port)
         .put("pin", pin).put(if (paired) "token" else "pair", credential)
@@ -45,8 +69,12 @@ internal data class Endpoint(val host: String, val port: Int, val pin: String, v
     companion object {
         fun parse(obj: JSONObject, stored: Boolean = false): Endpoint {
             require(obj.getInt("v") == 1)
+            val wifi = if (obj.has("wifi")) {
+                require(!stored)
+                WifiInvite.parse(requireNotNull(obj.optJSONObject("wifi")))
+            } else null
             return Endpoint(obj.getString("host"), obj.getInt("port"), obj.getString("pin"),
-                obj.getString(if (stored) "token" else "pair")).also { require(it.paired == stored) }
+                obj.getString(if (stored) "token" else "pair"), wifi).also { require(it.paired == stored) }
         }
     }
 
@@ -135,7 +163,7 @@ internal class Wire(endpoint: Endpoint, connect: (Socket, String, Int) -> Unit) 
         send(hello)
         val answer = read()
         require(answer.getString("type") == "welcome")
-        return peer.copy(credential = answer.optString("token", peer.credential)).also { require(it.paired) }
+        return peer.copy(credential = answer.optString("token", peer.credential), wifi = null).also { require(it.paired) }
     }
 
     override fun close() = socket.close()

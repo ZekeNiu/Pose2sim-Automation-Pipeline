@@ -29,7 +29,8 @@ internal data class PhoneStatus(
     val opening: Boolean = false,
     val focus: FocusState? = null,
     val resumedPreview: Boolean = false,
-    val previewFailed: Boolean = false
+    val previewFailed: Boolean = false,
+    val joinNetwork: String? = null
 )
 
 /** The preview and scrollable details share the space above a fixed primary action. */
@@ -89,17 +90,17 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
     private val preview = FrameLayout(context)
     private val previewText = label(14, Color.WHITE)
     private val framing = Framing(context)
-    private val title = label(25, ink, 650)
+    private val title = label(18, ink, 650)
     private val led = View(context)
-    private val detail = label(15, ink)
+    private val detail = label(14, muted)
     private val footer = label(14, muted)
-    private val indicator = label(15, ink, 500)
-    private val feedback = label(15, muted)
+    private val indicator = label(14, ink, 500)
     private val holder = LinearLayout(context)
     private val panel = LinearLayout(context)
     private val scroll = ScrollView(context)
     private var key = ""
     private var horizontal: Boolean? = null
+    private var expanded = false
 
     init {
         orientation = VERTICAL
@@ -112,7 +113,7 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
             gravity = Gravity.END
         }, LayoutParams(0, -2, 1f).apply { marginStart = dp(12) })
         top.addView(menu, LayoutParams(dp(48), dp(48)))
-        addView(top, LayoutParams(-1, dp(54)))
+        addView(top, LayoutParams(-1, dp(48)))
         addView(holder, LayoutParams(-1, 0, 1f))
         preview.apply {
             background = shape(Color.rgb(36, 36, 34), 16)
@@ -139,17 +140,17 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         heading.addView(led, LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(9) })
         heading.addView(title)
         info.addView(heading, LayoutParams(-1, -2))
-        for (item in listOf(detail, indicator, feedback, footer)) {
-            info.addView(item, LayoutParams(-1, -2).apply { topMargin = dp(if (item == footer) 12 else 8) })
+        for (item in listOf(detail, indicator, footer)) {
+            info.addView(item, LayoutParams(-1, -2).apply { topMargin = dp(4) })
         }
         scroll.addView(info)
         scroll.isVerticalScrollBarEnabled = true
         panel.apply {
             orientation = VERTICAL
             background = shape(Color.WHITE, 16)
-            setPadding(dp(18), dp(17), dp(18), dp(16))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             addView(scroll, LayoutParams(-1, 0, 1f))
-            addView(main, LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
+            addView(main, LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
         }
         holder.addView(panel)
         if (Build.VERSION.SDK_INT >= 30) {
@@ -163,14 +164,20 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
     }
 
     private fun outside(left: Int, top: Int, right: Int, bottom: Int) {
-        setPadding(left + dp(14), top, right + dp(14), bottom + dp(14))
+        setPadding(left + dp(10), top, right + dp(10), bottom + dp(10))
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
-        val h = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom - dp(54)
+        val h = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom - dp(48)
         val wide = w > h && w > dp(490)
-        val reserve = if (wide) (w * .38f).toInt().coerceIn(dp(260), dp(372)) else min(dp(262), (h * .55f).toInt().coerceAtLeast(dp(180)))
+        val large = resources.configuration.fontScale > 1.15f
+        val reserve = if (wide) {
+            (w * .245f).toInt().coerceIn(dp(if (large) 220 else 184), dp(258))
+        } else {
+            val target = if (expanded) 170 else 124
+            min(dp(target + if (large) 42 else 0), (h * .48f).toInt().coerceAtLeast(dp(120)))
+        }
         val current = panel.layoutParams as LayoutParams
         if (wide != horizontal || (if (wide) current.width else current.height) != reserve) {
             horizontal = wide
@@ -182,8 +189,8 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
             }
             current.width = if (wide) reserve else LayoutParams.MATCH_PARENT
             current.height = if (wide) LayoutParams.MATCH_PARENT else reserve
-            current.marginStart = if (wide) dp(12) else 0
-            current.topMargin = if (wide) 0 else dp(12)
+            current.marginStart = if (wide) dp(10) else 0
+            current.topMargin = if (wide) 0 else dp(10)
             panel.layoutParams = current
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
@@ -198,16 +205,16 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         val data = ui.data
         val state = data.optString("state", "idle")
         val running = state in filming
-        val lost = !ui.connected && !ui.scanning && ui.active
-        val compact = !ui.active || ui.scanning
+        val joining = ui.joinNetwork != null
+        val lost = !ui.connected && !ui.scanning && ui.active && !joining
         val issue = data.optString("message")
         val config = data.optJSONObject("config")
         val spec = if (config != null && config.optInt("width") > 0)
             "${config.getInt("width")} × ${config.optInt("height")}   ·   ${config.optInt("fps")} 帧/秒" +
                 (if (config.optBoolean("audio")) "   ·   录音" else "") else ""
-        val free = "可用空间 %.1f GB".format(ui.freeBytes / 1e9)
-        val changed = "$state / $lost / ${ui.active} / ${ui.scanning} / ${ui.identifying} / ${ui.paused}"
-        name.show(ui.identity)
+        val lowSpace = ui.active && ui.freeBytes in 0 until 1_000_000_000L
+        val changed = "$state / $lost / ${ui.active} / ${ui.scanning} / ${ui.identifying} / ${ui.paused} / $joining"
+        name.show("设备  " + ui.identity.substringAfterLast(" · "))
         val adjust = if (ui.dimmed) "恢复" else "调暗"
         menu.show(if (running) adjust else "•••")
         menu.contentDescription = if (running) "${adjust}亮度" else "更多操作"
@@ -218,12 +225,12 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         val failedTake = state == "error" && ui.resumedPreview
         val showing = ui.active && !noPreview && (state != "error" || failedTake) && !ui.paused && !ui.hidden
         if (!showing) image.clearFrame()
-        val editable = showing && !ui.opening && !ui.scanning && !running && state != "preparing"
+        val editable = showing && !ui.opening && !ui.scanning && !joining && !running && state != "preparing"
         val focus = ui.focus?.takeIf { editable }
         image.controls(focus, editable)
         autoFocus.show(if (focus?.canAuto == true) "恢复自动" else "")
         val action = when {
-            !ui.active || ui.scanning || noPreview -> null
+            !ui.active || ui.scanning || joining || noPreview -> null
             inUse -> if (ui.hidden) "show" to "显示画面" else "hide" to "隐藏画面"
             ui.paused -> "resume" to "恢复相机"
             else -> "pause" to "暂停相机"
@@ -242,14 +249,20 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
             ui.identifying -> ui.identity
             ui.paused || ui.opening -> ""
             state == "error" && !failedTake -> "取景已停止"
-            ui.scanning -> ""
+            ui.scanning || joining -> ""
             !ui.active -> "相机已关闭"
             noPreview -> "当前规格无实时预览"
             running && !ui.connected -> "连接中断  ·  本机录像"
-            state == "recording" -> "已写入 ${data.optLong("frames")} 帧"
+            state == "recording" -> {
+                val first = data.optLong("firstNs")
+                val last = data.optLong("lastNs")
+                val seconds = if (first > 0 && last >= first) (last - first) / 1_000_000_000L else null
+                val elapsed = seconds?.let { "%02d:%02d   ·   ".format(it / 60, it % 60) }.orEmpty()
+                "${elapsed}已写入 ${data.optLong("frames")} 帧"
+            }
             ui.hidden -> ""
             focus != null && focus.state != "auto" -> focus.message
-            state == "idle" && ui.connected -> "取景中  ·  尚未录像"
+            state == "idle" && ui.connected -> "尚未录像"
             state == "idle" -> "等待电脑连接"
             spec.isNotEmpty() && state != "saved" -> spec
             else -> "手机取景"
@@ -258,6 +271,7 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
             ui.identifying -> ui.identity
             failedTake -> "上次采集异常"
             state == "error" -> "采集异常"
+            joining -> "加入采集网络"
             ui.scanning -> "扫码连接电脑"
             !ui.active -> "尚未连接"
             running || state == "saved" -> labels.getValue(state)
@@ -283,41 +297,49 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
         title.show(titleText)
         detail.show(when {
             state == "error" -> issue.ifBlank { ui.connection }
-            ui.scanning -> "在同一网络的电脑上点「现场采集 → 添加手机」。将配对码放在框中央，太小时请靠近。"
+            joining -> "在系统提示中确认加入「${ui.joinNetwork}」。"
+            ui.scanning -> "对准电脑「添加手机」中的二维码"
             !ui.active -> if (ui.connection == "尚未连接") "连接电脑后即可扫码配对。" else ui.connection
             lost -> ui.connection
-            ui.paused -> "保持连接，可在本机或电脑的机位菜单中恢复相机。"
+            ui.paused -> "可在本机或电脑上恢复相机"
             state == "ready" && focus?.state == "seeking" -> "正在对焦，请稍候。"
-            state == "ready" -> "等待电脑开始录像，请保持取景稳定。"
-            state == "saved" -> ui.transfer.ifBlank { "正在核对原片，手机副本将保留。" }
+            state == "ready" && config?.optBoolean("lockFocus") == true && config.optBoolean("lockExposure") ->
+                "对焦和曝光已锁定"
+            state == "ready" -> "等待电脑开始录像"
+            state == "saved" -> ui.transfer.ifBlank { "正在核对原片，保留手机副本" }
             state == "recording" -> spec
             state == "starting" -> "正在等待第一帧写入。"
             state == "stopping" -> "请保持应用在前台。"
             state == "preparing" -> "正在试录并核实录像参数。"
-            else -> "在电脑分配机位，点「••• → 录像参数」设置帧率。"
+            focus?.canTap == true -> "轻点对焦，长按锁定"
+            else -> "在电脑上分配机位并设置录像参数"
         })
-        detail.setTextColor(if (lost || state == "error") ochre else ink)
+        detail.setTextColor(if (lost || state == "error") ochre else muted)
         indicator.show(when {
             state != "error" && issue.isNotBlank() -> issue
             state == "error" && ui.connected -> "请在电脑上调整后重新准备。"
             state == "recording" && lost -> "可在手机上结束录像，重连后回传原片。"
             state == "recording" && ui.hidden -> "仍在本机录像，电脑预览不受影响。"
-            state == "recording" -> "请保持应用在前台，断网时仍可手动停录。"
+            running -> ""
             ui.paused && ui.transfer.isNotBlank() -> ui.transfer
-            ui.active && !compact && !lost && state != "saved" && ui.transfer.isNotBlank() -> ui.transfer
-            state == "ready" && config?.optBoolean("lockFocus") == true && config.optBoolean("lockExposure") ->
-                "已锁定对焦和曝光"
-            state == "idle" && focus?.canTap == true -> "轻点画面对焦，长按锁定。"
+            ui.active && !ui.scanning && !lost && !joining && state != "saved" && ui.transfer.isNotBlank() -> ui.transfer
             else -> ""
         })
         indicator.setTextColor(if (issue.isNotBlank()) ochre else muted)
-        feedback.show(if (state == "saved") spec else "")
-        footer.show(free)
+        footer.show(if (lowSpace) "可用空间仅 %.2f GB，请检查容量".format(ui.freeBytes / 1e9) else "")
+        footer.setTextColor(ochre)
+        val needsSpace = lowSpace || lost || joining || state == "error" || indicator.visibility == VISIBLE || detail.text.length > 26
+        if (needsSpace != expanded) {
+            expanded = needsSpace
+            requestLayout()
+        }
         main.text = when {
             state == "stopping" -> "正在保存原片…"
             running -> "结束本机录像"
+            joining -> "加入并配对"
             ui.scanning -> "取消扫码"
             !ui.active -> "连接电脑"
+            lost && inUse -> "取消准备并断开"
             lost -> "重新扫码"
             state == "ready" || state == "preparing" -> if (ui.dimmed) "恢复亮度" else "调暗屏幕"
             else -> "手机原片"

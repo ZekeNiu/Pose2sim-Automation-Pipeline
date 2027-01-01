@@ -69,15 +69,16 @@ class ScreenTest {
         for ((w, h) in sizes) {
             val picture = fixture(w > h)
             val modes = listOf("scan", "idle", "paused", "locked", "ready", "recording", "hidden", "lost", "saved",
-                "error", "recovered", "unavailable")
+                "error", "recovered", "unavailable", "joining", "lowSpace", "lostReady")
             for (mode in modes) {
                 view.image.showFrame(picture, FocusFrame(7, 0))
                 val scan = mode == "scan"
-                val lost = mode == "lost"
+                val lost = mode == "lost" || mode == "lostReady"
                 val state = when (mode) {
-                    "scan", "locked", "paused" -> "idle"
+                    "scan", "locked", "paused", "joining", "lowSpace" -> "idle"
                     "hidden", "lost" -> "recording"
                     "recovered" -> "error"
+                    "lostReady" -> "ready"
                     "unavailable" -> "saved"
                     else -> mode
                 }
@@ -89,9 +90,10 @@ class ScreenTest {
                     .put("message", if (mode == "error") "手机空间不足，请备份已有原片后腾出空间" else "")
                 view.display(PhoneStatus("REDMI Turbo 4 Pro · A032", data,
                     if (lost) "连接中断，正在重连，本机继续录像" else "已连接",
-                    if (mode == "saved") "原片回传  67%" else "", 42_000_000_000L,
-                    true, scan, !scan && !lost, false, false, mode in listOf("paused", "unavailable"),
-                    mode == "hidden", focus = focus, resumedPreview = mode == "recovered", previewFailed = mode == "unavailable"))
+                    if (mode == "saved") "原片回传  67%" else "", if (mode == "lowSpace") 500_000_000L else 42_000_000_000L,
+                    true, scan, !scan && !lost && mode != "joining", false, false, mode in listOf("paused", "unavailable"),
+                    mode == "hidden", focus = focus, resumedPreview = mode == "recovered", previewFailed = mode == "unavailable",
+                    joinNetwork = if (mode == "joining") "MotionLab-ABCDE0" else null))
                 view.measure(View.MeasureSpec.makeMeasureSpec(2*w, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(2*h, View.MeasureSpec.EXACTLY))
                 view.layout(0, 0, 2*w, 2*h)
@@ -102,12 +104,18 @@ class ScreenTest {
                     bounds.width() >= 260 && bounds.height() >= 96)
                 assertTrue(view.image.width > 0 && view.image.height > 0)
                 assertEquals(mode == "locked", view.autoFocus.visibility == View.VISIBLE)
-                assertEquals(mode in listOf("idle", "locked", "saved", "ready", "recovered"), view.image.isClickable)
+                assertEquals(mode in listOf("idle", "locked", "saved", "ready", "recovered", "lowSpace", "lostReady"), view.image.isClickable)
+                if (mode == "lostReady") assertEquals("取消准备并断开", view.main.text.toString())
+                if (mode == "joining") assertEquals("加入并配对", view.main.text.toString())
+                if (mode in listOf("idle", "ready", "recording")) {
+                    if (w > h) assertTrue("wide viewfinder", view.image.width >= w * 2 * .64)
+                    else assertTrue("portrait viewfinder", view.image.height >= h * 2 * .63)
+                }
                 if (mode == "unavailable") {
                     assertNull(view.image.drawable)
                     assertEquals("恢复相机", view.cameraAction.text.toString())
                 }
-                assertEquals(!scan, view.cameraAction.visibility == View.VISIBLE)
+                assertEquals(!scan && mode != "joining", view.cameraAction.visibility == View.VISIBLE)
                 if (mode == "paused" || mode == "hidden") assertNull(view.image.drawable)
                 if (mode == "paused") assertEquals("恢复相机", view.cameraAction.text.toString())
                 if (mode == "hidden") assertEquals("显示画面", view.cameraAction.text.toString())
