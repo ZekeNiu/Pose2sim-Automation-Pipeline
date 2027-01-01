@@ -134,7 +134,7 @@ def verify_setup(args, root: Path) -> None:
 
 WINDOW_CHECK = """
 from caliscope.gui.main_widget import MainWindow
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog
 from pose2sim_pipeline_gui import desktop
 from pose2sim_pipeline_gui.lab_projects import demo_project
 app = QApplication([])
@@ -173,6 +173,39 @@ for i in (1, 2, 3, 4, 5, 6):
         window.setup.cal_choices[0].click()
 assert window.pages.count() == 7
 assert len(list((project.project_dir / 'videos').glob('*.mp4'))) == 4
+from pose2sim_pipeline_gui.lab_recording_dialog import RecordingDialog
+from pose2sim_pipeline_gui.trial_recordings import create_retake, inspect_sheet, read_sheet, save_sheet
+from pose2sim_pipeline_gui.workspace import ProjectWorkspace
+import subprocess
+trial = ProjectWorkspace("双机位试拍")
+trial.create()
+clips = []
+for index in (2, 1):
+    clip = trial.project_dir.parent.parent / f"设备{index}" / "同名.mp4"
+    clip.parent.mkdir()
+    source = project.project_dir / "videos" / f"cam{index:02d}.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-frames:v", "5",
+                    "-map", "0:v:0", "-c:v", "copy", str(clip)], check=True)
+    clips.append(clip)
+editor = RecordingDialog(window, trial.project_dir, read_sheet(trial.project_dir), clips)
+editor.plan.setText("正面，侧面")
+editor.table.cellWidget(0, 2).setCurrentIndex(2)
+editor.order.click()
+editor.same_take.click()
+editor.save.click()
+assert editor.result() == QDialog.Accepted
+save_sheet(trial, editor.result_sheet)
+window.choose_name(trial.name)
+assert window.project_review.isEnabled() and window.video_retake.isEnabled()
+sheet = read_sheet(trial.project_dir)
+assert inspect_sheet(trial.project_dir, sheet, verify=True).complete
+assert [row.camera for row in sheet.recordings] == [2, 1]
+second = create_retake(trial, "第二次", "侧面遮挡")
+window.choose_name(second.name)
+assert "缺 2 路" in window.recording_status.text() and "侧面遮挡" in window.files.toPlainText()
+window.related.menu().actions()[0].trigger()
+assert window.workspace.name == trial.name and "已收齐" in window.recording_status.text()
+print("Offline recording review, same filenames, reverse order and linked retake passed")
 window.close()
 app.processEvents()
 print("Desktop created, Demo_SinglePerson loaded, Caliscope GUI imported")
