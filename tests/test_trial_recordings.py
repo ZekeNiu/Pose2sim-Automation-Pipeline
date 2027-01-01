@@ -69,7 +69,7 @@ def test_plan_pending_and_missing_middle_then_confirm_after_reopen(trial, pair, 
     partial = reopen(trial)
     result = inspect_sheet(trial.project_dir, partial, verify=True)
     assert not result.complete and not result.ready
-    assert any("cam02" in s and "背面" in s for s in result.issues)
+    assert any("缺少背面" in s and "cam02" not in s for s in result.issues)
     assert not lab_projects.videos(trial.project_dir)
     pending = clip(tmp_path / "设备丙", b"back", 0)
     save_sheet(trial, replace(partial, recordings=(*partial.recordings, pending)))
@@ -134,8 +134,8 @@ def test_conflicts_identify_trial_and_views_without_publishing(trial, pair, tmp_
     with pytest.raises(ValueError) as exc:
         save_sheet(trial, TrialSheet(PLAN, (front, side)))
     message = str(exc.value)
-    assert trial.name in message and "cam01" in message
-    assert ("同一机位" if case == "same-camera" else "cam02") in message
+    assert trial.name in message and "正面" in message
+    assert ("同一机位" if case == "same-camera" else "侧面") in message
     assert not inventory(trial)
 
 

@@ -103,6 +103,10 @@
       </svg>
     </div>
     <div id="steps" hidden></div>
+    <details id="releases">
+      <summary>交付与验收记录　<span id="latest"></span></summary>
+      <div id="entries"></div>
+    </details>
     <div class="toolbar">
       <div class="tabs" role="group" aria-label="清单视图">
         <button data-view="goals">场景目标</button>

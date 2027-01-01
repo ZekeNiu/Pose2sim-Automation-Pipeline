@@ -55,11 +55,25 @@ class Assessment:
     complete: bool
 
 
-def camera_name(plan, camera):
+def view_name(plan, camera):
     if not camera:
         return "待确认"
-    suffix = f" · {plan[camera - 1]}" if 1 <= camera <= len(plan) else ""
-    return f"cam{camera:02d}{suffix}"
+    if 1 <= camera <= len(plan):
+        name = plan[camera - 1].strip()
+        if name and not re.fullmatch(r"cam\s*0*\d+", name, re.I):
+            return name
+    return f"机位 {camera}"
+
+
+camera_name = view_name
+
+
+def view_names(trial: Path) -> tuple[str, ...]:
+    """Human-readable names in stable pipeline order. Never infer missing slots."""
+    if not (trial / RECORD).is_file():
+        return ()
+    plan = read_sheet(trial).plan
+    return tuple(view_name(plan, i) for i in range(1, len(plan) + 1))
 
 
 def assess(sheet: TrialSheet) -> Assessment:
@@ -92,11 +106,11 @@ def assess(sheet: TrialSheet) -> Assessment:
     expected = len(plan) or max(assigned, default=0)
     missing = [camera_name(plan, n) for n in range(1, expected + 1) if n not in assigned]
     if missing and not plan:
-        issues.insert(0, "机位编号不连续。请从 cam01 起连续分配，或填写计划机位后再核对。")
+        issues.insert(0, "机位编号不连续。请从机位 1 起连续分配，或先在机位页设置拍摄位置。")
     elif missing:
-        issues.insert(0, f"缺少 {'、'.join(missing)}，请添加同一次动作的录像。重新拍摄请另建补拍试次。")
+        issues.insert(0, f"缺少{'、'.join(missing)}，请添加同一次动作的录像。重新拍摄请新增试次。")
     if not plan:
-        issues.append("未指定计划机位，无法判断是否收齐。可按标定顺序填写计划。")
+        issues.append("未指定计划机位，无法判断是否收齐。可在机位页按校准顺序设置拍摄位置。")
     ready = bool(assigned and not (pending or missing or conflicts))
     complete = ready and bool(plan)
     count = f"{len(assigned)}/{len(plan)}"
@@ -134,6 +148,11 @@ def _write(trial, sheet):
 def read_sheet(trial: Path) -> TrialSheet:
     path = trial / RECORD
     if not path.exists():
+        from .trial_group import _load
+
+        member = _load(trial)
+        if member and member.layout is not None:
+            raise ValueError(f"试次「{member.title}」的录像记录缺失。请从备份恢复 {RECORD}，保留现有原片。")
         return _legacy(trial)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -182,10 +201,15 @@ def _stamp(path):
 
 def inspect_sheet(trial, sheet, *, verify=False):
     """Check local copies without consulting the operator's old import paths."""
+    from .trial_group import _load, _plan
+
     result = assess(sheet)
     if not sheet.trial_id:
         return result
     issues = []
+    member = _load(trial)
+    if member and (member.trial_id != sheet.trial_id or member.layout and _plan(member.layout) != sheet.plan):
+        issues.append("试次或机位与录像记录不一致，请核对原片并恢复配套的试次资料。")
     working = set()
     for item in sheet.recordings:
         label = camera_name(sheet.plan, item.camera)
@@ -258,6 +282,9 @@ def create_retake(w, name, reason):
 
 def _check_other_trials(trial, sheet, previous, inputs):
     """A repeated file in a related take is an error in either direction."""
+    from .trial_group import _group
+
+    members = dict(_group(trial))
     by_content = {digest: [(trial.name, False)] for digest in _identities(previous)}
     for path in trial.parent.glob(f"*/{RECORD.as_posix()}"):
         other = path.parents[2]
@@ -269,11 +296,12 @@ def _check_other_trials(trial, sheet, previous, inputs):
             continue
         if prior.trial_id == sheet.trial_id:
             continue
-        related = (prior.trial_id == sheet.retake_id or prior.retake_id == sheet.trial_id
+        related = (other in members or prior.trial_id == sheet.retake_id or prior.retake_id == sheet.trial_id
                    or (prior.retake_of and prior.retake_of == sheet.retake_of)
                    or prior.retake_of == trial.name or sheet.retake_of == other.name)
+        title = members[other].title if other in members else other.name
         for digest in _identities(prior):
-            by_content.setdefault(digest, []).append((other.name, related))
+            by_content.setdefault(digest, []).append((title, related))
     owners = {}
     for index, (item, source) in enumerate(zip(sheet.recordings, inputs), 1):
         label = f"第 {index} 行 " + camera_name(sheet.plan, item.camera)
@@ -281,7 +309,8 @@ def _check_other_trials(trial, sheet, previous, inputs):
         matches = [match for key in digests for match in by_content.get(key, ())]
         conflict = next((name for name, related in matches if related), None)
         if conflict or digests.intersection(sheet.excluded):
-            raise ValueError(f"试次「{trial.name}」{label} 与「{conflict or sheet.retake_of}」的录像重复。"
+            raise ValueError(f"试次「{members[trial].title if members[trial].group_id else trial.name}」{label} "
+                             f"与「{conflict or sheet.retake_of or '其他试次'}」的录像重复。"
                              "请移除这份录像，选择本次动作的原片。")
         if matches:
             owners[label] = {name for name, _ in matches}
@@ -359,6 +388,7 @@ def _prepare(folder, trial, sheet, previous):
 def save_sheet(w, sheet, *, target_name="", original=None):
     """Prepare away from live directories and publish only after all checks."""
     from .analysis_run import _exclusive
+    from .trial_group import _identified, _plan, publishing_member, register_revision
 
     trial = w.project_dir
     with _exclusive(w):
@@ -373,14 +403,18 @@ def save_sheet(w, sheet, *, target_name="", original=None):
             expected = assess(previous)
             if inspect_sheet(trial, previous) == expected and inspect_sheet(trial, previous, verify=True) == expected:
                 return w
+        current = _identified(w)
         final = replace(previous, plan=sheet.plan, recordings=sheet.recordings,
-                        trial_id=previous.trial_id or uuid4().hex,
+                        trial_id=current.trial_id,
                         revision_of=w.name if target_name else previous.revision_of)
         result = assess(final)
         if result.conflicts:
             raise ValueError(f"试次「{w.name}」" + "\n".join(result.conflicts))
         if target_name:
-            return new_trial(w, target_name, False, prepare=lambda folder: _prepare(folder, trial, final, previous))
+            def prepare(folder):
+                _prepare(folder, trial, final, previous)
+                register_revision(trial, folder, current, final)
+            return new_trial(w, target_name, False, prepare=prepare)
         for p in (trial / RAW, trial / "videos", trial / "source/_archive"):
             if assert_under_workspace(p) != p:
                 raise ValueError("录像或归档目录指向其他位置，请检查项目目录。")
@@ -388,5 +422,8 @@ def save_sheet(w, sheet, *, target_name="", original=None):
             stage = Path(tmp)
             _prepare(stage, trial, final, previous)
             (trial / "source").mkdir(exist_ok=True)
-            w.publish_videos(stage)
+            if current.layout and _plan(current.layout) != final.plan:
+                raise ValueError("机位布置与录像计划不一致，请先在机位页完成调整。")
+            with publishing_member(trial, current):
+                w.publish_videos(stage)
     return w

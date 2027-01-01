@@ -287,12 +287,19 @@ def _plan(w, reviewed, skip, full, calibration_only, preview, steps):
         steps = ("reports",)
     plan = _Plan(trials, skip, reviewed, preview, steps, preserve)
     if not plan.reports_only:
+        from .trial_group import MEMBER, info
         from .trial_recordings import RECORD, inspect_sheet, read_sheet
+
+        if info(w).calibration_changed:
+            raise ValueError("机位已变动。请先重新校准，再计算三维结果。")
 
         for rel in trials:
             trial = w.project_dir / rel
-            if (trial / RECORD).exists():
-                status = inspect_sheet(trial, read_sheet(trial), verify=True)
+            if (trial / RECORD).exists() or (trial / MEMBER).exists():
+                sheet = read_sheet(trial)
+                if not sheet.trial_id:
+                    continue  # A legacy take may have a note but no assignment ledger.
+                status = inspect_sheet(trial, sheet, verify=True)
                 if not status.ready:
                     raise ValueError(f"试次「{trial.name}」请先在视频页核对录像与机位。\n" + "\n".join(status.issues))
     if plan.detects or (reviewed and not plan.reports_only):

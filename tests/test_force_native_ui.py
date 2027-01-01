@@ -251,7 +251,7 @@ def workflow(ui, tmp_path, monkeypatch):
     window = ui(desktop.LabWindow())
     monkeypatch.setattr(window, "alert", state.alerts.append)
     window.choose_name(w.name)
-    window.go(5)
+    window.go(desktop.Page.ANALYSIS)
     window.section(0)
     state.window = window
     yield state

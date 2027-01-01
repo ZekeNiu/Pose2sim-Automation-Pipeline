@@ -294,7 +294,11 @@ class Clip:
 def _calibration(project, trial, clips):
     from Pose2Sim.Utilities import pose_editor_checks
 
+    from .trial_group import calibration_changed
+
     for folder in dict.fromkeys((trial, project)):
+        if calibration_changed(folder):
+            return None, None, "机位已变动，请先重新校准。"
         if calibration_import_pending(folder):
             return None, None, "新增校准资料待处理"
         files = list((folder / "calibration").glob("*.toml"))

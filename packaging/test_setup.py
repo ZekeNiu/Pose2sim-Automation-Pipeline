@@ -163,15 +163,15 @@ assert window.readiness.states["models"].text() == "缺失"
 assert window.readiness.actions["models.install"].isVisible()
 project = demo_project()
 window.choose_name(project.name)
-for i in (1, 2, 3, 4, 5, 6):
+for i in range(1, 8):
     window.go(i)
     app.processEvents()
     assert window.pages.currentIndex() == i
-    if i == 2:
+    if i == 3:
         window.setup.cal_choices[2].click()
         assert window.setup.kineo.intrinsics.findData("board") >= 0
         window.setup.cal_choices[0].click()
-assert window.pages.count() == 7
+assert window.pages.count() == 8
 assert len(list((project.project_dir / 'videos').glob('*.mp4'))) == 4
 from pose2sim_pipeline_gui.lab_recording_dialog import RecordingDialog
 from pose2sim_pipeline_gui.trial_recordings import create_retake, inspect_sheet, read_sheet, save_sheet
@@ -187,8 +187,12 @@ for index in (2, 1):
     subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-frames:v", "5",
                     "-map", "0:v:0", "-c:v", "copy", str(clip)], check=True)
     clips.append(clip)
+window.choose_name(trial.name)
+window.go(2)
+window.placement.continue_button.click()
+assert window.pages.currentIndex() == 3
+assert len(read_sheet(trial.project_dir).plan) == 2
 editor = RecordingDialog(window, trial.project_dir, read_sheet(trial.project_dir), clips)
-editor.plan.setText("正面，侧面")
 editor.table.cellWidget(0, 2).setCurrentIndex(2)
 editor.order.click()
 editor.same_take.click()
@@ -196,15 +200,27 @@ editor.save.click()
 assert editor.result() == QDialog.Accepted
 save_sheet(trial, editor.result_sheet)
 window.choose_name(trial.name)
-assert window.project_review.isEnabled() and window.video_retake.isEnabled()
+window.open_video()
+assert window.video.new_trial.isEnabled() and len(window.video.tiles) == 2
 sheet = read_sheet(trial.project_dir)
 assert inspect_sheet(trial.project_dir, sheet, verify=True).complete
 assert [row.camera for row in sheet.recordings] == [2, 1]
 second = create_retake(trial, "第二次", "侧面遮挡")
 window.choose_name(second.name)
-assert "缺 2 路" in window.recording_status.text() and "侧面遮挡" in window.files.toPlainText()
-window.related.menu().actions()[0].trigger()
-assert window.workspace.name == trial.name and "已收齐" in window.recording_status.text()
+assert "缺 2 路" in window.video.status.summary and "侧面遮挡" in window.video.history.menu().actions()[0].text()
+window.video.history.menu().actions()[-1].trigger()
+assert window.workspace.name == trial.name and window.video.status.complete
+window.video.new_trial.click()
+deadline = time.monotonic() + 30
+while window.busy and time.monotonic() < deadline:
+    app.processEvents()
+    time.sleep(.01)
+assert not window.busy and window.video.rail.count() == 2
+window.update_note("重新起跳")
+window.reload_project()
+assert window.video.note == "重新起跳" and not window.video.sheet.recordings
+window.video.rail.setCurrentRow(0)
+assert window.video.status.complete
 print("Offline recording review, same filenames, reverse order and linked retake passed")
 window.close()
 app.processEvents()

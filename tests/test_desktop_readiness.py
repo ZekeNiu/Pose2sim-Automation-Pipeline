@@ -286,13 +286,12 @@ def test_kineo_prerequisites_and_context_help(ui, tmp_path, monkeypatch):
         monkeypatch.setattr(runtime, name, path)
     host = register(QWidget())
     visited = []
-    host.go = lambda index: visited.append(index)
-    host.video_buttons = [QPushButton()]
+    host.open_video = lambda: visited.append("video")
     panel = KineoPanel(project, host)
     assert not panel.start_btn.isEnabled() and "导入录像" in panel.status.text()
     assert len([b for b in panel.findChildren(QPushButton) if b.objectName() == "help"]) >= 5
     panel.video_btn.click()
-    assert visited == [3]
+    assert visited == ["video"]
     for camera in ("cam01", "cam02"):
         (project / "videos" / (camera + ".mp4")).touch()
     panel.set_project(project)

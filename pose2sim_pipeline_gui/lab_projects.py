@@ -63,9 +63,14 @@ def _publish_project(staged: Path, target: Path) -> None:
 
 
 def copy_project(name: str, source: Path, *, demo: bool = False) -> ProjectWorkspace:
+    from .trial_group import copy_group
+
     w = fresh(name)
-    if source.resolve() in w.project_dir.resolve().parents:
+    source = source.resolve()
+    if source in w.project_dir.resolve().parents:
         raise ValueError("无法将目录复制到其自身。")
+    if not demo and copy_group(w, source):
+        return w
     if not (source / "Config.toml").is_file() and not videos(source) and not (source / TRIAL_RECORD).is_file():
         raise ValueError("请选择包含配置、机位记录或工作录像的项目文件夹。")
     with tempfile.TemporaryDirectory(dir=WORKSPACE_ROOT) as tmp:
@@ -96,6 +101,17 @@ def demo_project(name="MotionLab_Demo"):
     return copy_project(name, source, demo=True)
 
 
+def latest_calibration(directory: Path, *, for_reuse=False) -> Path | None:
+    files = [file for file in (directory / "calibration").glob("*.toml") if file.is_file()]
+    current = max(files, key=lambda file: file.stat().st_mtime_ns, default=None)
+    if for_reuse and current:
+        if current.resolve() != current:
+            raise ValueError("校准文件指向其他位置，请重新选择本次使用的相机参数。")
+        if sum(p.stat().st_mtime_ns == current.stat().st_mtime_ns for p in files) > 1:
+            raise ValueError("有多份同一时间的校准文件，请在校准页选择本次使用的参数。")
+    return current if current and current.resolve() == current else None
+
+
 def new_trial(src: ProjectWorkspace, name: str, reuse: bool, *, prepare=None) -> ProjectWorkspace:
     """A sibling trial is also readable by the original single-project pipeline."""
     out = fresh(name)
@@ -104,21 +120,21 @@ def new_trial(src: ProjectWorkspace, name: str, reuse: bool, *, prepare=None) ->
     with tempfile.TemporaryDirectory(dir=WORKSPACE_ROOT) as tmp:
         folder = Path(tmp) / "trial"
         folder.mkdir()
+        if reuse:
+            if src.status().calibration_pending:
+                raise ValueError("校准资料正在等待重新计算，请先完成校准。")
+            cal = latest_calibration(src.project_dir, for_reuse=True)
+            if not cal:
+                raise ValueError("尚无可复用的相机校准。")
+            (folder / "calibration").mkdir()
+            shutil.copy2(cal, folder / "calibration" / cal.name)
         config_path = src.project_dir / "Config.toml"
         if config_path.exists():
             cfg = toml.load(config_path)
             cfg.setdefault("project", {}).update(project_dir=str(out.project_dir), frame_range="auto")
             cfg.setdefault("synchronization", {})["approx_time_maxspeed"] = "auto"
             if reuse:
-                if src.status().calibration_pending:
-                    raise ValueError("校准资料正在等待重新计算，请先完成校准。")
-                calibs = list((src.project_dir / "calibration").glob("*.toml"))
-                if not calibs:
-                    raise ValueError("尚无可复用的相机校准。")
-                cal = max(calibs, key=lambda f: f.stat().st_mtime_ns)
-                (folder / "calibration").mkdir()
-                shutil.copy2(cal, folder / "calibration" / cal.name)
-                cfg["calibration"]["calibration_type"] = "convert"
+                cfg.setdefault("calibration", {})["calibration_type"] = "convert"
                 cfg["calibration"].setdefault("convert", {})["convert_from"] = "anipose"
             (folder / "Config.toml").write_text(toml.dumps(cfg), encoding="utf-8")
         if prepare:

@@ -29,6 +29,17 @@ def parse(source):
     if not all((phases, title, intro, steps, questions)):
         raise ValueError("请核对阶段、当前建议和共同检查的格式。")
 
+    history = source.split("## 交付与验收记录\n")[1].split("\n## ")[0]
+    releases = []
+    for entry in history.split("\n### ")[1:]:
+        name, body = entry.strip().split("\n", 1)
+        paragraphs = [plain(line).replace("**", "") for line in body.splitlines() if line.strip()]
+        if not paragraphs:
+            raise ValueError(f"缺少交付记录正文 {name}")
+        releases.append(dict(name=name.strip(), lines=paragraphs))
+    if not releases:
+        raise ValueError("缺少交付与验收记录")
+
     tasks = {}
     section = None
     mode = "goals"
@@ -71,7 +82,7 @@ def parse(source):
     if refs != items or not set(related) <= goals:
         raise ValueError(f"请核对关联编号 {refs ^ items} / {set(related) - goals}")
     return dict(title=title, intro=intro, steps=steps, related=related, hint=hint,
-                phases=phases, tasks=list(tasks.values()), questions=questions)
+                phases=phases, tasks=list(tasks.values()), questions=questions, releases=releases)
 
 
 def main():

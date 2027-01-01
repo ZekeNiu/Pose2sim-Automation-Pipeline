@@ -1,6 +1,6 @@
 'use strict';
 const $ = selector => document.querySelector(selector);
-const {phases, tasks, questions, title, intro, steps, related, hint} = JSON.parse($('#data').textContent);
+const {phases, tasks, questions, title, intro, steps, related, hint, releases} = JSON.parse($('#data').textContent);
 const byId = new Map(tasks.map(t => [t.id, t]));
 const query = $('#query'), filter = $('#filter'), chooser = $('#phase'), list = $('#list');
 const legacyKey = 'MotionLab.checklist.092.personal.v1';
@@ -90,6 +90,11 @@ $('#plan').onclick = () => {
 };
 $('#title').textContent = title;
 $('#intro').textContent = intro;
+$('#latest').textContent = releases[0].name.split('　').at(-1) + '　' + releases[0].lines[0].split('　')[0];
+for (const {name, lines} of releases) {
+  add($('#entries'), 'h3', name);
+  for (const line of lines) add($('#entries'), 'p', line);
+}
 
 function choosePhase(id) {
   phase = id;
@@ -212,6 +217,7 @@ function render() {
   const searching = !!query.value.trim();
   const focus = !phase && !quality && !searching && filter.value === 'all' && view === 'goals';
   $('.hero').hidden = !focus;
+  $('#releases').hidden = !focus;
   $('#steps').hidden = !focus || $('#plan').getAttribute('aria-expanded') !== 'true';
   $('.toolbar').classList.toggle('first', !focus);
   $('#filters').hidden = quality;
@@ -283,6 +289,8 @@ $('#export').onclick = () => {
       }
     }
   }
+  lines.push('', '## 交付与验收记录');
+  for (const release of releases) lines.push('', '### ' + release.name, '', ...release.lines);
   lines.push('', '## 共同检查', '', ...questions.map(([k,v]) => '- **' + k + '**　' + v));
   const url = URL.createObjectURL(new Blob([lines.join('\n') + '\n'], {type:'text/markdown;charset=utf-8'}));
   const a = document.createElement('a');

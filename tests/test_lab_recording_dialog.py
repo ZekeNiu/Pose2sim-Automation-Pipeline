@@ -32,18 +32,16 @@ def editor(tmp_path):
     app.processEvents()
 
 
-def test_plan_without_files_and_inherited_context(editor):
-    dlg = editor(TrialSheet(retake_of="第一次", reason="漏拍"))
+def test_plan_is_inherited_instead_of_reentered(editor):
+    original = TrialSheet(plan=("正面", "侧面", "背面"), retake_of="第一次", reason="漏拍")
+    dlg = editor(original)
     assert not dlg.order.isEnabled() and not dlg.remove.isEnabled()
     assert not dlg.same_take.isVisible()
-    for invalid in ("侧面，侧面", "正面,,侧面"):
-        dlg.plan.setText(invalid)
-        assert not dlg.save.isEnabled()
-    dlg.plan.setText("正面，侧面、 背面")
-    assert "cam03" in dlg.issues.toPlainText()
-    dlg.save.click()
-    assert dlg.result() == QDialog.Accepted and not dlg.target_name
-    assert dlg.result_sheet == TrialSheet(plan=("正面", "侧面", "背面"), retake_of="第一次", reason="漏拍")
+    for invalid in (("侧面", "侧面"), ("正面", "", "侧面")):
+        assert assess(TrialSheet(plan=invalid)).conflicts
+    assert "背面" in dlg.issues.toPlainText()
+    assert not dlg.save.isEnabled()
+    assert dlg.result_sheet == original
 
 
 @pytest.fixture
@@ -84,7 +82,7 @@ def test_same_name_from_two_folders_preview_and_fix_assignment(editor, clips, tm
     QTest.keyClick(dlg.table.cellWidget(0, 2), Qt.Key_Up)
     assert not dlg.same_take.isChecked()
     dlg.same_take.click()
-    assert not dlg.save.isEnabled() and "cam01" in dlg.issues.toPlainText()
+    assert not dlg.save.isEnabled() and "正面" in dlg.issues.toPlainText()
     dlg.table.cellWidget(0, 2).setCurrentIndex(2)
     dlg.same_take.click()
     dlg.save.click()

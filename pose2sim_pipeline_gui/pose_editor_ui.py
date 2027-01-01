@@ -331,7 +331,9 @@ class Editor(QDialog):
         self.view.links = session.lines
         self.view.selected.connect(self.select_kp)
         self.view.placed.connect(self.place)
-        self.cameras = combo([(c.video.stem, i) for i, c in enumerate(session.clips)])
+        from .lab_trial_view import display_views
+        self.camera_titles = display_views(session.trial, len(session.clips))
+        self.cameras = combo([(name, i) for i, name in enumerate(self.camera_titles)])
         self.names = [_name(n) for n in session.names]
         self.kp = combo([(f"{i:02}   {v}", i) for i, v in enumerate(self.names)])
         self.person = combo([(f"人物 {i + 1}", i) for i in range(session.person_count)])
@@ -394,7 +396,7 @@ class Editor(QDialog):
         for i, c in enumerate(session.clips):
             ref = FrameView(True)
             ref.description = f"{i + 1:02}"
-            ref.setToolTip(c.video.stem)
+            ref.setToolTip(self.camera_titles[i])
             ref.activated.connect(lambda i=i: self.cameras.setCurrentIndex(i))
             self.mini.append(ref)
         self.mini_panel = col(*[(w, 1) for w in self.mini], gap=6)
@@ -543,7 +545,7 @@ class Editor(QDialog):
         cam, n, person, kp = self.current()
         self.view.image = self._frame(cam, n)
         clip = self.session.clips[cam]
-        self.view.description = f"{clip.video.stem}    原片帧 {n + clip.offset}"
+        self.view.description = f"{self.camera_titles[cam]}    原片帧 {n + clip.offset}"
         self.clock.setText(
             f"{(n + clip.offset) / clip.fps:.3f} s" if clip.fps > 0 and not self.view.image.isNull() else ""
         )
@@ -956,7 +958,6 @@ def open_editor(host, mode=None):
                 host.message(f"{dialog.saved_action} {new_project.name}。在分析页可从校对结果继续三维分析。")
                 return
             job = PipelineRunner()
-            host.go(5)
             host.section(0)
             host.console.show()
 

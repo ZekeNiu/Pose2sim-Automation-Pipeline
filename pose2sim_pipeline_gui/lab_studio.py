@@ -570,7 +570,8 @@ class Studio(QWidget):
                 self.source.addItem("使用「视频」页已添加的设备")
             self.source.setEnabled(len(sources.get(mode, [])) > 1)
             self.source.setCurrentIndex(max(0, self.source.findData(path)) if path else 0)
-        self.deck.configure([p.stem for p in files] if mode != "camera" else [], reset=changed)
+        from .lab_trial_view import display_views
+        self.deck.configure(display_views(self.trial, len(files)) if mode != "camera" else [], reset=changed)
         self.source_changed()
 
     def source_changed(self):
@@ -805,7 +806,9 @@ class Studio(QWidget):
         opts = self.host.preview_options(mode, self.trial, None, self.save_csv.isChecked())
         ids = opts.validate()
         self.release_file()
-        self.deck.configure(list(ids))
+        from .lab_trial_view import display_views
+        self.stream_keys = list(ids)
+        self.deck.configure(display_views(self.trial, len(ids)))
         self.deck.show_images({})
         self.observer.use_points(allow_space=len(ids) > 1)
         self.history = deque(maxlen=1800)
@@ -836,9 +839,9 @@ class Studio(QWidget):
         self.set_play_label("连接设备" if self.mode.currentData() == "camera" else "重算")
 
     def paint_live(self, frame):
-        keys = self.deck.names
+        keys = self.stream_keys
         self.deck.show_images(
-            {i: (k, frame.images.get(k)) for i, k in enumerate(keys)},
+            {i: (self.deck.names[i], frame.images.get(k)) for i, k in enumerate(keys)},
             {i: frame.points2d.get(k, {}) for i, k in enumerate(keys)},
         )
 
@@ -923,8 +926,9 @@ class Studio(QWidget):
                             explanation = self.decoder.guidance(i, key[2]) if self.record else ""
                             tile.view.setToolTip(explanation)
                             tile.view.setAccessibleDescription(explanation)
-                            if self.mode.currentData() == "video" and image is not None:
-                                name = self.deck.names[i] + " · 首帧"
+                            if image is not None:
+                                suffix = "首帧" if self.mode.currentData() == "video" else name.partition("·")[2].strip()
+                                name = self.deck.names[i] + (f" · {suffix}" if suffix else "")
                             tile.header.text.setText(name if image is not None else self.deck.names[i])
             except Exception as exc:
                 self.decoder.close()

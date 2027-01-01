@@ -593,8 +593,11 @@ class ForceInputs:
         saved = load_settings(trial)
         with QSignalBlocker(self.camera):
             self.camera.clear()
-            for p in trial_videos(trial):
-                self.camera.addItem(p.name, p.name)
+            from .lab_trial_view import display_views
+            files = list(trial_videos(trial))
+            for name, p in zip(display_views(trial, len(files)), files):
+                self.camera.addItem(name, p.name)
+                self.camera.setItemData(self.camera.count() - 1, p.name, Qt.ToolTipRole)
             if self.camera.count() and isinstance(saved, dict):
                 self.camera.setCurrentIndex(max(0, self.camera.findData(saved.get("camera"))))
         self.restore()

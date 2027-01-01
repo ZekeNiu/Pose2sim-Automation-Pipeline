@@ -165,3 +165,10 @@ dialog::backdrop {background:#14141042}
   .tabs button {padding-inline:3px}
   .sheet {--gutter:13px}
 }
+
+#releases {border-top:1px solid var(--rule);padding:14px 0}
+#releases summary {cursor:pointer;font-weight:600;line-height:1.7}
+#latest {font-weight:400;color:var(--muted)}
+#entries {max-width:78ch;margin:0 19px}
+#entries h3 {margin:18px 0 6px;font-size:16px}
+#entries p {font-size:14px;margin:6px 0 10px}

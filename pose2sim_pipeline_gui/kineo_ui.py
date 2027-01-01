@@ -17,7 +17,7 @@ from .paths import CODE_ROOT, SPORTS3D_PYTHON
 
 VIDEO_HELP = """### 哪些录像可以直接使用
 
-从「视频 → 导入录像」按机位顺序导入同一次动作。两台及以上固定相机、同一帧率、全程只有一个人出现在共同视野内，能看清全身并有足够的前后、左右移动和屈伸时，可以直接用测试录像。请确认仍能量到拍摄时前两台镜头的中心间距。
+在「视频」页导入同一次动作的各路录像。两台及以上固定相机、同一帧率、全程只有一个人出现在共同视野内，能看清全身并有足够的前后、左右移动和屈伸时，可以直接用测试录像。请确认仍能量到拍摄时前两台镜头的中心间距。
 
 ### 哪些情况需要补拍
 
@@ -49,7 +49,7 @@ SYNC_HELP = """- **重新识别并按动作同步**　普通手机或 USB 摄像
 
 同步要求同一个时刻各相机能看到同一人。相同帧率和同时按下录制键都不足以证明同步。"""
 
-DISTANCE_HELP = """**用卷尺测量 cam01 和 cam02 所用镜头中心之间的直线距离。** 以米填写，例如实测 245 厘米填 2.45。两台设备高度不等时，要包含高度差。
+DISTANCE_HELP = """**用卷尺测量 前两个机位 所用镜头中心之间的直线距离。** 以米填写，例如实测 245 厘米填 2.45。两台设备高度不等时，要包含高度差。
 
 相机顺序以「视频」页为准。测量实际使用的镜头中心，避开机身中心、脚架间距和地面水平投影。
 
@@ -87,7 +87,7 @@ class KineoPanel(QWidget):
                 ("重新识别，视频已硬同步", "hardware"),
             ]
         )
-        self.distance = edit("", "cam01 与 cam02 镜头中心间距，单位米")
+        self.distance = edit("", "前两个机位 镜头中心间距，单位米")
         self.distance.setAccessibleName("机位 1 与 2 镜头中心间距（米）")
         self.summary = label("", "status", True)
         self.guidance = note("")
@@ -159,7 +159,13 @@ class KineoPanel(QWidget):
     def set_project(self, project_dir: Path) -> None:
         if self.is_busy():
             return
+        from .lab_trial_view import display_views
+
         new_project = Path(project_dir).resolve()
+        self.view_names = display_views(new_project, 2)
+        names = "、".join(self.view_names)
+        self.distance.setPlaceholderText(f"{names} 镜头中心实测间距（米）")
+        self.distance.setToolTip(f"用卷尺测量{names}两个镜头中心的直线距离。机位图中的计划距离不能代替实测。")
         changed = self.project != new_project
         if changed:
             self.project = new_project
@@ -206,8 +212,7 @@ class KineoPanel(QWidget):
 
     def open_video(self):
         host = self.window()
-        host.go(3)
-        host.video_buttons[0].click()
+        host.open_video()
 
     def is_busy(self) -> bool:
         return self._task is not None
@@ -275,7 +280,7 @@ class KineoPanel(QWidget):
         self.guidance.setText(
             "各机位都拍到同一人全身走动、屈伸时，可直接用测试录像。多人或遮挡较多时，保持机位不动，另拍单人片段。"
         )
-        self.video_btn.setEnabled(not busy and hasattr(self.window(), "video_buttons"))
+        self.video_btn.setEnabled(not busy and hasattr(self.window(), "open_video"))
         for w in (self.intrinsics, self.poses, self.distance, self.restore_btn, self.install_btn):
             w.setEnabled(not busy)
         self.reference.setEnabled(not busy and self.reference.count() > 1)
@@ -318,7 +323,7 @@ class KineoPanel(QWidget):
         if have_result:
             self.show_quality(self._candidate)
         elif not count:
-            self.status.setText("请在「视频 → 导入录像」按机位顺序导入同一次动作。")
+            self.status.setText("请在「视频」页导入录像，各机位须为同一次动作。")
         elif needs_selection:
             self.status.setText("项目中有多份标定。请先选择与本次机位对应的参数文件。")
         elif use_board and board_error:
@@ -364,9 +369,11 @@ class KineoPanel(QWidget):
             return f"{values['median_px']:.2f} / {values['p95_px']:.2f}"
 
         row(0, cells)
+        from .lab_trial_view import display_views
+        views = display_views(self.project, len(candidate.quality))
         for i, (name, metrics) in enumerate(candidate.quality.items(), 1):
             paired = compared.get(name, {})
-            cells = [name, str(paired.get("count", metrics["count"]))]
+            cells = [views[i - 1], str(paired.get("count", metrics["count"]))]
             if board:
                 cells.append(f"{board[name]['rms_px']:.2f} px")
             if paired:
