@@ -6,13 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import math
+from pathlib import PureWindowsPath
 import time
 from uuid import uuid4
 
 import numpy as np
 
 from . import trial_recordings
-from .capture_control import config, profiles, recommend, KEYS
+from .capture_control import config, profiles, recommend, trial_key, KEYS
 from .realtime_capture import new_measurement, finish_clip, CameraSource, Frame
 from .realtime_engine import Timeline, Inference
 from .realtime_records import MotionJournal
@@ -93,6 +94,9 @@ class Session:
         self.armed = self.recording = self.raw = self.data = False
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="Realtime finalize")
         self.jobs = []
+        self._prepared = None
+        self._writers = {}
+        self._receipts = {}
         self.error = self.notice = ""
         self.waiting_since = None
         self.invalid = {}
@@ -114,6 +118,42 @@ class Session:
     @property
     def owns_control(self):
         return bool(self.take and self.ctl.active.get("id") == self.take)
+
+    def holds_project(self, key):
+        """Scope a rename/delete guard to the actual output and its parents.
+
+        The visible project, next destination and even the most recent take
+        can all change while an earlier file is being written or transferred.
+        """
+        folder = PureWindowsPath(key)
+        if self.busy and self.output and PureWindowsPath(self.output.name).is_relative_to(folder):
+            return True
+        for job, project in self._writers.items():
+            if not job.done() and PureWindowsPath(project).is_relative_to(folder):
+                return True
+        for take, project in tuple(self._receipts.items()):
+            if not PureWindowsPath(project).is_relative_to(folder):
+                continue
+            try:
+                devices = self.store.status(take)["devices"]
+                if not devices or any(slot["state"] != "published" for slot in devices.values()):
+                    return True
+            except (OSError, ValueError, KeyError, TypeError):
+                return True
+            self._receipts.pop(take, None)
+        return False
+
+    def _finalize(self, title, fn, *args, **kwargs):
+        job = self.pool.submit(fn, *args, **kwargs)
+        self._writers[job] = self.output.name
+        self.jobs.append((title, job))
+
+    def _destination_key(self):
+        key = trial_key(self.output)
+        sheet = trial_recordings.read_sheet(self.output.project_dir)
+        if not sheet.trial_id or sheet.trial_id != key[2] or sheet.recordings:
+            raise ValueError("试次标识或录像已改变，请核对保存位置。")
+        return self.output.name, tuple(key), tuple(sheet.plan)
 
     def new_epoch(self):
         self.timeline = Timeline()
@@ -275,6 +315,7 @@ class Session:
             raise ValueError("请先取得各路监看画面，再保存运动数据。")
         names = list(existing) or [f"机位 {i}" for i in range(1, len(self.views) + 1)]
         self.output = new_measurement(names, destination)
+        self._prepared = self._destination_key()
         self.take = uuid4().hex
         if self.phones and raw:
             self.ctl.prepare(self.output, self.phones, self.configs, local=self.local)
@@ -284,6 +325,12 @@ class Session:
     def begin(self):
         if not self.armed:
             return
+        try:
+            valid = self._prepared == self._destination_key()
+        except (ValueError, OSError, TypeError, KeyError):
+            valid = False
+        if not valid:
+            raise ValueError("准备后的保存目录、试次或机位已改变。请取消准备，核对保存位置后重新准备。")
         issues = {}
         if self.calibration and self.cameras:
             from .realtime_calibration_core import camera_issues
@@ -303,6 +350,7 @@ class Session:
                 self.ctl.start(self.output)
             else:
                 self.store.begin(self.output, self.take, self.local, local=self.local)
+            self._receipts[self.take] = self.output.name
         self.recording, self.armed = True, False
         self.origin = time.perf_counter()
         self.saved = self.output
@@ -317,14 +365,8 @@ class Session:
                     except Exception as exc:
                         view.issue = view.camera.error = f"未成功开录。{exc}"
                         self.error = view.title + " · " + view.issue
-                        self.jobs.append(
-                            (
-                                "机位异常",
-                                self.pool.submit(
-                                    self.store.event, self.take, view.device, kind="error", message=view.issue
-                                ),
-                            )
-                        )
+                        self._finalize("机位异常", self.store.event, self.take, view.device,
+                                       kind="error", message=view.issue)
         if self.data:
             try:
                 self.measure = MotionJournal(
@@ -371,10 +413,10 @@ class Session:
             return
         for v in self.views.values():
             if v.camera and (clip := v.camera.detach()) is not None:
-                self.jobs.append(("电脑录像", self.pool.submit(finish_clip, clip, self.store, v.camera.error)))
+                self._finalize("电脑录像", finish_clip, clip, self.store, v.camera.error)
         if self.measure:
             self.measure.stop()
-            self.jobs.append(("运动数据", self.pool.submit(self.measure.finish)))
+            self._finalize("运动数据", self.measure.finish)
             self.measure = None
         self.recording = False
         self.deadline = 0
@@ -388,6 +430,7 @@ class Session:
         for title, job in list(self.jobs):
             if job.done():
                 self.jobs.remove((title, job))
+                self._writers.pop(job, None)
                 try:
                     value = job.result()
                     if title == "运动数据" and value:
@@ -408,6 +451,8 @@ class Session:
                         sum(r["state"] == "published" for r in record["devices"].values()),
                         len(record["devices"]),
                     )
+                    if self.last_receipt[0] == self.last_receipt[1] and self.last_receipt[1]:
+                        self._receipts.pop(self.take, None)
                     if record.get("error"):
                         self.error = record["error"]
                 except (ValueError, OSError) as exc:

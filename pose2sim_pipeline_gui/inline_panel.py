@@ -33,17 +33,24 @@ class MetricList(QListWidget):
 
 
 class _Surface(QScrollArea):
-    def __init__(self, anchor, panel):
+    def __init__(self, anchor, panel, side_width=None):
         # A direct child of a splitter would become an extra resizable pane.
         outer = anchor.parentWidget() if isinstance(anchor, QSplitter) else anchor
         super().__init__(outer or anchor)
         self.anchor = anchor
+        self.side_width = side_width
         self.setFrameShape(QFrame.NoFrame)
         self.setWidgetResizable(True)
         self.viewport().setObjectName("paper")
         panel.setParent(self.viewport(), Qt.Widget)
         panel.setObjectName("paper")
         self.setWidget(panel)
+        if side_width:
+            self.setObjectName("metricDrawer")
+            self.setStyleSheet("QScrollArea#metricDrawer {border-left:1px solid #dadad5;background:white;}")
+            self.escape = QShortcut(QKeySequence.Cancel, self)
+            self.escape.setContext(Qt.WidgetWithChildrenShortcut)
+            self.escape.activated.connect(panel.reject)
         anchor.installEventFilter(self)
         if isinstance(panel, QDialog):
             panel.finished.connect(self.finish)
@@ -59,6 +66,8 @@ class _Surface(QScrollArea):
         area = self.anchor.rect()
         if self.anchor is not self.parentWidget():
             area.moveTopLeft(self.anchor.pos())
+        if self.side_width:
+            area.setLeft(area.right() + 1 - min(area.width(), self.side_width))
         self.setGeometry(area)
 
     def eventFilter(self, obj, event):
@@ -71,7 +80,7 @@ class _Surface(QScrollArea):
         self.deleteLater()
 
 
-def present_inline(anchor: QWidget, panel: QWidget):
+def present_inline(anchor: QWidget, panel: QWidget, *, side_width=None):
     """Own panel until its finished/closed signal. Keep the surrounding actions available."""
     surface = getattr(panel, "_inline_surface", None)
     if surface is None:
@@ -83,7 +92,7 @@ def present_inline(anchor: QWidget, panel: QWidget):
                 QFileDialog.Accept, "保存" if panel.acceptMode() == QFileDialog.AcceptSave else "打开"
             )
             panel.setLabelText(QFileDialog.Reject, "取消")
-        surface = panel._inline_surface = _Surface(anchor, panel)
+        surface = panel._inline_surface = _Surface(anchor, panel, side_width)
     surface.place()
     surface.show()
     surface.raise_()

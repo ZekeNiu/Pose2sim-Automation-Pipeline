@@ -71,8 +71,22 @@ POINT_NAMES = {
 }
 
 
+def model_family(model):
+    """Map upstream spelling variants for UI capabilities, without rewriting imported model IDs."""
+    native = {
+        "HALPE_26": "Body_with_feet",
+        "HALPE_26_LOWER": "Lower_body",
+        "COCO_17": "Body",
+        "COCO_133_WRIST": "Whole_body_wrist",
+        "COCO_133": "Whole_body",
+    }
+    name = str(model).upper()
+    return native.get(name, next((key for key in MODEL_NAMES if name == key.upper()), model))
+
+
 def association_points(model):
     # Virtual midpoints (id=None) cannot be used by personAssociation.
+    model = model_family(model)
     lower = ["RHip", "LHip", "RKnee", "LKnee", "RAnkle", "LAnkle"]
     if model == "Lower_body":
         return ["Hip", *lower]
@@ -117,7 +131,7 @@ def validate_analysis(s: PipelineSettings, *, fps=None, cameras=None, frames=Non
         if isinstance(s.sync_keypoints, list):
             if not s.sync_keypoints:
                 raise ValueError("请至少选择一个动作同步点。")
-            if s.pose_model == "Lower_body" and any(
+            if model_family(s.pose_model) == "Lower_body" and any(
                 key in ("Neck", "RShoulder", "LShoulder", "RElbow", "LElbow", "RWrist", "LWrist")
                 for key in s.sync_keypoints
             ):

@@ -625,6 +625,8 @@ class CapturePage(QWidget):
     def hideEvent(self, e):
         super().hideEvent(e)
         monitor = getattr(self.host,"monitor",None)
+        if monitor and monitor.quick:
+            return
         if monitor and monitor.embedded:
             monitor.suspend_page()
         if monitor and (monitor.isVisible() or monitor.session.busy):
@@ -949,11 +951,12 @@ class CapturePage(QWidget):
         check_btn = btn("录入共同画面时码", lambda: visual_check(dlg, rec, save))
         check_btn.setEnabled(not rec.get("read_only") and len(rec["devices"]) >= 2)
         def compare():
+            from .inline_panel import present_inline
             from .realtime_alignment import AlignmentDialog
             dialog = AlignmentDialog(dlg,self.host.need())
             dialog.setAttribute(Qt.WA_DeleteOnClose)
-            dialog.show()
-        alignment = btn("录后对齐核验",compare)
+            present_inline(dlg, dialog)
+        alignment = btn("原片对时",compare)
         alignment.setEnabled(check_btn.isEnabled() and not rec.get("historical"))
         layout.addWidget(box(btn("查看时间文件", lambda: self.host.open_path(folder)),check_btn,alignment,None,
                              btn("关闭", dlg.close)))

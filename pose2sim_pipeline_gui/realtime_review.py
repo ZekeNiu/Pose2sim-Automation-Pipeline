@@ -407,7 +407,7 @@ class ReviewDialog(QDialog):
         self.show3d = check("三维", True)
         self.picture, self.original = Picture(), Picture()
         self.original.waiting = "正在核对原片和帧时间…"
-        self.skeleton = Skeleton()
+        self.skeleton = Skeleton(replay=True)
         self.skeleton.message = "该时刻没有可用的三维骨架"
         self.panel = self.skeleton.panel()
         self.metrics = MetricPanel()
@@ -649,7 +649,7 @@ class ReviewDialog(QDialog):
             self._chart(index, result, ref)
             self.index, self.item = index, item
             self._redraw()
-            self.skeleton.set_result(result)
+            self.skeleton.set_result(result, index=index, playing=self.playing)
             if result.get("quality", {}).get("segment_changed") or not self.skeleton.points:
                 self.skeleton.center = None
             self.skeleton.update()
@@ -673,6 +673,7 @@ class ReviewDialog(QDialog):
 
     def pause(self):
         self.playing = False
+        self.skeleton.pause_playback()
         self.play.setText("播放")
 
     def toggle(self):

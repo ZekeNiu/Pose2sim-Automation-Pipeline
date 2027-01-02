@@ -8,7 +8,7 @@ from datetime import datetime
 import sys
 import traceback
 
-from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QUrl, QTimer, QSize, QSettings
+from PySide6.QtCore import QEvent, Qt, QUrl, QTimer, QSize, QSettings
 from PySide6.QtGui import QDesktopServices, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
 )
 from .lab_ui import (
     Task,
-    help_btn,
     box,
     btn,
     check,
@@ -34,7 +33,6 @@ from .lab_ui import (
     combo,
     confirm,
     edit,
-    form,
     icon,
     label,
     line,
@@ -57,7 +55,7 @@ from . import trial_group as group
 from .trial_recordings import view_names, view_name
 from .lab_results import Results, ForceControls, ForceInputs
 from .lab_studio import Studio
-from .paths import WORKSPACE_ROOT, CODE_ROOT, PROJECTS_DIR, SPORTS3D_PYTHON, ensure_workspace
+from .paths import WORKSPACE_ROOT, CODE_ROOT, PROJECTS_DIR as PROJECTS_DIR, SPORTS3D_PYTHON, ensure_workspace
 from .workspace import ProjectWorkspace, list_projects
 from .config_adapter import load_config, settings_from_config
 from .acceleration import HOME, enable_cuda
@@ -136,6 +134,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.cancel_fn = None
         self.gpu_status = "待检查"
         self.monitor = None
+        self.quick_active = False
         self.prefs = QSettings(str(WORKSPACE_ROOT / ".lab/settings.ini"), QSettings.IniFormat)
         self.nav = []
         for i, (title, sym) in enumerate(
@@ -152,10 +151,11 @@ class LabWindow(TrialFlow, QMainWindow):
         QShortcut(QKeySequence("Ctrl+5"), self, activated=lambda: self.section(0))
         logo = label("")
         logo.setPixmap(icon("mark", "#21211f", 30).pixmap(30, 30))
+        self.quick_button = btn("实时监控", self.open_quick, "cam", True)
         rail = col(
             box(logo, label("MotionLab", "brand"), None, gap=5),
             12,
-            btn("实时监控", self.open_monitor, "cam", True),
+            self.quick_button,
             7,
             *self.nav,
             None,
@@ -242,7 +242,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.live_notice = label("", "status")
         self.live_notice.setSizePolicy(self.status.sizePolicy())
         self.live_stop = btn("结束全部录像", self.end_live, "stop", True)
-        self.live_bar = box((self.live_notice,1), btn("返回实时监控",self.open_monitor,"cam"),self.live_stop)
+        self.live_bar = box((self.live_notice,1), btn("返回实时监控",self.open_quick,"cam"),self.live_stop)
         self.live_bar.hide()
         self.live_review = btn("实时数据", self.open_live_review, "pulse", kind="flat")
         self.live_review.hide()
@@ -263,9 +263,18 @@ class LabWindow(TrialFlow, QMainWindow):
             btn("运行日志", self.toggle_log, "bars", kind="flat"),
             margins=(12, 0, 8, 0),
         )
-        self.setCentralWidget(
-            box(rail, (col(bar, (sheet, 1), footer, gap=1, margins=(0, 0, 14, 3)), 1), gap=0, name="shell")
-        )
+        self.quick_detached = col(None, box(None, btn("收回实时监控", self.open_quick, "cam"), None), None)
+        self.quick_area = col(self.quick_detached, gap=0)
+        self.workspace_views = QStackedWidget()
+        self.workspace_views.addWidget(col(bar, (sheet, 1), footer, gap=1, margins=(0, 0, 14, 3)))
+        self.workspace_views.addWidget(col(
+            box(btn("返回", self.leave_quick, "prev", kind="flat"), None,
+                margins=(0, 9, 4, 8)),
+            (col(label("实时监控", "title"), (self.quick_area, 1), name="sheet",
+                 margins=(22, 18, 22, 18), gap=12), 1),
+            gap=1, margins=(0, 0, 14, 14),
+        ))
+        self.setCentralWidget(box(rail, (self.workspace_views, 1), gap=0, name="shell"))
         name = self.watch_projects()
         if name and name in list_projects():
             try:
@@ -303,6 +312,8 @@ class LabWindow(TrialFlow, QMainWindow):
             self.nav[old].setChecked(True)
             if not self.commit_layout(i):
                 return
+        if self.quick_active:
+            self.leave_quick()
         self.pages.setCurrentIndex(i)
         self.nav[i].setChecked(True)
         self.title.setText(self.headings[i])
@@ -389,11 +400,11 @@ class LabWindow(TrialFlow, QMainWindow):
             if button.isEnabled():
                 button.setToolTip(hint)
         if not self.busy:
-            for group, stack in enumerate((self.analysis, self.result_views)):
-                if not self.sections[2 * stack.currentIndex() + group].isEnabled():
-                    index = int(not self.sections[group].isEnabled() and self.sections[2 + group].isEnabled())
+            for column, stack in enumerate((self.analysis, self.result_views)):
+                if not self.sections[2 * stack.currentIndex() + column].isEnabled():
+                    index = int(not self.sections[column].isEnabled() and self.sections[2 + column].isEnabled())
                     stack.setCurrentIndex(index)
-                    self.sections[2 * index + group].setChecked(True)
+                    self.sections[2 * index + column].setChecked(True)
         has_config = selected and (self.workspace.project_dir / "Config.toml").is_file()
         ready = selected and (len(paths) >= 2 or mot)
         reason = "请至少导入两路录像，或使用已有运动文件"
@@ -405,6 +416,7 @@ class LabWindow(TrialFlow, QMainWindow):
         timing = bool(selected and self.capture_record and not mot)
         self.compute_btn.setText("核对标定" if required_cal else "原片对时" if timing else "开始分析")
         self.full_run.setVisible(bool(selected and (mot or has_trc or (trial / "pose").is_dir())))
+        self.recompute_help.setVisible(not self.full_run.isHidden())
         self.time_btn.setText("原片对时" if self.capture_record else "统一帧率")
         self.time_btn.setVisible(bool(selected and not self.batch and len(paths) > 1
                                       and (not self.capture_record or required_cal or mot)
@@ -459,21 +471,47 @@ class LabWindow(TrialFlow, QMainWindow):
         if n == 2:
             self.force.read_result()
 
-    def open_monitor(self, *, project=False, sources=(), with_data=False, embedded=False):
+    def open_quick(self):
+        if self.busy or (self.project_panel is not None and not self.project_panel.close()):
+            return
+        self.open_monitor(embedded=True, quick=True)
+        if self.monitor and self.monitor.quick:
+            self.quick_active = True
+            self.workspace_views.setCurrentIndex(1)
+            current = self.nav[self.pages.currentIndex()]
+            current.setAutoExclusive(False)
+            current.setChecked(False)
+            current.setAutoExclusive(True)
+            self.monitor.refresh()
+
+    def leave_quick(self):
+        if not self.quick_active:
+            return
+        self.quick_active = False
+        if self.monitor.quick and self.monitor.embedded:
+            if self.pages.currentIndex() == Page.VIDEO and self.cameras.currentWidget() is self.mobile:
+                # Return the same active source to the project without releasing its camera.
+                self.monitor.present(True, quick=False)
+            else:
+                self.monitor.suspend_page()
+        self.workspace_views.setCurrentIndex(0)
+        self.nav[self.pages.currentIndex()].setChecked(True)
+
+    def open_monitor(self, *, project=False, sources=(), with_data=False, embedded=False, quick=False):
         try:
             if self.mobile.control is None:
                 raise ValueError("采集设置未能读取，请检查工作区中的采集记录。")
             if self.monitor is None:
                 from .realtime_monitor import Monitor
                 self.monitor = Monitor(self)
-            self.monitor.enter(project, sources, with_data, embedded=embedded)
+            self.monitor.enter(project, sources, with_data, embedded=embedded, quick=quick)
         except (OSError, RuntimeError, ValueError, ImportError) as exc:
             self.alert(str(exc))
 
     def end_live(self):
         if self.monitor and self.monitor.session.busy:
             if self.monitor.session.armed:
-                self.monitor.run(self.monitor.session.stop)
+                self.monitor.run(self.monitor.cancel_preparation)
             else:
                 self.monitor.run(self.monitor.action)
 
@@ -1053,6 +1091,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.analysis_status.hide()
         self.analysis_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.full_run = self.reload_all = check("重新计算全部步骤")
+        self.recompute_help = self.setup.option_help("重算")
         self.estimate_force = check("同时估算地面反作用力")
         self.optional_force = ForceInputs()
         self.optional_force.fields.hide()
@@ -1064,7 +1103,8 @@ class LabWindow(TrialFlow, QMainWindow):
         self.time_btn = btn("原片对时", self.align_originals)
         return col(
             (scroll(col(self.setup.params, line(), self.analysis_status,
-                        box(self.full_run, 12, self.estimate_force, None),
+                        box(self.full_run, self.recompute_help, 12, self.estimate_force,
+                            self.setup.option_help("估力"), None, gap=3),
                         self.optional_force.fields, None, gap=15, margins=(0, 5, 15, 8))), 1),
             line(),
             box(self.config_btn, self.history_btn, self.time_btn, None, self.original_btn, self.compute_btn),
@@ -1175,7 +1215,7 @@ class LabWindow(TrialFlow, QMainWindow):
             s, preview, diff = self.preview_text()
             if (
                 not calibration_only
-                and s.sync_times_seconds
+                and self.setup.uses_motion_sync() and s.sync_times_seconds
                 and len(s.sync_times_seconds) not in (1, len(videos(w.project_dir)))
             ):
                 raise ValueError("同步事件时间应填一个通用时间，或每个机位各填一个。")

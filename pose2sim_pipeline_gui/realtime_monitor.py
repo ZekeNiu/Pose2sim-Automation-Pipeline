@@ -9,7 +9,7 @@ import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QShortcut, QKeySequence
-from PySide6.QtWidgets import QDialog, QMenu, QSplitter, QVBoxLayout, QSizePolicy
+from PySide6.QtWidgets import QDialog, QMenu, QSplitter, QStackedWidget, QVBoxLayout, QSizePolicy
 
 from . import realtime_controls
 from .lab_capture import device_name, mode_text, pair_dialog, parameters
@@ -70,6 +70,10 @@ class Monitor(QDialog):
         self.host = host
         self.setWindowTitle("实时监控 · MotionLab")
         self.embedded = False
+        self.quick = False
+        self.project_context = None
+        self.background_error = ""
+        self.destination_panel = None
         self.return_from_fullscreen = False
         self.window_size = None
         self.manual_order = self.allow_auto = False
@@ -89,16 +93,20 @@ class Monitor(QDialog):
         self.last_space = None
         self.deferred = False
         self.cal_dialog = None
+        self.time_dialog = None
         self.samples = deque(maxlen=150)
         self.costs = deque(maxlen=150)
         self.gaps = {}
         self.layout_key = ""
+        self.placement = None
+        self.plot_location = host.prefs.value("realtime/plotLocation", "auto")
+        self.side_values = host.prefs.value("realtime/sideValues", True, type=bool)
         self.panel = None
         self.add_phone = btn("连接手机", lambda: self.run(self.pair), "add", True)
         self.add_pc = btn("其他摄像头", lambda: self.run(self.connect_local), "cam")
         self.add_pc.setToolTip("接入电脑摄像头、USB 摄像头或网络视频流")
         self.add_device = btn("添加设备", self.devices_menu, "add")
-        self.pop_out = btn("", lambda: host.open_monitor(project=True), "open", kind="flat")
+        self.pop_out = btn("", lambda: self.present(False), "open", kind="flat")
         self.pop_out.setAccessibleName("独立窗口")
         self.pop_out.setToolTip("在独立窗口打开")
         self.assign = btn("机位与回收", self.mobile.show_organizer, kind="flat")
@@ -106,6 +114,7 @@ class Monitor(QDialog):
         self.preview = check("画面", True)
         self.bones = btn("骨架", None, kind="tab")
         self.three = btn("三维视图", None, kind="tab")
+        self.three.setToolTip("单机估计无需标定。多机重建需先确认标定与时间。")
         self.metrics = btn("指标", None, kind="tab")
         for toggle in (self.bones, self.metrics, self.three):
             toggle.setCheckable(True)
@@ -139,22 +148,43 @@ class Monitor(QDialog):
         self.grid = QSplitter(Qt.Vertical)
         self.grid.setChildrenCollapsible(False)
         self.sticks = Skeleton()
-        self.stick_panel = self.sticks.panel()
+        self.stick_panel = QStackedWidget()
+        self.stick_panel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.stick_panel.setMinimumWidth(202)
+        self.stick_panel.addWidget(self.sticks.panel())
+        self.spatial_title = label("多机三维", "heading")
+        self.spatial_info = label("", "status", True)
+        self.spatial_info.setAlignment(Qt.AlignCenter)
+        self.spatial_action = btn("开始标定", lambda: self.run(self.spatial_step), primary=True)
+        self.use_single = btn("改用单机估计", self.single_view, kind="flat")
+        self.stick_panel.addWidget(col(
+            None, box(None, self.spatial_title, None), self.spatial_info, 4,
+            box(None, self.spatial_action, None), box(None, self.use_single, None), None,
+            gap=7, margins=(10, 8, 10, 8)))
         self.stick_panel.hide()
+        from .realtime_readings import Readings
+        self.panel = MetricPanel()
+        self.panel.configure(host.prefs)
+        self.panel.use_readings()
+        self.panel.hide()
+        self.numbers = Readings(self.panel)
+        self.numbers.hide()
+        self.panel.numbers = self.numbers
+        self.video_stage = box((self.grid, 1), (self.numbers, 1), gap=16)
+        self.video_stage.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.wall = QSplitter(Qt.Horizontal)
         self.wall.setChildrenCollapsible(False)
-        self.wall.addWidget(self.grid)
+        self.video_shell = box((self.video_stage, 1), gap=0)
+        self.wall.addWidget(self.video_shell)
         self.wall.addWidget(self.stick_panel)
         self.wall.setStretchFactor(0, 3)
         self.wall.setStretchFactor(1, 2)
         self.body = QSplitter(Qt.Vertical)
         self.body.setChildrenCollapsible(False)
         self.body.addWidget(self.wall)
-        self.panel = MetricPanel()
-        self.panel.configure(host.prefs)
-        self.panel.hide()
         self.body.addWidget(self.panel)
         self.body.setSizes([500, 205])
+        self.body.splitterMoved.connect(self.remember_split)
         self.state = label("", "status")
         self.state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.issue = label("", "muted")
@@ -165,7 +195,7 @@ class Monitor(QDialog):
         self.save_video, self.save_data = check("原片"), check("运动数据")
         self.target = btn("实时监控文件夹", self.destination, kind="flat")
         self.review = btn("回看", lambda: self.run(self.review_last), kind="flat")
-        self.cancel = btn("取消准备", lambda: self.run(self.session.stop))
+        self.cancel = btn("取消准备", lambda: self.run(self.cancel_preparation))
         self.act = btn("准备录像", lambda: self.run(self.action), primary=True)
         self.resolve = btn("核实停录", self.mobile.resolve_stops)
         self.elapsed = label("", "number")
@@ -223,30 +253,38 @@ class Monitor(QDialog):
             self.session.error = str(exc) or type(exc).__name__
         self.refresh()
 
-    def present(self, embedded):
+    def present(self, embedded, *, quick=None):
         """Move the one view and session, never open a second camera/worker."""
         page = self.mobile
-        if self.embedded != embedded:
+        was_quick = self.quick
+        if quick is not None:
+            self.quick = quick
+        if embedded and not self.quick:
+            self.reconcile_project()
+        if self.embedded != embedded or (embedded and was_quick != self.quick):
             if self.isFullScreen():
                 self.showNormal()
+            if self.embedded:
+                (self.host.quick_area.layout() if was_quick else page.surface).removeWidget(self)
             if embedded:
-                self.window_size = self.size()
-                self.setParent(page, Qt.Widget)
+                if not self.embedded:
+                    self.window_size = self.size()
+                self.setParent(self.host.quick_area if self.quick else page, Qt.Widget)
                 self.setMinimumSize(0, 0)
-                page.surface.addWidget(self, 1)
+                (self.host.quick_area.layout() if self.quick else page.surface).addWidget(self, 1)
             else:
-                page.surface.removeWidget(self)
                 self.setParent(self.host, Qt.Window)
                 self.setMinimumSize(940, 610)
                 if self.window_size:
                     self.resize(self.window_size)
             self.embedded = embedded
-        if embedded:
+        self.host.quick_detached.setVisible(self.quick and not embedded)
+        if embedded and not self.quick:
             page.organizer.hide()
             page.detached.hide()
-        elif page.isVisible():
+        elif not embedded and page.isVisible():
             page.show_detached()
-        self.assign.setVisible(embedded)
+        self.assign.setVisible(embedded and not self.quick)
         self.pop_out.setVisible(embedded)
         margin = 0 if embedded else 14
         self.layout().setContentsMargins(margin, margin, margin, margin)
@@ -261,6 +299,13 @@ class Monitor(QDialog):
     def suspend_page(self):
         if not self.embedded or self.isHidden():
             return
+        self.panel.cancel_picker()
+        if self.destination_panel:
+            self.destination_panel.reject()
+        if self.time_dialog:
+            self.time_dialog.reject()
+        if self.cal_dialog:
+            self.cal_dialog.close()
         self.hide()
         self.remember_layout()
         s = self.session
@@ -273,9 +318,35 @@ class Monitor(QDialog):
         self.sync_preview(False)
         self.refresh_bar()
 
-    def enter(self, project=False, sources=(), with_data=False, *, embedded=False):
+    def reconcile_project(self):
+        """Retarget only idle sessions when a detached monitor docks in a different project."""
         s = self.session
-        if not s.busy and not self.isVisible():
+        w = self.host.workspace if not self.host.batch else None
+        name = w.name if w else None
+        if s.busy or self.control.active or name == self.project_context:
+            return
+        if self.destination_panel:
+            self.destination_panel.reject()
+        if self.cal_dialog:
+            self.cal_dialog.close()
+        if self.time_dialog:
+            self.time_dialog.reject()
+        self.project_context = name
+        s.project = w if w and not (self.host.has_recordings or self.mobile.record or records(w.project_dir)) else None
+        s.saved = None
+        self.desired = dict(self.mobile.assignments) if w else {}
+        self.allow_auto = not self.mobile.plan
+        if s.views:
+            self.manual_order = True
+            s.cameras, s.calibration, s.invalid = {}, {}, {}
+            s.sync_options.clear()
+            s.new_epoch()
+            self.origin_display()
+            s.notice = "项目已切换，请核对机位和保存位置。"
+
+    def enter(self, project=False, sources=(), with_data=False, *, embedded=False, quick=False):
+        s = self.session
+        if not s.busy and not s.jobs and not self.isVisible() and not s.views:
             s.error = s.notice = s.take = ""
             s.output = s.saved = s.last_receipt = None
             self.focused = ""
@@ -283,6 +354,7 @@ class Monitor(QDialog):
             self.manual_order = self.deferred = False
             self.allow_auto = not sources and not (project and self.mobile.plan)
             s.project = self.host.workspace if project and not self.host.batch else None
+            self.project_context = s.project.name if s.project else None
             self.desired = {}
             if s.project:
                 self.desired = dict(self.mobile.assignments)
@@ -316,7 +388,9 @@ class Monitor(QDialog):
                     s.release()
                     raise
             self.origin_display()
-        self.present(embedded)
+        if self.background_error:
+            s.error, self.background_error = self.background_error, ""
+        self.present(embedded, quick=quick)
         if self.control and self.control.link.devices():
             self.control.link.open()
         self.timer.setInterval(12)
@@ -343,13 +417,19 @@ class Monitor(QDialog):
 
     def destination(self):
         s = self.session
+        if self.destination_panel:
+            return
         dlg, layout = prompt(self, "保存到项目", 502)
+        self.destination_panel = dlg
+        dlg.finished.connect(lambda *_: setattr(self, "destination_panel", None))
         target = combo([("实时监控文件夹（新试次）", "")] + [(name, name) for name in list_projects()])
         if s.project:
             target.setCurrentIndex(max(0, target.findData(s.project.name)))
         layout.addWidget(target)
         layout.addWidget(box(None, btn("取消", dlg.reject), btn("选择", dlg.accept, primary=True)))
         def selected():
+            if s.busy or self.control.active:
+                return
             s.project = ProjectWorkspace(target.currentData()) if target.currentData() else None
             self.refresh()
         dlg.accepted.connect(selected)
@@ -390,7 +470,7 @@ class Monitor(QDialog):
         )
         s.new_epoch()
         self.origin_display()
-        self.three.setEnabled(self.mode.currentData() != "2d")
+        self.panel.cancel_picker()
         if self.mode.currentData() == "mono":
             self.three.setChecked(True)
         elif self.mode.currentData() == "2d":
@@ -398,9 +478,11 @@ class Monitor(QDialog):
 
     def switch(self):
         self.deferred = False
-        if (self.sender() is self.three and self.three.isChecked() and len(self.session.views) == 1
-                and self.mode.currentData() == "auto" and not self.session.busy):
-            self.mode.setCurrentIndex(self.mode.findData("mono"))
+        if self.sender() is self.three and self.three.isChecked() and not self.session.busy:
+            if len(self.session.views) == 1:
+                self.single_view()
+            elif self.mode.currentData() == "2d":
+                self.mode.setCurrentIndex(self.mode.findData("auto"))
         if self.sender() is self.metrics:
             self.panel.clear()
         for tile in self.tiles.values():
@@ -410,7 +492,7 @@ class Monitor(QDialog):
     def fullscreen(self):
         if self.isFullScreen():
             self.showNormal()
-            if self.return_from_fullscreen and self.mobile.isVisible():
+            if self.return_from_fullscreen and (self.mobile.isVisible() or self.host.quick_active):
                 self.present(True)
             self.return_from_fullscreen = False
         else:
@@ -429,14 +511,21 @@ class Monitor(QDialog):
     def closeEvent(self, event):
         self.return_from_fullscreen = False
         self.full.setText("全屏")
+        if self.host.quick_active and not self.embedded:
+            event.ignore()
+            self.present(True, quick=True)
+            self.refresh()
+            return
         if self.mobile.isVisible() and self.mobile.detached.isVisible():
             event.ignore()
-            self.present(True)
+            self.present(True, quick=False)
             self.refresh()
             return
         self.remember_layout()
         if self.cal_dialog:
             self.cal_dialog.close()
+        if self.time_dialog:
+            self.time_dialog.reject()
         s = self.session
         if s.views:
             self.host.prefs.setValue(
@@ -493,6 +582,48 @@ class Monitor(QDialog):
             self.cal_dialog.close()
         self.session.shutdown()
 
+    def single_view(self):
+        if not self.session.busy:
+            self.mode.setCurrentIndex(self.mode.findData("mono"))
+            self.three.setChecked(True)
+
+    def spatial_step(self):
+        if self.spatial_action.property("timing"):
+            self.alignment()
+        else:
+            self.calibration()
+
+    def spatial_status(self):
+        s = self.session
+        mode = s.settings["mode"]
+        self.three.setEnabled(not (s.busy and mode == "2d"))
+        self.panel.intended_space = "mono" if mode == "mono" else "2d"
+        if not self.three.isChecked():
+            return
+        usable = [k for k in s.views if k in s.cameras and k not in s.invalid]
+        comparable = [k for k in usable if (k in s.sync_options if s.views[k].camera else
+                      s.views[k].frame is not None and s.views[k].frame.margin <= .010)]
+        timing = (len(usable) >= 2 and len(comparable) < 2
+                  and any(s.views[k].camera and k not in s.sync_options for k in usable))
+        waiting = len(usable) >= 2 and len(comparable) < 2 and not timing
+        needs_step = mode != "mono" and len(comparable) < 2
+        self.stick_panel.setCurrentIndex(int(needs_step))
+        if not needs_step:
+            return
+        single = len(s.views) < 2
+        self.spatial_title.setText("单机三维估计" if single else "多机三维重建")
+        self.spatial_info.setText(
+            "单个机位无需标定。" if single else
+            "等待相机校时。请保持设备连接。" if waiting else
+            "电脑摄像头记录收帧时间，请先核对机位时差。" if timing else
+            "机位或镜头已变化，请复核标定。" if s.invalid else
+            "让各机位同时拍到受试者，再核对相机位置。")
+        self.spatial_action.setProperty("timing", timing)
+        self.spatial_action.setText("核对时间" if timing else "空间标定")
+        self.spatial_action.setVisible(not single and not waiting and not (timing and s.busy))
+        self.use_single.setVisible(not s.busy)
+        self.use_single.setText("使用单机估计" if single else "改用单机估计")
+
     def calibration(self):
         from .realtime_calibration import CalibrationDialog
 
@@ -501,16 +632,24 @@ class Monitor(QDialog):
             self.cal_dialog.show()
             self.cal_dialog.raise_()
             return
+        self.panel.cancel_picker()
+        if self.time_dialog:
+            self.time_dialog.reject()
         dlg = CalibrationDialog(
             self,
             s.project.project_dir if s.project else None,
             lambda: s.snapshot(analyzed=True),
             self.apply_calibration,
         )
+        dlg.set_context(lambda: dict(mode=s.settings["mode"], names=list(s.views), busy=s.busy,
+                                     local=any(v.camera is not None for v in s.views.values()),
+                                     bones=self.bones.isChecked()))
+        dlg.monoRequested.connect(self.single_view)
+        dlg.timingRequested.connect(lambda: self.run(self.alignment))
         if s.cameras:
             dlg.set_active(s.cameras, s.calibration)
         dlg.setAttribute(Qt.WA_DeleteOnClose)
-        dlg.destroyed.connect(lambda *_: setattr(self, "cal_dialog", None))
+        dlg.finished.connect(lambda *_: setattr(self, "cal_dialog", None))
         self.cal_dialog = dlg
         from .inline_panel import present_inline
         present_inline(self.body, dlg)
@@ -530,6 +669,18 @@ class Monitor(QDialog):
         self.origin_display()
         self.sticks.show_ground = bool(meta.get("floor"))
         self.sticks.axes = bool(meta.get("vertical"))
+        if cameras and self.three.isChecked() and not s.busy:
+            self.mode.setCurrentIndex(self.mode.findData("auto"))
+
+    def cancel_preparation(self):
+        s = self.session
+        if s.armed:
+            s.stop()
+            if not self.isVisible():
+                s.release()
+                self.arrange()
+                self.origin_display()
+                self.sync_preview(False)
 
     def action(self):
         s = self.session
@@ -549,6 +700,8 @@ class Monitor(QDialog):
             s.begin()
             self.origin_display()
         else:
+            if self.embedded and not self.quick:
+                self.reconcile_project()
             if self.cal_dialog:
                 self.cal_dialog.close()
             self.deferred = False
@@ -574,6 +727,8 @@ class Monitor(QDialog):
     def update_actions(self, *_):
         s = self.session
         busy = s.busy or bool(self.control.active)
+        if not busy and self.embedded and not self.quick and self.isVisible():
+            self.reconcile_project()
         for button in (self.add_pc, self.add_phone, self.add_device, self.save_video, self.save_data, self.target):
             button.setEnabled(not busy)
         self.assign.setEnabled(not s.busy)
@@ -644,7 +799,7 @@ class Monitor(QDialog):
         if s.views and self.calibrate.isHidden():
             menu.addAction("空间标定", lambda: self.run(self.calibration))
         menu.addAction("设备管理", self.mobile.devices).setEnabled(not self.control.active)
-        if self.embedded:
+        if self.embedded and not self.quick:
             menu.addAction("批量接入电脑相机与 RTSP", lambda: self.host.video_mode(1)).setEnabled(not s.busy)
         quality = menu.addMenu("识别精度")
         quality.setEnabled(self.quality.isEnabled())
@@ -656,7 +811,7 @@ class Monitor(QDialog):
         menu.addSeparator()
         menu.addAction("同步测试", self.mobile.target)
         if not s.busy and (s.saved or s.project):
-            menu.addAction("录后对齐核验", lambda: self.run(self.check_times))
+            menu.addAction("原片对时", lambda: self.run(self.check_times))
         if not s.busy and any(v.camera for v in s.views.values()):
             menu.addAction("电脑机位时间偏移", lambda: self.run(self.alignment))
         menu.addSeparator()
@@ -672,7 +827,15 @@ class Monitor(QDialog):
         from .lab_ui import form
 
         s = self.session
-        dialog, layout = prompt(self, "电脑机位时间偏移", 490)
+        if s.busy or self.time_dialog:
+            return
+        from .inline_panel import present_inline
+        self.panel.cancel_picker()
+        dialog = self.time_dialog = QDialog(self)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(box(btn("返回",dialog.reject,"prev",kind="flat"),label("电脑机位时间偏移","heading"), None))
+        layout.addStretch()
+        devices = {k: v.device for k,v in s.views.items()}
         layout.addWidget(
             note(
                 "电脑相机和 RTSP 记录主机收帧时间。用共同事件核对后再勾选。"
@@ -689,18 +852,35 @@ class Monitor(QDialog):
                 c.setSuffix(" 秒")
                 c.setValue(s.sync_options.get(name, 0.0))
                 fields[name] = c
-        layout.addWidget(form(*fields.items()))
+        layout.addWidget(form(*[(f"机位 {int(k[3:])}", v) for k,v in fields.items()]))
         verified = check("已核对各机位时间对应，允许按收帧时间估计三维", bool(s.sync_options))
         layout.addWidget(verified)
-        layout.addWidget(box(None, btn("取消", dialog.reject), btn("应用", dialog.accept, primary=True)))
-        if dialog.exec():
+        layout.addStretch()
+        layout.addWidget(box(None, btn("应用", dialog.accept, primary=True)))
+        def apply():
+            if s.busy or devices != {k:v.device for k,v in s.views.items()}:
+                s.error = "机位或录制状态已变，请重新核对时间。"
+                return
             s.sync_options = {k: c.value() for k, c in fields.items()} if verified.isChecked() else {}
             s.new_epoch()
             self.origin_display()
-        dialog.deleteLater()
+        dialog.accepted.connect(apply)
+        dialog.finished.connect(lambda *_: setattr(self, "time_dialog", None))
+        present_inline(self.body, dialog)
 
     def layout_options(self):
         menu = QMenu(self)
+        location = menu.addMenu("曲线位置")
+        for code, text in (("auto", "自动"), ("right", "画面右侧"), ("bottom", "画面下方"), ("top", "画面上方")):
+            action = location.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(code == self.plot_location)
+            action.triggered.connect(lambda checked=False, key=code: self.position_plot(key))
+        side = menu.addAction("宽度足够时在画面旁显示指标")
+        side.setCheckable(True)
+        side.setChecked(self.side_values)
+        side.toggled.connect(self.position_values)
+        menu.addSeparator()
         visible = menu.addAction("显示相机画面")
         visible.setCheckable(True)
         visible.setChecked(self.preview.isChecked())
@@ -912,6 +1092,99 @@ class Monitor(QDialog):
             for i, row in enumerate(self.rows):
                 self.host.prefs.setValue(self.layout_key + f"/row{i}", row.saveState())
 
+    def position_plot(self, key):
+        self.plot_location = key
+        self.host.prefs.setValue("realtime/plotLocation", key)
+        self.placement = None
+        self.arrange()
+
+    def position_values(self, enabled):
+        self.side_values = enabled
+        self.host.prefs.setValue("realtime/sideValues", enabled)
+        self.placement = None
+        self.arrange()
+
+    def remember_split(self, *_):
+        if self.placement and self.panel.plot.isChecked() and self.metrics.isChecked():
+            sizes = self.body.sizes()
+            if all(sizes):
+                self.host.prefs.setValue(self.split_key, sizes[self.body.indexOf(self.panel)] / sum(sizes))
+        self.fit_views()
+
+    def fit_views(self):
+        if not self.placement:
+            return
+        state, plan = self.placement
+        aspects = state[2]
+        rows = max(1, math.ceil(len(aspects) / plan.columns))
+        h = max(80, self.wall.height() // rows - 41)
+        wide = max((sum(aspects[i:i+plan.columns]) for i in range(0, len(aspects), plan.columns)), default=0)
+        ideal = round(h * wide) + 5 * (plan.columns - 1)
+        room = self.wall.width()
+        beside_camera = bool(self.side_values and not plan.side and self.metrics.isChecked()
+                     and not self.three.isChecked() and 1 <= len(aspects) <= 2
+                     and room - max(ideal, 225 * len(aspects)) >= (354 if len(aspects) == 1 else 455)
+                     and self.session.reference in self.tiles and self.wall.height() >= 267 and not self.focused)
+        column = self.metrics.isChecked() and plan.side and self.wall.isVisible()
+        aside = beside_camera or column
+        if self.numbers.column != column:
+            self.numbers.column = column
+            if column:
+                self.panel.layout().insertWidget(0, self.numbers)
+                self.numbers.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            else:
+                self.video_stage.layout().addWidget(self.numbers, 1)
+                self.numbers.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+            self.numbers.setVisible(aside)
+            self.panel.set_aside(aside)
+        self.grid.setMaximumWidth(max(225 * len(aspects), ideal) if beside_camera else 16777215)
+        if beside_camera:
+            self.video_stage.layout().setStretch(0, max(225 * len(aspects), ideal))
+            self.video_stage.layout().setStretch(1, min(544, max(300, room - ideal - 16)))
+        self.video_stage.setMaximumWidth(max(225 * len(aspects),ideal) + 560 if beside_camera else
+                                         16777215 if not aspects else max(215 * plan.columns, ideal))
+        self.numbers.pictures = {k:v.image for k,v in self.tiles.items()} if aside else {}
+        if aside != (not self.numbers.isHidden()):
+            self.numbers.setVisible(aside)
+            self.panel.set_aside(aside)
+        elif aside:
+            self.numbers.refresh()
+
+    def _layout(self, visible):
+        from .monitor_layout import placement
+        ratios = []
+        for key in visible:
+            frame = self.session.views[key].frame
+            ratios.append(frame.image.shape[1] / frame.image.shape[0] if frame is not None else 16 / 9)
+        w, h = self.body.width(), self.body.height()
+        plot = self.metrics.isChecked() and self.panel.plot.isChecked()
+        model = self.three.isChecked()
+        state = (w, h, tuple(ratios), plot, model, self.metrics.isChecked(), self.plot_location)
+        if self.placement is None or self.placement[0] != state:
+            plan = placement(w, h, ratios, plot=plot, model=model, preference=self.plot_location)
+            self.placement = state, plan
+            self.body.setOrientation(Qt.Horizontal if plan.side else Qt.Vertical)
+            upper = self.plot_location == "top" and not plan.side
+            if self.body.indexOf(self.panel) != int(not upper):
+                self.body.insertWidget(0, self.panel if upper else self.wall)
+            self.fit_views()
+            if self.metrics.isChecked():
+                total = w if plan.side else h
+                graph = plan.graph if plot else self.panel.bar.sizeHint().height()
+                direction = "right" if plan.side else "top" if upper else "bottom"
+                self.split_key = f"realtime/split/{direction}-{len(ratios)}-{int(model)}"
+                fraction = self.host.prefs.value(self.split_key)
+                if plot and fraction is not None:
+                    try:
+                        graph = round(total * min(.8, max(.12, float(fraction))))
+                    except (TypeError, ValueError):
+                        pass
+                sizes = [max(110, total - graph), graph]
+                self.body.setSizes(sizes[::-1] if upper else sizes)
+            if plan.model:
+                self.wall.setSizes([max(130, w - (plan.graph if plan.side else 0) - plan.model), plan.model])
+        return self.placement[1].columns
+
     def arrange(self):
         s = self.session
         visible = (
@@ -919,7 +1192,18 @@ class Monitor(QDialog):
             if self.preview.isChecked()
             else []
         )
-        sig = (tuple((k, v.device) for k, v in s.views.items()), tuple(visible))
+        has_views = bool(s.views)
+        self.body.setVisible(has_views)
+        self.video_stage.setVisible(bool(visible))
+        self.video_shell.setVisible(bool(visible))
+        self.grid.setVisible(bool(visible))
+        self.stick_panel.setVisible(has_views and self.three.isChecked())
+        self.panel.setVisible(has_views and self.metrics.isChecked())
+        self.wall.setVisible(bool(visible) or self.three.isChecked())
+        cols = self._layout(visible)
+        ratios = self.placement[0][2]
+        sig = (tuple((k, v.device) for k, v in s.views.items()), tuple(visible), cols,
+               tuple(round(k, 2) for k in ratios))
         if sig != self.signature:
             self.remember_layout()
             self.signature = sig
@@ -929,8 +1213,9 @@ class Monitor(QDialog):
                 row.deleteLater()
             self.rows, self.tiles = [], {}
             n = len(visible)
-            cols = 1 if n <= 1 else 2 if n <= 4 else math.ceil(math.sqrt(n))
-            self.layout_key = "realtime/layout" + str(n)
+            # Do not apply widths from an all-landscape placeholder to a portrait or mixed rig.
+            aspects = "-".join(str(round(r * 100)) for r in ratios)
+            self.layout_key = f"realtime/layout{n}-{cols}-{aspects}"
             for start in range(0, n, cols):
                 row = QSplitter(Qt.Horizontal)
                 row.setChildrenCollapsible(False)
@@ -941,11 +1226,11 @@ class Monitor(QDialog):
                 state = self.host.prefs.value(self.layout_key + f"/row{len(self.rows)}")
                 if state:
                     row.restoreState(state)
+                else:
+                    row.setSizes([round(r * 500) for r in ratios[start:start+cols]])
                 self.rows.append(row)
             if state := self.host.prefs.value(self.layout_key):
                 self.grid.restoreState(state)
-        self.grid.setVisible(bool(visible))
-        has_views = bool(s.views)
         self.tools.setVisible(has_views)
         busy = bool(s.busy or self.control.active)
         show_add = has_views or any(self.control.phone(d).online for d in self.control.link.devices())
@@ -958,11 +1243,9 @@ class Monitor(QDialog):
         self.bottom_rule.setVisible(not self.actions.isHidden())
         self.panel.set_reference(s.reference)
         self.panel.set_overlays(self.metrics.isChecked(), visible)
-        self.stick_panel.setVisible(has_views and self.three.isChecked())
-        self.panel.setVisible(has_views and self.metrics.isChecked())
-        self.wall.setVisible(bool(visible) or self.three.isChecked())
+        self.fit_views()
+        self.spatial_status()
         self.empty.setVisible(not has_views)
-        self.body.setVisible(has_views)
 
     def details(self):
         s = self.session
@@ -1200,6 +1483,8 @@ class Monitor(QDialog):
             msg += "　已核收 %d/%d 路" % s.last_receipt
         if not msg and s.notice:
             msg = "已保存" if s.notice.startswith("已结束") else s.notice
+        if s.busy and s.output and s.output.name != self.host.current_project:
+            msg = f"{s.output.name}　{msg}"
         self.state.setText(msg.strip())
         self.state.setToolTip("\n".join(filter(None, (msg.strip(), s.output.name if s.output else "", s.notice))))
         problem = s.error or self.control.link.error or self.control.warning
@@ -1256,6 +1541,7 @@ class Monitor(QDialog):
         now = time.perf_counter()
         if now - self.last_poll >= 0.10:
             self.last_poll = now
+            finishing = bool(s.jobs or s.owns_control)
             try:
                 s.poll()
                 if self.isVisible():
@@ -1264,6 +1550,9 @@ class Monitor(QDialog):
                 self.refresh()
             except Exception as exc:
                 s.error = str(exc)
+            if finishing and not self.isVisible() and s.error and self.background_error != s.error:
+                self.background_error = s.error
+                self.host.message(s.error)
         if not (self.isVisible() or s.recording):
             return
         model = self.needs_model()

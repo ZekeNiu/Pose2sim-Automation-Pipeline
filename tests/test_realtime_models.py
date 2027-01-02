@@ -119,13 +119,20 @@ def test_unavailable_graphics_and_incomplete_data_fall_back_to_existing_sticks(m
     panel = widget.panel()
     panel.resize(360, 400)
     panel.show()
+    def paper():
+        canvas = widget.grab().toImage()
+        assert canvas.pixelColor(2, 2).name() == "#ffffff"
+
+    paper()
     src = sample(space="mono")
     widget.set_result(src)
     assert widget.mode == "bones" and widget.surface is None
     assert "已显示线段" in widget.model_note.text() and "单目估计" in widget.toolTip()
+    paper()
     assert widget.style_picker.count() == 2
     widget.style_picker.setCurrentIndex(1)
     assert widget.mode == "lines" and widget.model_note.isHidden()
+    paper()
     assert widget.points.keys() == src["points3d"].keys()
     for key, point in widget.points.items():
         np.testing.assert_equal(point, src["points3d"][key])

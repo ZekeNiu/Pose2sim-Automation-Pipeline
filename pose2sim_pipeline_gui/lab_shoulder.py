@@ -163,7 +163,7 @@ def _rib_clearance(hull, side, fit, gh, ac, sc):
     return float(bound.min())
 
 
-def shoulder_motion(tracks, atlas=None):
+def shoulder_motion(tracks, atlas=None, *, clearance_cache=None):
     """Return neutral-ground to current-ground transforms and per-side checks.
 
     This supplemental motion drives the display only. Inputs are read-only,
@@ -199,7 +199,16 @@ def shoulder_motion(tracks, atlas=None):
             continue
         try:
             if hull is not None:
-                gap = _rib_clearance(hull, side, rest[ks], gh, ac, sc)
+                if clearance_cache is None:
+                    gap = _rib_clearance(hull, side, rest[ks], gh, ac, sc)
+                else:
+                    # A live worker reuses only this neutral-template test. Key
+                    # by geometry, not object identity. AC/GH checks stay live.
+                    key = tuple((a.shape, a.dtype.str, a.tobytes()) for a in
+                                (hull.points, rest[ks], gh, ac, sc, _blade_vertices()[side]))
+                    if clearance_cache.get(side, (None,))[0] != key:
+                        clearance_cache[side] = (key, _rib_clearance(hull, side, rest[ks], gh, ac, sc))
+                    gap = clearance_cache[side][1]
                 quality[side]["rib_clearance_m"] = gap
                 if gap < .001:
                     continue

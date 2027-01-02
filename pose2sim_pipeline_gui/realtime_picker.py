@@ -91,6 +91,27 @@ def availability(key, unit):
     return "二维投影、单目估计或多目三维"
 
 
+def applicable(key, unit, space, quality):
+    """Filter by measurement prerequisites, never by a single frame's occlusion."""
+    if not space:
+        return True
+    if unit.endswith(("/s", "/s²")) and quality.get("time_trusted") is False:
+        return False
+    if unit.startswith("px"):
+        return space == "2d"
+    if unit.startswith("m"):
+        axes = {"x", "y", "z", "vx", "vy", "vz"}.intersection(key.split("_"))
+        return (space == "3d" and bool(quality.get("metric_scale")) and
+                (not axes or bool(quality.get("vertical"))))
+    if "_index" in key:
+        return space == "mono"
+    if "_yaw_" in key or "_tilt_" in key:
+        return (space == "2d" and "_tilt_" in key) or (space == "3d" and bool(quality.get("vertical")))
+    if space == "mono" and ("ankle" in key or key.startswith("neck_")):
+        return False
+    return True
+
+
 def _search_form(text):
     """Match short names used by earlier releases as well as full joint names."""
     return text.casefold().replace("关节", "").replace("角度变化率", "角速度").replace("角变化率", "角速度")
@@ -159,15 +180,30 @@ class MetricPicker(QDialog):
 
     pickJoint = Signal()
 
-    def __init__(self, parent, definitions, selected, *, live):
+    def __init__(self, parent, definitions, selected, *, live, space="", quality=None):
         super().__init__(parent)
-        self.setWindowTitle("添加指标")
-        self.setMinimumSize(510, 340)
+        self.setWindowTitle("选择指标")
+        self.setMinimumSize(330, 330)
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         area = self.screen().availableGeometry()
         self.resize(min(660, area.width() - 40), min(590, area.height() - 52))
         self.definitions = definitions
         self.keys = list(selected)
+        self.space = space
+        self.quality = quality or {}
+        self.available = {key for key, (_, u) in definitions.items() if applicable(key, u, space, self.quality)}
+        self.scope = combo([({"2d": "二维投影", "mono": "单机估计", "3d": "多机三维"}.get(space, "当前方式"), True),
+                            ("全部指标", False)])
+        self.scope.setVisible(bool(space))
+        self.scope.setAccessibleName("按分析方式筛选")
+        self.scope.setFixedWidth(113)
+        self.scope.currentIndexChanged.connect(self.filter)
+        self.more_info = btn("区别", self.explain, kind="flat")
+        self.more_info.setAccessibleName("了解二维和三维指标的区别")
+        self.guide = label("二维角度来自画面投影，换个拍摄方向数值可能改变。单机估计和多机重建计算空间夹角，"
+                           "不能直接区分内旋、外旋。活动范围取一段时间内的最大角度减最小角度。"
+                           "多机标定有尺度后才能报告米制位移，速度还要有可靠的时间记录。", "status", True)
+        self.guide.hide()
         self.search = edit(hint="搜索指标或单位")
         self.search.setClearButtonEnabled(True)
         self.search.setAccessibleName("搜索指标")
@@ -202,14 +238,17 @@ class MetricPicker(QDialog):
                 "QPushButton:hover{background:#e8e8e3;border-color:#c6c6bf;}"
                 "QPushButton:focus{border-color:#85857e;}"
             )
-        self.clear_button = btn("清除筛选", self.reset, kind="flat")
-        self.pick_button = btn("在画面点选关节", self.pickJoint.emit, "cal")
+        self.clear_button = btn("重置", self.reset, kind="flat")
+        self.clear_button.setAccessibleName("清除筛选")
+        self.pick_button = btn("点选关节", self.pickJoint.emit, "cal")
         self.pick_button.setVisible(live)
         body = QVBoxLayout(self)
-        body.setContentsMargins(22, 20, 22, 20)
-        body.setSpacing(12)
+        body.setContentsMargins(14, 10, 12, 10)
+        body.setSpacing(7)
+        body.addWidget(box(label("选择指标", "heading"), None, self.scope, self.more_info, gap=3))
+        body.addWidget(self.guide)
         body.addWidget(box((self.search, 1), self.pick_button))
-        body.addWidget(box(self.part, self.side, self.kind, self.clear_button, gap=9))
+        body.addWidget(box(self.kind, self.part, self.side, self.clear_button, gap=4))
         body.addWidget(self.options, 1)
         body.addWidget(self.empty, 1)
         body.addWidget(self.selected_row)
@@ -219,14 +258,16 @@ class MetricPicker(QDialog):
             button.setAutoDefault(False)
         self.items = {}
         # Put the current selection in view on opening. Never reorder during editing.
-        for key in dict.fromkeys([*self.keys, *definitions]):
+        ordered = sorted(definitions, key=lambda k: _QUANTITIES.index(classify(k)[2]))
+        for key in dict.fromkeys([*self.keys, *ordered]):
             name, unit = definitions[key]
             part, side, kind = classify(key)
             suffix = availability(key, unit)
             item = QListWidgetItem(f"{name}（{unit}）")
             item.setData(Qt.UserRole, key)
             item.setData(Qt.UserRole + 1, (name, unit))
-            item.setToolTip(f"{name}（{unit}）\n{suffix}")
+            item.setToolTip(f"{name}（{unit}）\n{suffix}" + (
+                "\n当前方式无法计算，已选指标可保留或移除。" if key not in self.available else ""))
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if key in self.keys else Qt.Unchecked)
             self.options.addItem(item)
@@ -239,6 +280,10 @@ class MetricPicker(QDialog):
             control.currentIndexChanged.connect(self.filter)
         self.filter()
         self._selected()
+
+    def explain(self):
+        self.guide.setVisible(self.guide.isHidden())
+        self.more_info.setText("收起" if self.guide.isVisible() else "区别")
 
     def reset(self, part="", side=""):
         with (
@@ -262,14 +307,16 @@ class MetricPicker(QDialog):
         words = [(word, _search_form(word)) for word in self.search.text().casefold().split()]
         filters = self.part.currentData(), self.side.currentData(), self.kind.currentData()
         first = None
-        for item, attributes, terms in self.items.values():
-            show = all(not f or f == value for f, value in zip(filters, attributes)) and all(
+        narrow = self.space and self.scope.currentData()
+        for k, (item, attributes, terms) in self.items.items():
+            show = (not narrow or k in self.available) and all(not f or f == value for f, value in zip(filters, attributes)) and all(
                 word in terms or (short and short in terms) for word, short in words
             )
             item.setHidden(not show)
             if show and first is None:
                 first = item
         self.options.setVisible(first is not None)
+        self.empty.setText("当前方式没有匹配项，可切换到全部指标" if narrow else "没有匹配的指标")
         self.empty.setVisible(first is None)
         self.options.setCurrentItem(first)
         self.clear_button.setEnabled(bool(words or any(filters)))

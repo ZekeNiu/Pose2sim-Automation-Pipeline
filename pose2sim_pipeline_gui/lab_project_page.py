@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import QFileSystemWatcher, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter
@@ -363,7 +363,22 @@ class ProjectPage:
         if action:
             actions[action.text()]()
 
+    def _capture_in_use(self, key):
+        monitor = getattr(self, "monitor", None)
+        if monitor and monitor.session.holds_project(key):
+            self.message("此项目正在准备、录制或核收数据。请取消准备，或等全部文件保存并核收后再整理。")
+            return True
+        ctl = self.mobile.control
+        if ctl and ctl.active:
+            active = PureWindowsPath(ctl.active["project"])
+            if active.is_relative_to(PureWindowsPath(key)) or ctl.current(ProjectWorkspace(key)):
+                self.message("手机正在使用此项目，请先取消准备或核实全部手机已停录。")
+                return True
+        return False
+
     def rename_item(self, key):
+        if self._capture_in_use(key):
+            return
         name, ok = text_input(self, "重命名", "新名称", text=Path(key).name)
         if ok:
             target = child(parent_of(key), name)
@@ -371,6 +386,8 @@ class ProjectPage:
                 self.relocate_item(key, target)
 
     def pick_destination(self, key):
+        if self._capture_in_use(key):
+            return
         dialog, layout = prompt(self, "移动到", 460)
         dest = QListWidget()
         for path in ["", *folders.folders()]:
@@ -389,6 +406,8 @@ class ProjectPage:
         self.relocate_item(key, child(to, Path(key).name))
 
     def relocate_item(self, key, target):
+        if self._capture_in_use(key):
+            return
         current = self.current_project
         active = current == key or current.startswith(key + "/")
         if active and not self.allow_trial_switch():
@@ -401,10 +420,7 @@ class ProjectPage:
         self.run_task(lambda log: folders.move(key, target), done)
 
     def remove_item(self, key, directory):
-        ctl = self.mobile.control
-        if ctl and ctl.active and not directory and (
-                key == ctl.active["project"] or ctl.current(ProjectWorkspace(key))):
-            self.message("手机正在使用此项目，请先取消准备或核实全部手机已停录。")
+        if self._capture_in_use(key):
             return
         if directory:
             if not confirm(self, "删除文件夹", f"删除「{key}」并将里面的项目和文件夹移到上一级。", "删除文件夹"):

@@ -236,14 +236,14 @@ class UpperRoutes:
             route.apply(index, points)
 
 
-def prepare(skin, stop):
+def prepare(skin, stop, *, shoulder=None):
     """Prepare only compatible same-side guides. A missing route leaves its skin intact."""
     if stop.is_set() or skin.girdle is None or skin.shoulders is None:
         return None
     data, atlas = skin.tracks, skin.atlas
     names = list(data["rig_names"])
     torso = data["rig_moves"][:, names.index("torso")]
-    moves, checks = shoulder_motion(data)
+    moves, checks = shoulder_motion(data) if shoulder is None else shoulder
     marks = _binding_markers(atlas)
     fitter = make_fitter(data, atlas)
     bindings = {p.start: (a, w) for p, _, _, a, w in skin.shoulders.bindings}

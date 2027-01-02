@@ -179,6 +179,167 @@ def test_only_2d_does_not_apply_hidden_edits(editor):
     assert actual.filter_ik == initial.filter_ik
 
 
+def test_sync_rows_follow_timing_source_and_manual_search(editor):
+    editor.params.show()
+    editor.more.click()
+    assert editor.uses_motion_sync()
+    assert editor.sync_points.isVisible() and not editor.range.isVisible()
+    editor.sync.setText("2,3")
+    assert editor.range.isVisible() and editor.range.isEnabled()
+    editor.sync.clear()
+    editor.manual.setChecked(True)
+    assert editor.range.isVisible() and editor.range.isEnabled()
+    editor.skip.setChecked(True)
+    assert not editor.uses_motion_sync() and not editor.sync_column.isVisible()
+    assert not editor.manual.isVisible() and not editor.sync.isVisible()
+    assert "取消" in editor.sync_state.text()
+    editor.skip.setChecked(False)
+    assert editor.sync_column.isVisible() and editor.manual.isChecked()
+    editor.set_analysis_context([], needs_timing=True)
+    assert not editor.uses_motion_sync() and not editor.sync_column.isVisible()
+    assert "原片对时" in editor.sync_state.text()
+    editor.set_analysis_context([], synchronized=True)
+    assert editor.read().skip_synchronization and not editor.uses_motion_sync()
+    assert not editor.sync_buttons.isVisible() and "无需" in editor.sync_state.text()
+    editor.set_analysis_context([])
+    assert editor.uses_motion_sync() and editor.sync_column.isVisible()
+    editor.set_analysis_context([], batch=True)
+    assert not editor.edit_area.isVisible() and editor.batch_note.isVisible()
+
+
+@pytest.mark.parametrize("associated", [True, False])
+def test_review_preserves_known_layers_and_only_shows_active_controls(tmp_path, editor, associated):
+    paths = [tmp_path / "videos" / f"cam0{i}.mp4" for i in (1, 2)]
+    meta = tmp_path / "source" / "pose_editor.json"
+    meta.parent.mkdir()
+    meta.write_text(json.dumps({"input_layer": "pose-associated" if associated else "pose"}))
+    editor.params.show()
+    editor.more.click()
+    editor.set_analysis_context(paths, reviewed=True)
+    assert not editor.pose.isVisible() and not editor.detector_column.isVisible()
+    assert editor.review_note.isVisible()
+    assert editor.uses_motion_sync() == (not associated)
+    if associated:
+        assert editor.pages.currentIndex() == 1
+        assert not editor.section_buttons[0].isVisible() and not editor.match_form.isVisible()
+        assert not editor.multi.isVisible()
+    else:
+        assert editor.sync_column.isVisible()
+        editor.section_buttons[1].click()
+        assert editor.key.isVisible()
+        editor.multi.click()
+        assert not editor.key.isVisible() and editor.multi_note.isVisible()
+    assert editor.cameras.isVisible() and editor.rectify.isVisible()
+
+
+def test_single_camera_preserves_inactive_3d_values(editor):
+    editor.params.show()
+    editor.more.click()
+    editor.trim.setText("broken")
+    editor.set_analysis_context(["cam01.mp4"])
+    assert not editor.uses_motion_sync()
+    assert not editor.mass.isVisible() and not editor.nav.isVisible()
+    assert "至少需要两个机位" in editor.sync_state.text()
+    assert editor.read().trimmed_extrema_percent == editor.settings.trimmed_extrema_percent
+
+
+def test_restore_profile_preserves_measurement_and_reverts_custom_values(editor):
+    custom = PipelineSettings(
+        "demo",
+        participant_height_m=1.85,
+        participant_mass_kg=82,
+        sync_times_seconds=[2.1, 2.2],
+        frame_start=8,
+        frame_end=112,
+        pose_model="Lower_body",
+        tracked_keypoint="RKnee",
+        speed_preset="accurate",
+        detection_interval=13,
+        pose_confidence=0.9,
+        manual_sync_selection=True,
+        association_confidence=0.45,
+        sync_keypoints=["RKnee", "LHip"],
+        undistort_points=True,
+        filter_enabled=False,
+        filter_type="kalman",
+        filter_cutoff_hz=8,
+        interpolation="none",
+        max_gap_frames=3,
+        marker_augmentation=False,
+        filter_ik=True,
+        ik_filter_type="butterworth",
+    )
+    editor.load(custom)
+    before = editor.read()
+    editor.restore.click()
+    reset = editor.read()
+    assert reset.pose_model == "Body_with_feet" and reset.tracked_keypoint == "Neck"
+    assert reset.pose_confidence == 0.5 and reset.association_confidence == 0.3
+    assert reset.marker_augmentation and reset.filter_enabled and reset.filter_cutoff_hz == 6
+    assert reset.detection_interval == 4 and reset.speed_preset == "balanced"
+    assert reset.undistort_points and reset.sync_times_seconds == before.sync_times_seconds
+    assert reset.frame_start == 8 and reset.frame_end == 112 and reset.manual_sync_selection
+    assert reset.participant_height_m == 1.85 and reset.participant_mass_kg == 82
+    assert editor.restore.text() == "撤销恢复"
+    editor.restore.click()
+    assert editor.read() == before
+    editor.restore.click()
+    editor.interval.setText("2")
+    assert editor.restore.text() == "恢复推荐值"
+
+
+def test_each_option_help_and_single_setting_action(app, editor):
+    from PySide6.QtWidgets import QPushButton, QMenu, QLabel
+    from pose2sim_pipeline_gui.analysis_help import HELP
+
+    editor.params.show()
+    editor.more.click()
+    editor.section_buttons[1].click()
+    editor.key.setCurrentIndex(editor.key.findData("RShoulder"))
+    editor.min_assoc.setText("0.71")
+    items = {
+        b.property("analysis_help"): b
+        for b in editor.params.findChildren(QPushButton)
+        if b.property("analysis_help")
+    }
+    assert set(items) == set(HELP) - {"重算", "估力"}
+    items["key"].click()
+    app.processEvents()
+    menu = app.activePopupWidget()
+    assert isinstance(menu, QMenu)
+    assert any("同一时刻" in item.text() for item in menu.findChildren(QLabel))
+    next(b for b in menu.findChildren(QPushButton) if b.text() == "使用推荐值").click()
+    assert editor.key.currentData() == "Neck" and editor.min_assoc.text() == "0.71"
+    editor.restore.click()
+    assert editor.key.currentData() == "RShoulder"
+    editor.set_analysis_context([], synchronized=True)
+    assert editor.recommendation("sync_points") is None
+
+
+def test_filter_and_marker_dependencies_do_not_expose_useless_controls(editor):
+    editor.params.show()
+    editor.more.click()
+    editor.section_buttons[2].click()
+    assert editor.filter_kind.isVisible() and editor.order.isVisible()
+    assert not editor.ik_kind.isVisible()
+    editor.filter_xyz.click()
+    assert not editor.filter_kind.isVisible() and not editor.order.isVisible()
+    editor.filter_ik.click()
+    assert editor.ik_kind.isVisible() and editor.acc_cutoff.isVisible()
+    editor.interpolation.setCurrentIndex(editor.interpolation.findData("none"))
+    assert not editor.gap.isVisible() and editor.gap_fill.isVisible()
+    editor.section_buttons[3].click()
+    editor.augment.click()
+    assert not editor.feet.isVisible()
+    editor.pose.setCurrentIndex(editor.pose.findData("Body"))
+    assert not editor.augment.isVisible() and editor.model_warning.isVisible()
+    editor.load(PipelineSettings("native", pose_model="COCO_17"))
+    assert editor.pose.currentData() == "COCO_17" and editor.model_warning.isVisible()
+    editor.restore_recommendations("key")
+    assert editor.key.currentData() == "RShoulder"
+    validate_analysis(editor.read())
+
+
 def generate_trial(root):
     import cv2
 

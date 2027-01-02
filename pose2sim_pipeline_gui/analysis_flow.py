@@ -4,10 +4,10 @@ from __future__ import annotations
 import threading
 
 from PySide6.QtCore import QObject, Signal, Slot
-from PySide6.QtWidgets import QDialog, QVBoxLayout
+from PySide6.QtWidgets import QDialog
 
 from .inline_panel import present_inline
-from .lab_ui import box, btn, combo, label
+from .realtime_alignment import AlignmentDialog
 
 
 class SyncBridge(QObject):
@@ -59,58 +59,17 @@ class SyncBridge(QObject):
             self.panel.reject()
 
 
-class TimingPanel(QDialog):
+class TimingPanel(AlignmentDialog):
     def __init__(self, host, workspace, record):
-        super().__init__(host)
-        self.host, self.workspace, self.record = host, workspace, record
-        self.choice = combo([])
-        self.start = btn("生成对时副本", self.prepare, primary=True)
-        self.issue = label("", "status", True)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.addWidget(box(label("原片对时" if record else "统一帧率", "heading"),
-                             None, btn("返回", self.reject, kind="flat")))
-        layout.addStretch()
-        self.sources = box(None, label("时间依据"), self.choice, btn("核对共同事件", self.review), None)
-        layout.addWidget(self.sources)
-        layout.addWidget(box(None, self.issue, None))
-        layout.addWidget(box(None, self.start, None))
-        layout.addStretch()
-        if record:
-            self.refresh()
-        else:
-            self.sources.hide()
-            self.start.setText("生成等帧率副本")
-            self.issue.setText("按各路播放时间统一帧率，截取共同长度。新试次仍需动作同步。")
+        super().__init__(host, workspace, analysis=True, record=record)
+        self.host = host
 
-    def refresh(self):
-        from .analysis_time import revisions
-        self.choice.clear()
-        for file in revisions(self.workspace.project_dir, self.record):
-            self.choice.addItem(f"共同事件　{file.stem[:15]}", file)
-        if all(s.get("meta", {}).get("timeSource") == "sensor_realtime"
-               for s in self.record["devices"].values() if s["state"] == "published"):
-            self.choice.addItem("传感器时间", None)
-        ready = self.choice.count() > 0
-        if not ready:
-            self.choice.addItem("未核对", None)
-        self.choice.setEnabled(ready)
-        self.start.setEnabled(ready)
-        self.issue.setText("另建试次，保留原片。" if ready else "电脑相机记录的是收帧时间，请先核对共同事件。")
-
-    def review(self):
-        from .realtime_alignment import AlignmentDialog
-        panel = AlignmentDialog(self, self.workspace)
-        panel.finished.connect(self.refresh)
-        present_inline(self, panel)
-
-    def prepare(self):
+    def prepare(self, selection):
         from .analysis_time import prepare_trial
         from .lab_trial_view import Page
         if self.workspace is not self.host.workspace:
             self.reject()
             return
-        selection = self.choice.currentData()
         stop = threading.Event()
         self.accept()
         host, workspace = self.host, self.workspace

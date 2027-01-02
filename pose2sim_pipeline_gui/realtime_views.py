@@ -7,7 +7,7 @@ import math
 import time
 from collections import deque, namedtuple
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 from .inline_panel import present_inline
 from .lab_canvas import LINKS, StickView, curve_style, pen
 from .lab_ui import box, btn, check, col, combo, label
-from .realtime_picker import MetricPicker, MetricTrace, availability, joint_filter
+from .realtime_picker import MetricPicker, MetricTrace, availability, classify, joint_filter
 
 _Field = namedtuple("_Field", "joint coordinate field")
 _SPACE = {"2d": "二维投影", "3d": "多目三维", "mono": "单目估计"}
@@ -77,6 +77,7 @@ class Picture(QWidget):
         self._draw_bones = True
         self._lag = None
         self._last_points = {}
+        self._press_pos = None
         self.setMouseTracking(True)
         self.click = QTimer(self)
         self.click.setSingleShot(True)
@@ -196,6 +197,9 @@ class Picture(QWidget):
         self.click.stop()
         panel = self.panel
         menu = QMenu(self)
+        menu.addAction("选择该部位的指标", lambda: panel.choose(key))
+        menu.addAction("移除这项指标", lambda: panel.remove_metric(key))
+        menu.addSeparator()
         size = menu.addMenu("读数框大小")
         for caption, factor in (("小", 0.85), ("标准", 1.0), ("大", 1.35), ("特大", 1.75)):
             action = size.addAction(caption)
@@ -206,10 +210,7 @@ class Picture(QWidget):
             )
         menu.addAction("恢复默认位置", lambda: panel.reset_one(self.camera, key))
         menu.addAction("恢复全部读数框的位置和大小", panel.reset_positions)
-        if len(panel.keys) > 1:
-            menu.addAction("移除这项指标", lambda: panel.remove_metric(key))
-        else:
-            menu.addAction("隐藏画面读数", lambda: panel.overlay.setChecked(False))
+        menu.addAction("隐藏画面读数", lambda: panel.overlay.setChecked(False))
         menu.setAttribute(Qt.WA_DeleteOnClose)
         menu.popup(event.globalPos())
 
@@ -220,6 +221,7 @@ class Picture(QWidget):
             self.pick = self._joint(event.position()) if event.button() == Qt.LeftButton else None
             return
         if event.button() == Qt.LeftButton and (key := self._hit(event.position())):
+            self._press_pos = event.position()
             self._drag = key, event.position() - self.boxes[key].topLeft()
             self.setCursor(Qt.ClosedHandCursor)
             return
@@ -239,6 +241,9 @@ class Picture(QWidget):
 
     def mouseMoveEvent(self, event):
         if self._drag:
+            if self._press_pos is not None and (event.position() - self._press_pos).manhattanLength() < QApplication.startDragDistance():
+                return
+            self._press_pos = None
             self._move_box(event.position())
         elif self._targeting():
             self.setCursor(Qt.PointingHandCursor if self._joint(event.position()) else Qt.CrossCursor)
@@ -265,10 +270,18 @@ class Picture(QWidget):
 
     def mouseReleaseEvent(self, event):
         if self._drag:
-            self._move_box(event.position())
+            key = self._drag[0]
+            click = self._press_pos is not None and (
+                event.position() - self._press_pos).manhattanLength() < QApplication.startDragDistance()
+            if not click:
+                self._move_box(event.position())
             self._drag = None
-            self.panel.remember()
+            self._press_pos = None
             self.unsetCursor()
+            if click and self._showing_boxes() and event.button() == Qt.LeftButton:
+                self.panel.choose(key)
+            elif not click:
+                self.panel.remember()
             return
         if self._targeting():
             self.panel.pick_joint(self.pick, self.camera)
@@ -315,7 +328,7 @@ class Picture(QWidget):
             text = self.panel.source if self.panel.space in ("3d", "mono") else f"二维投影 · {self.camera}"
             if self._lag is not None:
                 text += f"\n两帧收帧时间相差 {self._lag} 毫秒"
-            text += "\n拖动可调整位置，右键可调整大小"
+            text += "\n点击选择同部位指标，拖动移位，右键移除或调整大小"
             QToolTip.showText(event.globalPos(), text, self, self.boxes[key].toRect())
             return True
         return super().event(event)
@@ -412,8 +425,10 @@ class Picture(QWidget):
             def point(xy):
                 return QPointF(x + k * xy[0], y + k * xy[1])
 
+            p.save()
+            p.setClipRect(self.target, Qt.IntersectClip)
             pts = (
-                {key: point(v) for key, v in self.points.items()}
+                {key: point(v) for key, v in self.points.items() if 0 <= v[0] < w and 0 <= v[1] < h}
                 if self._draw_bones or self._targeting()
                 else {}
             )
@@ -462,15 +477,33 @@ class Picture(QWidget):
                 p.setBrush(Qt.NoBrush)
                 p.setPen(pen("#e7b653", 2))
                 p.drawRect(QRectF(x + px * w * k - 18, y + py * h * k - 18, 36, 36))
+            p.restore()
             if self._showing_boxes():
                 self._readouts(p)
 
 
 class Skeleton(StickView):
-    def __init__(self):
+    def __init__(self, *, replay=False):
         super().__init__()
         from .realtime_rig import DisplayRig
+        from .realtime_muscle import Queue
         self.rig = DisplayRig()
+        self.frames = Queue(replay)
+        self._worker = None
+        self._unavailable_muscle = False
+        self._last_input = 0.
+        self._last_complete = 0.
+        self._review_index = None
+        self._muscle_tick = QTimer(self, interval=16)
+        self._muscle_tick.timeout.connect(self._consume)
+        self.muscles = check("肌肉（实验）")
+        self.muscles.setToolTip("按当前姿态显示肌肉图谱，颜色不表示用力大小。计算较慢或关键部位缺测时显示骨骼。")
+        self.muscles.setAccessibleDescription(self.muscles.toolTip())
+        self.muscles.toggled.connect(self._toggle_muscle)
+        paper = self.palette()
+        paper.setColor(self.backgroundRole(), Qt.white)
+        self.setPalette(paper)
+        self.setAutoFillBackground(True)
         self.mode = "bones"
         self.pose = self.surface = self._loading = None
         self._failed = False
@@ -486,7 +519,7 @@ class Skeleton(StickView):
         self.missing_note = label("", "muted")
         self.missing_note.setParent(self)
         self.missing_note.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.missing_note.setStyleSheet("color:white; background:rgba(37,45,49,188); padding:3px 6px")
+        self.missing_note.setStyleSheet("color:#555650; background:#f1f1ed; padding:3px 6px")
         self.missing_note.hide()
         self.pan = QPointF()
         self.origin = None
@@ -503,7 +536,7 @@ class Skeleton(StickView):
         if hasattr(self, "rig"):
             self.set_result({"points3d": points, "space": "3d"})
 
-    def set_result(self, result):
+    def set_result(self, result, *, index=None, playing=False):
         self._points = result.get("points3d", {})
         if self._points:
             try:
@@ -517,7 +550,99 @@ class Skeleton(StickView):
         else:
             self.pose = None
             self.rig.reset()
+        now = time.monotonic()
+        self._last_input = now
+        jumped = index is not None and self._review_index is not None and index != self._review_index+1
+        self._review_index = index
+        if self.muscles.isChecked() and self.mode == "bones":
+            ticket = self.frames.observe(self.pose, now, playing, jumped)
+            if ticket and self.isVisible():
+                self._submit(ticket)
+            if self.surface is not None:
+                self.surface.packet = self.frames.pair
         self._sync()
+
+    def pause_playback(self):
+        was_playing = self.frames.playing
+        self.frames.playing = False
+        if was_playing and self.frames.ticket and self.isVisible():
+            self._submit(self.frames.ticket)
+        if self._worker is not None:
+            self._consume()
+
+    def _toggle_muscle(self, checked):
+        self._unavailable_muscle = False
+        if checked and self.pose and self.isVisible():
+            ticket = self.frames.observe(self.pose, self._last_input)
+            if ticket:
+                self._submit(ticket)
+        elif not checked:
+            self._stop_muscle()
+        self._sync()
+
+    def _submit(self, ticket):
+        if self._unavailable_muscle or self._failed or QApplication.platformName() != "windows":
+            return
+        if self._worker is None:
+            from .realtime_muscle import Worker
+            self._worker = Worker()
+            self.destroyed.connect(self._worker.close)
+            QApplication.instance().aboutToQuit.connect(self._worker.close)
+            self._worker.start()
+            self._muscle_tick.start()
+        self._last_complete = ticket.stamp
+        self._worker.submit(ticket)
+
+    def _stop_muscle(self):
+        self._muscle_tick.stop()
+        self.frames.reset()
+        if self.surface is not None:
+            self.surface.packet = None
+        if self._worker is not None:
+            worker, self._worker = self._worker, None
+            self.destroyed.disconnect(worker.close)
+            QApplication.instance().aboutToQuit.disconnect(worker.close)
+            worker.close()
+
+    def _consume(self):
+        worker = self._worker
+        if worker is None:
+            return
+        now = time.monotonic()
+        busy = worker.busy_since
+        if (worker.failed or not worker.is_alive() or
+                (worker.geometry is None and now-worker.started_at > 30) or
+                (busy and now-busy > 5)):
+            self._unavailable_muscle = True
+            self._stop_muscle()
+            self._sync()
+            return
+        if not self.frames.replay and now-self._last_complete > 1:
+            self._stop_muscle()
+            self._sync()
+            return
+        pair = self.frames.poll(worker, now)
+        if self.surface is not None and (self.surface.packet is not pair or
+                (self.pose and hasattr(self, "model_note") and self.model_note.text() != self._muscle_note())):
+            self.surface.packet = pair
+            self._sync()
+
+    def _muscle_note(self):
+        if self._unavailable_muscle:
+            return "肌肉模型不可用，已显示骨骼"
+        if self.frames.pair is not None:
+            return ""
+        if self.frames.ticket is None:
+            return ""  # The view already identifies the missing body parts.
+        if self.frames.invalid:
+            return "本帧无法匹配肌肉图谱，已显示骨骼"
+        if self.frames.slow:
+            return "肌肉更新较慢，已显示骨骼"
+        if self._worker is None:
+            return "等待连续完整的姿态"
+        if self._worker.geometry is None:
+            return "正在载入肌肉图谱…"
+        return "" if self.frames.replay else "正在更新肌肉，暂时显示骨骼"
 
     def _load(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -534,11 +659,13 @@ class Skeleton(StickView):
         try:
             self._bones = self._loading.result()
         except Exception:
-            self._failed = True
+            self._unavailable()
+            return
         self._sync()
 
     def _unavailable(self):
         self._failed = True
+        self._stop_muscle()
         self._sync()
 
     def _sync(self):
@@ -567,13 +694,15 @@ class Skeleton(StickView):
         if self.surface is not None:
             self.surface.pose = self.pose
             self.surface.parts = self._bones
+            self.surface.packet = self.frames.pair if active else None
             self.surface.setVisible(active)
             if active:
                 if not self.surface.isValid() and not self._graphics_ready.isActive():
                     self._graphics_ready.start(700)
                 self.hits.clear()
-        if active and self.pose.missing:
-            text = "足尖缺测" if set(self.pose.missing) == {"足尖"} else "部分部位缺测"
+        visible_pose = self.frames.pair[0].pose if self.frames.pair else self.pose
+        if active and visible_pose.missing:
+            text = "足尖缺测" if set(visible_pose.missing) == {"足尖"} else "部分部位缺测"
             if self.missing_note.text() != text or self.missing_note.isHidden():
                 self.missing_note.setText(text)
                 self.missing_note.adjustSize()
@@ -583,6 +712,10 @@ class Skeleton(StickView):
         else:
             self.missing_note.hide()
         if hasattr(self, "model_note"):
+            self.muscles.setVisible(self.mode == "bones")
+            self.muscles.setEnabled(not self._failed)
+            if active and self.muscles.isChecked():
+                msg = self._muscle_note()
             source = ""
             if self.pose:
                 source = "单目估计，位置相对双髋。" if self.pose.space == "mono" else "多机三维。"
@@ -603,11 +736,19 @@ class Skeleton(StickView):
         super().showEvent(event)
         if self.surface is not None and not self.surface.isHidden():
             self._graphics_ready.start(700)
+        if self.frames.replay and self.muscles.isChecked() and self.pose:
+            self._toggle_muscle(True)
+
+    def hideEvent(self, event):
+        self._stop_muscle()
+        super().hideEvent(event)
 
     def set_mode(self, key):
         if key not in {"lines","bones"}:
             raise ValueError("未知三维显示方式")
         self.mode = key
+        if key == "lines" and self.muscles.isChecked():
+            self.muscles.setChecked(False)
         if hasattr(self, "style_picker") and self.style_picker.currentData() != key:
             self.style_picker.setCurrentIndex(self.style_picker.findData(key))
             return
@@ -696,7 +837,7 @@ class Skeleton(StickView):
         self.style_picker.currentIndexChanged.connect(lambda _: self.set_mode(self.style_picker.currentData()))
         self.model_note = label("", "muted")
         self.model_note.hide()
-        return col(box(self.style_picker, None, button, gap=2), (self, 1), self.model_note, gap=3)
+        return col(box(self.style_picker, self.muscles, None, button, gap=5), (self, 1), self.model_note, gap=3)
 
 
 def _formatted(value, unit, digits):
@@ -718,6 +859,11 @@ class MetricPanel(QWidget):
         self.positions = {}
         self.sizes = {}
         self.reference, self.space = "", ""
+        self.quality = {}
+        self.intended_space = ""
+        self.aside = False
+        self.numbers = None
+        self.with_readings = False
         self.primary = {}
         self.prefs = self.picker = None
         self._review_picture = None
@@ -753,7 +899,7 @@ class MetricPanel(QWidget):
         self.pick_hint.hide()
         self.overlay = check("画面读数", True)
         self.overlay.hide()
-        self.select = btn("添加指标", self.choose, "add")
+        self.select = btn("选择指标", self.choose, "add")
         self.window.currentIndexChanged.connect(self.changed)
         self.plot = check("曲线", True)
         self.plot.toggled.connect(self.graph.setVisible)
@@ -782,7 +928,7 @@ class MetricPanel(QWidget):
             if not isinstance(state, dict):
                 raise TypeError
             keys = list(dict.fromkeys(k for k in state.get("keys", []) if k in self.definitions))
-            self.keys = keys[:3] or self.keys
+            self.keys = keys[:3] if keys or state.get("keys") == [] else self.keys
             for name, key, x, y in state.get("positions", []):
                 if (
                     isinstance(name, str)
@@ -814,9 +960,40 @@ class MetricPanel(QWidget):
                 "sizes": [(name, key, size) for (name, key), size in self.sizes.items()],
                 "window": self.window.currentData(),
                 "overlay": self.overlay.isChecked(),
+                "explicit_overlay": self.with_readings and self.overlay.isChecked(),
                 "plot": self.plot.isChecked(),
             }
             self.prefs.setValue("realtime/readouts", json.dumps(values))
+
+    def use_readings(self):
+        self.with_readings = True
+        for index, cell in enumerate(self.cells):
+            cell.setObjectName("metricTag")
+            cell.setStyleSheet("QWidget#metricTag{background:#f6f6f3;border-radius:8px;}")
+            cell.layout().setContentsMargins(6, 0, 5, 0)
+            remove = btn("×", lambda i=index: self._remove_index(i), kind="flat")
+            remove.setStyleSheet("font-size:17px;color:#6d6e68;padding:0;")
+            remove.setFixedWidth(24)
+            remove.setAccessibleName("移除本项指标")
+            cell.layout().insertWidget(2, remove)
+        try:
+            on = json.loads(self.prefs.value("realtime/readouts", "{}")).get("explicit_overlay") is True
+        except (ValueError, AttributeError, TypeError):
+            on = False
+        with QSignalBlocker(self.overlay):
+            self.overlay.setChecked(on)
+
+    def _remove_index(self, index):
+        if index < len(self.keys):
+            self.remove_metric(self.keys[index])
+
+    def set_aside(self, enabled):
+        self.aside = enabled
+        self._layout_signature = None
+        self.select.setVisible(not enabled or self.targeting)
+        self.legend.setVisible(not enabled or self.targeting)
+        self.refresh()
+        self.overlayChanged.emit()
 
     def changed(self, *_):
         self.custom_window = None
@@ -872,14 +1049,17 @@ class MetricPanel(QWidget):
         self.overlayChanged.emit()
 
     def remove_metric(self, key):
-        if len(self.keys) > 1 and key in self.keys:
+        if key in self.keys:
             self.keys.remove(key)
+            if self.picker:
+                self.picker.reject()
             self.changed()
 
     def clear(self):
         self.rows.clear()
         self.scope = None
         self.space, self.primary = "", {}
+        self.quality = {}
         self.custom_window = None
         self._expired = False
         self.graph.marker_time = None
@@ -895,6 +1075,8 @@ class MetricPanel(QWidget):
         self.primary = {}
         self.graph.marker_time = -math.inf
         self._numbers()
+        if self.aside:
+            self.refresh()
         self.graph.update()
         self.overlayChanged.emit()
 
@@ -909,6 +1091,7 @@ class MetricPanel(QWidget):
             return
         space = result["space"]
         self.reference, self.space = ref, space
+        self.quality = result.get("quality") or {}
         self.primary = result.get("metrics", {})
         scope = (space, ref if space != "3d" else "", result.get("backend", ""))
         # Do not connect projection, monocular and triangulated measurements.
@@ -943,12 +1126,13 @@ class MetricPanel(QWidget):
             self.refresh()
             self.overlayChanged.emit()
 
-    def choose(self):
+    def choose(self, key=None):
         if self.targeting:
             self._target(False)
         if self.picker is None:
             view = self._review_picture
-            self.picker = MetricPicker(self, self.definitions, self.keys, live=self._live or view is not None)
+            self.picker = MetricPicker(self, self.definitions, self.keys, live=self._live or view is not None,
+                                       space=self.space or self.intended_space, quality=self.quality)
             if view is not None:
                 enabled = view.isVisible() and bool(view.points)
                 self.picker.pick_button.setEnabled(enabled)
@@ -956,7 +1140,9 @@ class MetricPanel(QWidget):
                     self.picker.pick_button.setToolTip("显示有关键点的骨架画面后可点选关节")
             self.picker.pickJoint.connect(self._start_pick)
             self.picker.finished.connect(self._finish_pick)
-        present_inline(self.parentWidget() or self, self.picker)
+        if key in self.definitions:
+            self.picker.reset(*classify(key)[:2])
+        present_inline(self.parentWidget() or self, self.picker, side_width=416)
         self.picker.search.setFocus()
 
     def _finish_pick(self, result):
@@ -970,7 +1156,9 @@ class MetricPanel(QWidget):
     def _target(self, active):
         self.targeting = active
         self.pick_hint.setVisible(active)
-        self.select.setText("返回选择" if active else "添加指标")
+        self.legend.setVisible(not self.aside or active)
+        self.select.setVisible(not self.aside or active)
+        self.select.setText("返回选择" if active else "选择指标")
         self._layout_readings()
         self.overlayChanged.emit()
 
@@ -1017,7 +1205,7 @@ class MetricPanel(QWidget):
         needed = sum(c.sizeHint().width() for c in fields) + len(fields) * 8
         if self.targeting:
             needed = self.pick_hint.sizeHint().width()
-        wrap = needed + self.controls.sizeHint().width() + 4 > width
+        wrap = not self.aside and needed + self.controls.sizeHint().width() + 4 > width
         self.legend.layout().invalidate()
         self.legend.layout().setDirection(
             QBoxLayout.TopToBottom if needed > width else QBoxLayout.LeftToRight
@@ -1036,7 +1224,7 @@ class MetricPanel(QWidget):
             return
         if index:
             self.promote(index)
-        field = self.readings[0][0]
+        field = self.numbers.fields[0][0] if self.aside else self.readings[0][0]
         QToolTip.showText(field.mapToGlobal(field.rect().bottomLeft()), self.details(self.keys[0]), field)
 
     def eventFilter(self, watched, event):
@@ -1096,8 +1284,10 @@ class MetricPanel(QWidget):
         else:
             self.custom_window = None
         rows = [(t, vals) for t, vals in self.rows if window[0] <= t <= window[1]]
+        if self.aside:
+            self.numbers.refresh()
         curves, styles, legends = [], [], []
-        unit = self.definitions.get(self.keys[0], ("", ""))[1]
+        unit = self.definitions[self.keys[0]][1] if self.keys else ""
         for key, (field, value) in zip(self.keys, self.readings):
             name, u = self.definitions[key]
             style = metric_style(key)

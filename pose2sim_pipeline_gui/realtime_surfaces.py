@@ -16,7 +16,7 @@ from .realtime_rig import basis
 
 # Zero-coordinate attachments verified against OpenSim 4.5.2. Reject unknown template conventions.
 _SIMPLE = "c5ee939991d83c50f3485d454e5d8808fd0bba8e2241105ca2a2c8116e7498fc"
-IVORY = (.99, .959, .87)
+IVORY = (.945, .902, .810)
 
 
 def _attachments():
