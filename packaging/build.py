@@ -97,6 +97,8 @@ def app_files(preview: bool) -> dict[str, Path]:
         "docs/实时空间标定.md",
         "docs/实时手机采集.md",
         "docs/实时运动数据.md",
+        "docs/页内标定与选点.md",
+        "docs/分析设置与参数核对.md",
         "docs/Kineo说明.md",
         "docs/校准集成与维护.md",
         "docs/标点校对.md",

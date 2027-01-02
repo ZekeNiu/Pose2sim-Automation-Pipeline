@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import threading
@@ -46,6 +47,18 @@ class PipelineRunner:
         self.workspace_root: Path | None = None
         self._process = None
         self.cancelled = False
+        self.sync_request = None
+
+    def _sync_reply(self, raw, args):
+        if not self.sync_request or self.cancelled:
+            return None
+        request = json.loads(raw)
+        root = Path(args[args.index("--project-dir") + 1]).resolve(strict=True)
+        project = Path(request["project_dir"]).resolve(strict=True)
+        if not project.is_relative_to(root) or not (project / "pose").is_dir():
+            return None
+        request["project_dir"] = str(project)
+        return self.sync_request(request)
 
     def cancel(self):
         self.cancelled = True
@@ -65,6 +78,9 @@ class PipelineRunner:
             return RunResult(-1, [], "任务已取消。")
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
+        env.pop("MOTIONLAB_SYNC_UI", None)
+        if self.sync_request:
+            env["MOTIONLAB_SYNC_UI"] = "1"
         if self.workspace_root is not None:
             # The CLI resolves its output path from the workspace and project
             # name, independently of --project-dir. Isolate both in this child.
@@ -74,6 +90,7 @@ class PipelineRunner:
             cwd=str(CODE_ROOT),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env=env,
+            stdin=subprocess.PIPE if self.sync_request else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -87,10 +104,22 @@ class PipelineRunner:
         tail: deque[str] = deque(maxlen=80)
         for line in process.stdout:
             clean_line = line.rstrip()
+            if self.sync_request and clean_line.startswith("MOTIONLAB_SYNC_REQUEST "):
+                try:
+                    reply = self._sync_reply(clean_line.partition(" ")[2], args)
+                    process.stdin.write(json.dumps(reply, allow_nan=False) + "\n")
+                    process.stdin.flush()
+                    if reply is None:
+                        self.cancel()
+                except (ValueError, KeyError, TypeError, OSError, RuntimeError):
+                    self.cancel()
+                continue
             tail.append(clean_line)
             if on_log:
                 on_log(clean_line)
         return_code = process.wait()
+        if getattr(process, "stdin", None):
+            process.stdin.close()
         self._process = None
         if self.cancelled:
             return RunResult(-1, list(tail), "任务已取消。")
@@ -102,6 +131,9 @@ class PipelineRunner:
         )
 
     def run_all(self, project_dir: Path, skip_synchronization: bool, on_log: LogCallback | None = None) -> RunResult:
+        from .project_state import calibration_import_pending
+        if calibration_import_pending(project_dir):
+            raise ValueError("标定资料已更新，请先在「校准」核对标定点并采用新参数。")
         args = ["run", "--project-dir", str(project_dir)]
         if skip_synchronization:
             args.append("--skip-synchronization")
@@ -114,6 +146,9 @@ class PipelineRunner:
         skip_synchronization: bool,
         on_log: LogCallback | None = None,
     ) -> RunResult:
+        if "triangulation" in steps and "calibration" not in steps:
+            from .analysis_inputs import validate_trial
+            validate_trial(project_dir, skip_synchronization)
         args = ["run", "--project-dir", str(project_dir), "--steps", *steps]
         if skip_synchronization:
             args.append("--skip-synchronization")

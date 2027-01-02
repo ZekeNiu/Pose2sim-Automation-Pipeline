@@ -284,6 +284,20 @@ class Session:
     def begin(self):
         if not self.armed:
             return
+        issues = {}
+        if self.calibration and self.cameras:
+            from .realtime_calibration_core import camera_issues
+            issues = camera_issues(self.cameras, self.calibration, self.snapshot())
+        if self.raw and not self.data and self.calibration and self.cameras:
+            from .capture_store import _save
+            from .paths import workspace_path
+            from .realtime_records import clean
+            folder = workspace_path(self.output.project_dir / "source/recording_calibration")
+            folder.mkdir(exist_ok=True, parents=True)
+            _save(folder / f"{self.take}.json", clean(dict(
+                sources=self.source_info(), capture=self.take, calibration=self.calibration,
+                trial=trial_recordings.read_sheet(self.output.project_dir).trial_id, issues=issues,
+            )))
         if self.raw:
             if self.phones:
                 self.ctl.start(self.output)
@@ -314,7 +328,8 @@ class Session:
         if self.data:
             try:
                 self.measure = MotionJournal(
-                    self.output, self.take, self.source_info(), self.calibration, self.settings, self.raw
+                    self.output, self.take, self.source_info(), self.calibration, self.settings, self.raw,
+                    issues=issues,
                 )
                 self.origin = self.measure.origin
             except Exception as exc:

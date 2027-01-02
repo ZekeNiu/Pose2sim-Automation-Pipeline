@@ -7,7 +7,8 @@ from PySide6.QtWidgets import QTextEdit, QStackedWidget
 
 from .config_builder import EXTERNAL_CALIBRATION_FORMAT_OPTIONS, parse_scene_points
 from .models import PipelineSettings
-from .lab_ui import help_btn, btn, box, check, col, combo, edit, form, label, line, note, scroll, tabs
+from .analysis_form import AnalysisEditor
+from .lab_ui import help_btn, btn, box, col, combo, edit, form, label, line, note, scroll, tabs
 from .checkerboard import generate_checkerboard
 
 
@@ -41,7 +42,7 @@ def join(values):
     return ", ".join(f"{x:g}" for x in values)
 
 
-class Setup:
+class Setup(AnalysisEditor):
     def __init__(self, host):
         self.host = host
         self.settings = PipelineSettings("default")
@@ -122,7 +123,7 @@ class Setup:
                 help_btn(
                     host,
                     "确定机位相对位置",
-                    "所有机位同时拍到同一块静止标定板或同一组已知场景点。机位顺序须与正式录像一致。移动相机后重新校准。\n\n官方识别窗口中 Y 接受、N 跳过、C 手动点选、H 标记不可见点。",
+                    "所有机位同时拍到同一块静止标定板或同一组已知场景点。机位顺序须与正式录像一致。移动相机后重新校准。\n\n检查检测顺序与重投影。遮挡的点请选「不可见」。",
                 ),
                 None,
             ),
@@ -132,7 +133,7 @@ class Setup:
             gap=14,
         )
         self.cal_pages = QStackedWidget()
-        self.calibrate_btn = btn("保存并校准", host.calibrate, "cal", True)
+        self.calibrate_btn = btn("核对标定点", host.calibrate, "cal", True)
         self.cal_pages.addWidget(
             scroll(
                 col(
@@ -238,106 +239,10 @@ class Setup:
         )
         self.host.open_path(pdf)
 
-    def build_parameters(self):
-        host = self.host
-        self.multi = check("同时分析多人")
-        self.height = edit("", "自动估计")
-        self.mass = edit("", "公斤")
-        self.frame_start, self.frame_end = edit("", "起始帧"), edit("", "结束帧")
-        self.pose = combo(
-            [
-                ("身体和足部", "Body_with_feet"),
-                ("下肢", "Lower_body"),
-                ("身体 17 点", "Body"),
-                ("全身和手腕", "Whole_body_wrist"),
-                ("全身", "Whole_body"),
-            ]
-        )
-        self.speed = combo([("平衡", "balanced"), ("速度优先", "fast"), ("精度优先", "accurate")])
-        self.sync = edit("", "自动，或每机位一个时间")
-        self.range = edit()
-        self.skip = check("设备已硬同步，跳过同步")
-        self.manual = check("使用官方窗口手动选人和同步")
-        self.augment = check("标记点增强")
-        self.sym = check("左右对称")
-        self.save_overlay = check("保存检测视频")
-        self.feet = check("足部贴地修正")
-        self.simple = check("简化 OpenSim 模型")
-        self.cutoff = edit()
-        self.default_height = edit()
-        self.trim = edit()
-        self.large = edit()
-        self.tracker = combo([(s, s) for s in ("sports2d", "deepsort")])
-        self.key = combo([("颈部", "Neck"), ("髋部", "Hip"), ("右肩", "RShoulder"), ("左肩", "LShoulder")])
-        first = col(
-            box(
-                label("受试者与动作", "heading"),
-                help_btn(
-                    host,
-                    "身高、体重与帧范围",
-                    "多人时身高和体重按同一顺序填写，用逗号分隔。两端帧号一起留空可分析整段录像。请按实际情况核对体重。",
-                ),
-                None,
-            ),
-            self.multi,
-            form(
-                ("身高 · m", self.height),
-                ("体重 · kg", self.mass),
-                ("分析帧范围", box(self.frame_start, self.frame_end)),
-            ),
-            None,
-            gap=15,
-        )
-        second = col(
-            box(
-                label("姿态与同步", "heading"),
-                help_btn(
-                    host,
-                    "多机位同步",
-                    "只有设备确实硬同步时才跳过动作同步。可在同步事件处填写各机位共同拍到的明显动作的时刻，用逗号分隔。若自动匹配困难，可在官方窗口手动选人和核对事件。",
-                ),
-                None,
-            ),
-            self.skip,
-            form(("姿态模型", self.pose), ("推理模式", self.speed), ("同步事件 · s", self.sync)),
-            None,
-            gap=15,
-        )
-        details = col(
-            box(
-                (col(self.manual, form(("搜索范围 · s", self.range), ("跟踪点", self.key),
-                     ("低通截止 · Hz", self.cutoff), ("跟踪方式", self.tracker)), None, gap=13), 1),
-                line(True),
-                (col(self.save_overlay, form(("默认身高 · m", self.default_height),
-                     ("髋膝角阈值 · °", self.large), ("剔除极值 · %", self.trim)),
-                     box(self.augment, self.sym, None), box(self.simple, self.feet, None), None, gap=13), 1),
-                gap=26,
-            )
-        )
-        details.hide()
-        more = btn("高级选项", None, "tune", kind="flat")
-        more.setCheckable(True)
-        more.toggled.connect(details.setVisible)
-        self.params = col(
-            box((first, 1), line(True), (second, 1), gap=26),
-            box(more, None), details, gap=10,
-        )
-
     def load(self, s):
         self.settings = s
-        self.multi.setChecked(s.multi_person)
-        self.height.setText(
-            join(s.participant_heights_m or ([s.participant_height_m] if s.participant_height_m else []))
-        )
-        self.mass.setText(join(s.participant_masses_kg or [s.participant_mass_kg]))
-        self.sync.setText(join(s.sync_times_seconds))
-        self.frame_start.setText("" if s.frame_start is None else str(s.frame_start))
-        self.frame_end.setText("" if s.frame_end is None else str(s.frame_end))
+        self.load_analysis(s)
         for w, v in [
-            (self.pose, s.pose_model),
-            (self.speed, s.speed_preset),
-            (self.key, s.tracked_keypoint),
-            (self.tracker, s.tracking_mode),
             (self.charuco, s.intrinsics_board_type),
             (self.board, s.extrinsics_board_type),
             (self.ir, s.intrinsic_resolution),
@@ -350,11 +255,6 @@ class Setup:
         self.ir.setEnabled(self.charuco.currentData() == "charuco")
         self.er.setEnabled(self.board.currentData() == "charuco")
         for w, v in [
-            (self.range, s.sync_search_range_seconds),
-            (self.cutoff, s.filter_cutoff_hz),
-            (self.default_height, s.default_height_m),
-            (self.trim, s.trimmed_extrema_percent),
-            (self.large, s.large_hip_knee_angles),
             (self.i_size, s.intrinsics_square_size_mm),
             (self.e_size, s.extrinsics_square_size_mm),
         ]:
@@ -362,16 +262,6 @@ class Setup:
         self.i_count.setText(join(s.intrinsics_inner_corners))
         self.e_count.setText(join(s.extrinsics_inner_corners))
         self.points.setText("\n".join(join(v) for v in parse_scene_points(s.scene_points_text)))
-        for w, v in [
-            (self.skip, s.skip_synchronization),
-            (self.manual, s.manual_sync_selection),
-            (self.augment, s.marker_augmentation),
-            (self.simple, s.use_simple_model),
-            (self.save_overlay, s.save_overlay_video),
-            (self.feet, s.feet_on_floor),
-            (self.sym, s.right_left_symmetry),
-        ]:
-            w.setChecked(v)
         i = int(s.calibration_mode == "convert")
         self.cal_choices[i].setChecked(True)
         self.cal_pages.setCurrentIndex(i)
@@ -389,12 +279,20 @@ class Setup:
         return tuple(dims)
 
     def read(self):
-        height = numbers(self.height.text(), positive=True)
-        mass = numbers(self.mass.text(), positive=True)
-        if not mass or (not self.multi.isChecked() and (len(mass) != 1 or len(height) > 1)):
-            raise ValueError("请核对人数、身高和体重。")
-        if self.multi.isChecked() and len(height) > 1 and len(mass) > 1 and len(height) != len(mass):
-            raise ValueError("多人身高和体重数量不一致。")
+        participant = {}
+        if not self._only_2d:
+            height = numbers(self.height.text(), positive=True)
+            mass = numbers(self.mass.text(), positive=True)
+            if not mass or (not self.multi.isChecked() and (len(mass) != 1 or len(height) > 1)):
+                raise ValueError("请核对人数、身高和体重。")
+            if self.multi.isChecked() and height and len(height) != len(mass):
+                raise ValueError("多人身高和体重数量不一致。")
+            participant = dict(
+                participant_height_m=height[0] if height else None,
+                participant_heights_m=height,
+                participant_mass_kg=mass[0],
+                participant_masses_kg=mass,
+            )
         starts = numbers(self.frame_start.text(), integer=True)
         ends = numbers(self.frame_end.text(), integer=True)
         if len(starts) != len(ends) or len(starts) > 1 or (starts and (starts[0] < 0 or starts[0] >= ends[0])):
@@ -404,34 +302,12 @@ class Setup:
             if self.cal_pages.currentIndex() == 0
             else ("convert" if self.cal_pages.currentIndex() == 1 else self.settings.calibration_mode)
         )
-        if not 0 < scalar(self.trim) <= 100:
-            raise ValueError("剔除极值百分比必须在 0 至 100 之间。")
         s = replace(
             self.settings,
-            multi_person=self.multi.isChecked(),
-            participant_height_m=height[0] if height else None,
-            participant_heights_m=height,
-            participant_mass_kg=mass[0],
-            participant_masses_kg=mass,
+            **self.analysis_values(),
+            **participant,
             frame_start=starts[0] if starts else None,
             frame_end=ends[0] if ends else None,
-            pose_model=self.pose.currentData(),
-            speed_preset=self.speed.currentData(),
-            sync_times_seconds=numbers(self.sync.text()),
-            sync_search_range_seconds=scalar(self.range),
-            manual_sync_selection=self.manual.isChecked(),
-            skip_synchronization=self.skip.isChecked(),
-            marker_augmentation=self.augment.isChecked(),
-            feet_on_floor=self.feet.isChecked(),
-            right_left_symmetry=self.sym.isChecked(),
-            use_simple_model=self.simple.isChecked(),
-            save_overlay_video=self.save_overlay.isChecked(),
-            default_height_m=scalar(self.default_height),
-            large_hip_knee_angles=scalar(self.large),
-            tracking_mode=self.tracker.currentData(),
-            tracked_keypoint=self.key.currentData(),
-            filter_cutoff_hz=scalar(self.cutoff),
-            trimmed_extrema_percent=scalar(self.trim),
             intrinsics_board_type=self.charuco.currentData(),
             extrinsics_board_type=self.board.currentData(),
             intrinsic_resolution=self.ir.currentData(),

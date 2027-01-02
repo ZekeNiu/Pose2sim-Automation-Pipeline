@@ -117,6 +117,9 @@ def test_data_only_review_exports_and_preserves_conflicting_files(isolated, tmp_
 
 @pytest.mark.parametrize("raw", [False, True])
 def test_review_navigation(isolated, raw):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
     m = _sample(raw)
     app = QApplication.instance() or QApplication([])
     dialog = review.ReviewDialog(None, m.root / "session.json")
@@ -137,6 +140,15 @@ def test_review_navigation(isolated, raw):
         assert dialog.metrics.rows[-1][1]["left_knee_deg"] == 51.0
         dialog.step(-1)
         assert dialog.index == 5
+        dialog.metrics.select.click()
+        picker = dialog.metrics.picker
+        assert not picker.isWindow() and picker.pick_button.isEnabled()
+        picker.pick_button.click()
+        dialog.picture.grab()
+        QTest.mouseClick(dialog.picture, Qt.LeftButton, pos=dialog.picture._last_points["LKnee"].toPoint())
+        assert picker.isVisible() and picker.part.currentData()=="knee" and picker.side.currentData()=="left"
+        picker.reject()
+        assert dialog.index==5
         if raw:
             dialog.raw.setChecked(True)
             drain(lambda: dialog.decode is None)

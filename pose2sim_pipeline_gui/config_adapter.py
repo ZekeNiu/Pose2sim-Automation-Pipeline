@@ -8,6 +8,7 @@ from typing import Any
 import toml
 
 from .config_builder import build_config_dict
+from .analysis_options import SCIENCE_FIELDS
 from .models import PipelineSettings
 
 
@@ -50,11 +51,11 @@ def _sync_times(value: Any) -> list[float]:
     return []
 
 
-def _trimmed_extrema_percent(value: Any) -> float:
+def _trimmed_extrema_percent(value: Any, unit: str | None = None) -> float:
     if value in {None, ""}:
         return 50.0
     numeric = float(value)
-    return numeric * 100 if 0 < numeric <= 1 else numeric
+    return numeric * 100 if unit == "ratio" or (not unit and 0 < numeric <= 1) else numeric
 
 
 def _speed_preset_from_pose(mode: Any) -> str:
@@ -62,7 +63,15 @@ def _speed_preset_from_pose(mode: Any) -> str:
         return "fast"
     if mode == "performance":
         return "accurate"
-    return "balanced"
+    return "balanced" if mode in ("balanced", None) else "custom"
+
+
+def _get(config, path, default=None):
+    for part in path:
+        if not isinstance(config, dict) or part not in config:
+            return default
+        config = config[part]
+    return config
 
 
 def settings_from_config(project_name: str, config: dict[str, Any]) -> PipelineSettings:
@@ -91,6 +100,14 @@ def settings_from_config(project_name: str, config: dict[str, Any]) -> PipelineS
 
     participant_height = project.get("participant_height")
     participant_mass = project.get("participant_mass")
+    trim = kinematics.get("trimmed_extrema_percent", 50.0)
+    unit = kinematics.get("motionlab_trim_unit")
+    # Respect upstream defaults in sparse imported configurations.
+    original = PipelineSettings(project_name, reject_outliers=False)
+    science = {
+        name: copy.deepcopy(_get(config, path, getattr(original, name)))
+        for name, path in SCIENCE_FIELDS.items()
+    }
     return PipelineSettings(
         project_name=project_name,
         multi_person=bool(project.get("multi_person", False)),
@@ -104,6 +121,8 @@ def settings_from_config(project_name: str, config: dict[str, Any]) -> PipelineS
         pose_mode=str(pose.get("mode", "balanced")),
         pose_model=str(pose.get("pose_model", "Body_with_feet")),
         speed_preset=_speed_preset_from_pose(pose.get("mode")),
+        detection_interval=pose.get("det_frequency", 4),
+        pose_confidence=float(pose.get("average_likelihood_threshold", pose.get("average_likelihood_threshold_pose", 0.5))),
         calibration_mode=calibration_mode,
         intrinsics_board_type=intrinsics.get("board_type", "chess"),
         extrinsics_board_type="charuco" if extrinsics.get("extrinsics_method")=="charuco_static" else "chess",
@@ -128,12 +147,14 @@ def settings_from_config(project_name: str, config: dict[str, Any]) -> PipelineS
         manual_sync_selection=bool(synchronization.get("synchronization_gui", False)),
         marker_augmentation=bool(kinematics.get("use_augmentation", True)),
         use_simple_model=bool(kinematics.get("use_simple_model", False)),
-        save_overlay_video=pose.get("save_video", "to_video") != "none",
+        save_overlay_video="to_video" in pose.get("save_video", "to_video"),
         feet_on_floor=bool(marker_augmentation.get("feet_on_floor", False)),
         right_left_symmetry=bool(kinematics.get("right_left_symmetry", True)),
         filter_cutoff_hz=float(butterworth.get("cut_off_frequency", 6.0)),
         large_hip_knee_angles=float(kinematics.get("large_hip_knee_angles", 90.0)),
-        trimmed_extrema_percent=_trimmed_extrema_percent(kinematics.get("trimmed_extrema_percent", 50.0)),
+        trimmed_extrema_percent=_trimmed_extrema_percent(trim, unit),
+        legacy_trim_ratio=not unit and 0 < float(trim or 0) <= 1,
+        **science,
     )
 
 
@@ -170,6 +191,8 @@ GUI_MANAGED_PATHS = [
     ("pose", "det_frequency"),
     ("pose", "save_video"),
     ("pose", "tracking_mode"),
+    ("pose", "average_likelihood_threshold"),
+    ("pose", "average_likelihood_threshold_pose"),
     ("synchronization", "synchronization_gui"),
     ("synchronization", "approx_time_maxspeed"),
     ("synchronization", "time_range_around_maxspeed"),
@@ -182,6 +205,8 @@ GUI_MANAGED_PATHS = [
     ("kinematics", "default_height"),
     ("kinematics", "large_hip_knee_angles"),
     ("kinematics", "trimmed_extrema_percent"),
+    ("kinematics", "motionlab_trim_unit"),
+    *SCIENCE_FIELDS.values(),
 ]
 
 DEFAULT_COMPATIBILITY_PATHS = [
@@ -203,7 +228,17 @@ CONVERT_CALIBRATION_DEFAULT_PATHS = [
 def merged_config(project_dir: Path, existing_config: dict[str, Any], settings: PipelineSettings) -> dict[str, Any]:
     generated = build_config_dict(project_dir, settings)
     merged = copy.deepcopy(existing_config)
+    old = settings_from_config(settings.project_name, existing_config)
+    # Compare editor values rather than re-serializing every managed field.
+    # This keeps custom pose modes, image exports and sparse native defaults
+    # intact if the only change was to a different part of the form.
+    old.scene_points_text = settings.scene_points_text
+    old.calibration_mode = settings.calibration_mode
+    baseline = build_config_dict(project_dir, old)
     for path in GUI_MANAGED_PATHS:
+        if path != ("project", "project_dir") and path[1] not in {"trimmed_extrema_percent", "motionlab_trim_unit"}:
+            if _get(generated, path) == _get(baseline, path):
+                continue
         _set_nested(merged, generated, path)
     for path in DEFAULT_COMPATIBILITY_PATHS:
         _set_nested_if_missing(merged, generated, path)

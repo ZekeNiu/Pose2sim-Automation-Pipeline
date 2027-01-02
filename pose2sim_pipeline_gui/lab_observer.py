@@ -362,7 +362,7 @@ class Observer(QWidget):
         dialog = SelectionDialog(
             self, list(self._catalog.values()), chosen, chosen[0] if chosen else "", compare_unit=unit
         )
-        if dialog.exec():
+        def apply():
             fields = dialog.curve_fields()
             if len(fields) == 1:
                 self.set_comparison(())
@@ -370,7 +370,10 @@ class Observer(QWidget):
                 self._select(item, fields[0] == item.speed)
             else:
                 self.set_comparison(fields)
-        dialog.deleteLater()
+        dialog.accepted.connect(apply)
+        from .inline_panel import present_inline
+
+        present_inline(self.parentWidget() or self, dialog)
 
     def _help(self):
         item = self._lookup.get(self.field)
@@ -513,12 +516,15 @@ class Observer(QWidget):
             return
         active = self._lookup[self.field].field if self.field in self._lookup else ""
         dialog = SelectionDialog(self, list(self._catalog.values()), self._selected, active)
-        if dialog.exec():
+        def apply():
             fields = dialog.selected_fields()
             if fields:
                 previous = [k for k in self._selected if k in fields]
                 self._set_selection(previous + [k for k in fields if k not in previous], self.field)
-        dialog.deleteLater()
+        dialog.accepted.connect(apply)
+        from .inline_panel import present_inline
+
+        present_inline(self.parentWidget() or self, dialog)
 
     def _select(self, item, speed):
         field = item.speed if item.speed and speed else item.field

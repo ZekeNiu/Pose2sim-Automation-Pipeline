@@ -111,6 +111,21 @@ def latest_calibration(directory: Path, *, for_reuse=False) -> Path | None:
     return current if current and current.resolve() == current else None
 
 
+def copy_calibration(cal: Path, target: Path):
+    """Keep the review evidence attached when a calibration is reused in another trial."""
+    relative = Path("source/calibration_reviews") / cal.with_suffix(".json").name
+    proof = cal.parent.parent / relative
+    if proof.is_file():
+        if proof.resolve() != proof or json.loads(proof.read_text(encoding="utf-8")).get(
+                "parameters_sha256") != hashlib.sha256(cal.read_bytes()).hexdigest():
+            raise ValueError("标定记录不匹配，请核对原试次相机参数。")
+        (target / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(proof, target / relative)
+    elif cal.name.startswith("Calib_MotionLab_"):
+        raise ValueError("缺少标定复核记录，请在校准页重新核对。")
+    shutil.copy2(cal, target / "calibration" / cal.name)
+
+
 def new_trial(src: ProjectWorkspace, name: str, reuse: bool, *, prepare=None) -> ProjectWorkspace:
     """A sibling trial is also readable by the original single-project pipeline."""
     out = fresh(name)
@@ -126,7 +141,7 @@ def new_trial(src: ProjectWorkspace, name: str, reuse: bool, *, prepare=None) ->
             if not cal:
                 raise ValueError("尚无可复用的相机校准。")
             (folder / "calibration").mkdir()
-            shutil.copy2(cal, folder / "calibration" / cal.name)
+            copy_calibration(cal, folder)
         config_path = src.project_dir / "Config.toml"
         if config_path.exists():
             cfg = toml.load(config_path)
@@ -169,6 +184,7 @@ def signature(project: Path) -> dict:
         paths.update(videos(trial))
         paths.update((trial / "calibration").glob("*.toml"))
         paths.add(trial / "Config.toml")
+        paths.add(trial / "source/analysis_time.json")
         # In a reviewed trial the 2D files are inputs, including their
         # camera/frame correspondence, not disposable detection results.
         review = trial / "source/pose_editor.json"

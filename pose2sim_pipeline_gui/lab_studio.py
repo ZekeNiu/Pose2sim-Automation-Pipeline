@@ -356,16 +356,27 @@ class Studio(QWidget):
         self.replot()
 
     def select_metrics(self, *, chart=None, primary=None):
+        from .inline_panel import present_inline
+
         if not metric_kinds(self, chart=chart, primary=primary):
             return False
+        if getattr(self, "metric_editor", None):
+            return True
         self.pause_playback()
         self.anatomy.overlay.close_panel()
-        picker = MetricDialog(self, chart=chart, primary=primary)
-        accepted = bool(picker.exec())
-        if accepted:
-            picker.commit()
-        picker.deleteLater()
-        return accepted
+        self.metric_editor = picker = MetricDialog(self, chart=chart, primary=primary)
+
+        def finish(accepted):
+            self.metric_editor = None
+            if accepted:
+                picker.commit()
+            elif chart == 1 and not self.anatomy.curves:
+                self.show_muscles(False)
+
+        picker.finished.connect(finish)
+        present_inline(self, picker)
+        picker.query.setFocus()
+        return True
 
     def toggle_overlay(self, primary):
         if self.overlay_pair and primary == self.overlay_pair[0]:
@@ -475,6 +486,8 @@ class Studio(QWidget):
         self.deck.menu(self.layout_btn, self.mode.currentData() in ("trc", "osim"), self.chart, reset_sizes)
 
     def hideEvent(self, event):
+        if getattr(self, "metric_editor", None):
+            self.metric_editor.reject()
         self.pause_playback()
         self.stop_stream()
         super().hideEvent(event)
@@ -497,6 +510,8 @@ class Studio(QWidget):
         self.pool.shutdown(wait=False, cancel_futures=True)
 
     def release_file(self):
+        if getattr(self, "metric_editor", None):
+            self.metric_editor.reject()
         self.manual_range = None
         for graph in self.traces:
             graph.set_range(None)

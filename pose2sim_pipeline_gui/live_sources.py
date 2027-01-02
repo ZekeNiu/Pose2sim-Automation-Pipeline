@@ -42,9 +42,13 @@ class Batch:
 
 def read_trc(path: Path):
     """Read TRC incrementally. Keep original timestamps, marker order and empty fields."""
-    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+    # Pose2Sim on Windows can emit the filename on line 1 in the system
+    # codepage. Ignore that one descriptive line, keep strict data decoding.
+    import io
+    with Path(path).open("rb") as raw:
+        raw.readline()
+        stream = io.TextIOWrapper(raw, encoding="utf-8-sig", newline="")
         reader = csv.reader(stream, delimiter="\t")
-        next(reader, None)
         header = dict(zip(next(reader, []), next(reader, [])))
         scale = {"m": 1., "cm": .01, "mm": .001}.get(header.get("Units", "").strip().lower())
         if scale is None:

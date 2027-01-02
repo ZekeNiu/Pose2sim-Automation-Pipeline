@@ -732,6 +732,9 @@ class Session:
 
     def save(self, name, runner=None, log=print):
         """A failed copy or changed input never exposes a half-written revision."""
+        from .analysis_time import capture_record
+        if capture_record(self.trial):
+            raise ValueError("请从原片对时副本进入校对，以保留统一时间轴。")
         w = fresh(name)
         self._verify()
         _check_cancel(runner)
@@ -741,7 +744,8 @@ class Session:
             cfg = copy.deepcopy(self.config)
             if self.calibration is not None:
                 (root / "calibration").mkdir()
-                shutil.copy2(self.calibration, root / "calibration" / self.calibration.name)
+                from .lab_projects import copy_calibration
+                copy_calibration(self.calibration, root)
                 cal = cfg.setdefault("calibration", {})
                 cal.update(calibration_type="convert")
                 cal.setdefault("convert", {})["convert_from"] = "anipose"
@@ -760,7 +764,12 @@ class Session:
                 "video_sha256": _video_hashes(videos(root)),
                 "changes": self._records_for_log(self.revision_info["changes"] if self.can_update else ()),
             }
-            (root / "source").mkdir()
+            (root / "source").mkdir(exist_ok=True)
+            timing = self.trial / "source/analysis_time.json"
+            if timing.exists():
+                from .analysis_time import verify_timeline
+                verify_timeline(self.trial)
+                shutil.copy2(timing, root / "source/analysis_time.json")
             (root / LOG).write_text(
                 json.dumps(info, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
             )

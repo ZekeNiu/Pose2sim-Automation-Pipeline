@@ -10,7 +10,6 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
-    QListWidget,
     QListWidgetItem,
     QPushButton,
     QStyle,
@@ -19,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .inline_panel import MetricList
 from .lab_canvas import Trace, pen
 from .lab_ui import box, btn, combo, edit, label
 from .realtime_metrics import CSV_METRICS
@@ -134,25 +134,6 @@ class _MetricRow(QStyledItemDelegate):
         painter.restore()
 
 
-class _MetricList(QListWidget):
-    """Allow the whole row to toggle. Space still uses the native check state."""
-
-    def mousePressEvent(self, event):
-        self.pressed_item = self.itemAt(event.position().toPoint())
-        if event.button() == Qt.LeftButton and self.pressed_item:
-            self.setCurrentItem(self.pressed_item)
-            return
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        item = self.itemAt(event.position().toPoint())
-        if event.button() == Qt.LeftButton and item and item is getattr(self, "pressed_item", None):
-            item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked)
-            self.pressed_item = None
-            return
-        super().mouseReleaseEvent(event)
-
-
 class _Selection(QWidget):
     """Wrap selected metrics without dropping their reference, side, units or removal button."""
 
@@ -181,6 +162,7 @@ class MetricPicker(QDialog):
     def __init__(self, parent, definitions, selected, *, live):
         super().__init__(parent)
         self.setWindowTitle("添加指标")
+        self.setMinimumSize(510, 340)
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         area = self.screen().availableGeometry()
         self.resize(min(660, area.width() - 40), min(590, area.height() - 52))
@@ -195,7 +177,7 @@ class MetricPicker(QDialog):
         for control, title in ((self.part, "身体部位"), (self.side, "侧别"), (self.kind, "指标类型")):
             control.setMinimumContentsLength(4)
             control.setAccessibleName(title)
-        self.options = _MetricList()
+        self.options = MetricList()
         self.options.setItemDelegate(_MetricRow(self.options))
         self.options.setMouseTracking(True)
         self.options.setAccessibleName("指标与单位")

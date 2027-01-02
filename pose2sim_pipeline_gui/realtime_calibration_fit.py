@@ -295,7 +295,7 @@ def fit_board(intrinsics, captures):
     return cameras, {"placements": len(captures), "fit": errors}
 
 
-def fit_scene(intrinsics, pixels, xyz_mm):
+def fit_scene(intrinsics, pixels, xyz_mm, *, allow_hidden=False):
     """Fixed measured scene coordinates, including non-coplanar points."""
     xyz = np.asarray(xyz_mm, float) / 1000
     if (
@@ -309,10 +309,22 @@ def fit_scene(intrinsics, pixels, xyz_mm):
     if len(intrinsics) < 2 or pixels.keys() != intrinsics.keys():
         raise ValueError("请至少核对两台相机的全部场景点")
     cameras, errors = {}, {}
+    all_points = xyz
     for name, c in intrinsics.items():
-        uv = np.asarray(pixels[name], float)
+        xy, xyz = pixels[name], all_points
+        if allow_hidden:
+            if len(xy) != len(all_points):
+                raise ValueError(f"{name}　请逐个选点，遮挡时标为不可见")
+            ids = [i for i, point in enumerate(xy) if point is not None]
+            xy, xyz = [xy[i] for i in ids], all_points[ids]
+            if len(ids) < 6 or np.linalg.matrix_rank(xyz - xyz.mean(axis=0)) < 2:
+                raise ValueError(f"{name}　至少需要 6 个不共线的可见点")
+        uv = np.asarray(xy, float)
         if uv.shape != (len(xyz), 2) or not np.isfinite(uv).all():
             raise ValueError(f"{name}　请按顺序选取全部 {len(xyz)} 个位置")
+        if (np.any(uv < -0.5) or np.any(uv >= np.asarray(c.size) - 0.5)
+                or len(np.unique(uv, axis=0)) != len(uv)):
+            raise ValueError(f"{name}　选点超出画面或重复，请核对点号")
         if cv2.contourArea(cv2.convexHull(uv.astype("f"))) < 0.002 * np.prod(c.size):
             raise ValueError(f"{name}　选点范围太小，请使用更分散的参照点")
         # IPPE for planar scenes permits detection of near-tied mirror poses.

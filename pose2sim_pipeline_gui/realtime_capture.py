@@ -28,7 +28,13 @@ def new_measurement(names, existing=None):
     if not names or len(names) > 99 or len(set(names)) != len(names):
         raise ValueError("请核对机位数量与名称。")
     if existing is None:
-        w = ProjectWorkspace("现场_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+        from .project_folders import available, create_folder
+
+        if not paths.project_dir("实时监控").exists():
+            create_folder("实时监控")
+        key = "实时监控/现场_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        available(key)
+        w = ProjectWorkspace(key)
         paths.workspace_path(w.project_dir).mkdir(exist_ok=False)
         w.create()
     else:

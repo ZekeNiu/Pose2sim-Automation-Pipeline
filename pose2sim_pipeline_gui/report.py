@@ -242,7 +242,7 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                     caution_range="相关系数 0.5-0.8",
                     score=score,
                     explanation="相关系数越高，说明不同机位识别到的同步动作越一致。",
-                    suggestion="相关系数偏低时，录制更明显的同步动作，或开启官方手动选人/同步窗口确认人员和关键点。",
+                    suggestion="相关系数偏低时，录制更明显的同步动作，或在分析页选择同步人员和关键点。",
                 )
 
         association_matches = re.findall(
@@ -266,7 +266,7 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                 caution_range="20-35 px",
                 score=score,
                 explanation="单人模式仍需要确认每个机位跟踪的是同一个人，同一关键点重投影误差越低越可靠。",
-                suggestion="误差偏高时，换更稳定的跟踪参考点，减少遮挡，或开启官方手动选人/同步窗口。",
+                suggestion="误差偏高时，换更稳定的跟踪参考点，减少遮挡，或在分析页核对同步人员。",
             )
 
         reprojection_summary = re.findall(
@@ -322,6 +322,20 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                 explanation="日志记录了未插值的区段。后续填充值仍可能出现在运动文件中。",
                 suggestion="结合原片和三维轨迹，复核长时间静止和突变附近的角度及速度。")
 
+    from .analysis_quality import diagnostics
+    try:
+        for category, metric, current, score, advice in diagnostics(project_dir):
+            _add_quality_check(
+                sections=sections, rows=rows, risk_scores=risk_scores, category=category, metric=metric,
+                current=current, good_range="见试次记录", caution_range="结合动作与采集条件复核", score=score,
+                explanation="用于筛查本次数据质量。", suggestion=advice,
+            )
+    except (OSError, ValueError, KeyError, TypeError):
+        _add_quality_check(
+            sections=sections, rows=rows, risk_scores=risk_scores, category="逆运动学", metric="质量核对",
+            current="记录不完整", good_range="文件与试次一致", caution_range="待复核", score=2,
+            explanation="无法完整读取试次质量记录。", suggestion="请核对本次分析文件。",
+        )
     ik_files = sorted((project_dir / "kinematics").glob("*marker_errors*.sto"))
     if not ik_files:
         ik_files = sorted((project_dir / "kinematics").glob("_ik_marker_errors.sto"))
@@ -340,7 +354,7 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                 continue
             mean_rms = float(rms.mean())
             max_err = float(maxima.max())
-            score = 1 if mean_rms <= 0.02 else 2 if mean_rms <= 0.04 else 3
+            score = 3 if mean_rms > 0.04 else 2 if mean_rms > 0.02 or max_err > 0.04 else 1
             _add_quality_check(
                 sections=sections,
                 rows=rows,
@@ -348,10 +362,10 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
                 category="逆运动学",
                 metric="IK 标记拟合 · " + ik_file.name,
                 current=f"平均 RMS {mean_rms*100:.2f} cm，最大值 {max_err*100:.2f} cm",
-                good_range="RMS ≤0.02 m",
-                caution_range="RMS 0.02-0.04 m",
+                good_range="平均 RMS ≤2 cm 且最大值 ≤4 cm",
+                caution_range="平均 RMS 超过 2 cm 或最大值超过 4 cm",
                 score=score,
-                explanation="IK marker error 表示 OpenSim 模型标记点与三维重建标记点的拟合距离。",
+                explanation="模型标记与三维标记间的拟合距离，参考范围依动作和模型而异。",
                 suggestion="结合视频复核遮挡与关键点，核查模型缩放和实测身高。",
             )
 

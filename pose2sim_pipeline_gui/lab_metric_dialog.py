@@ -1,9 +1,10 @@
-"""Draft all readouts in one window. Each plotted axis keeps its own unit."""
+"""Edit a draft inside the analysis page. Each plotted axis keeps its own unit."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtWidgets import QDialog, QListWidget, QListWidgetItem, QVBoxLayout
 
+from .inline_panel import MetricList
 from .lab_observer import UNIT_NAMES, _field_for_unit, _description, metric_label
 from .lab_ui import box, btn, col, combo, edit, label, line, tabs
 
@@ -68,7 +69,7 @@ class MetricDialog(QDialog):
         self.detail.currentIndexChanged.connect(self.change_detail)
         self.query = edit("", "查找名称、部位或模型坐标")
         self.query.setClearButtonEnabled(True)
-        self.list = QListWidget()
+        self.list = MetricList()
         self.chosen = QListWidget()
         for widget in (self.list, self.chosen):
             widget.setStyleSheet("QListWidget {border:1px solid #e6e6e0;border-radius:9px;background:white}"
@@ -89,8 +90,6 @@ class MetricDialog(QDialog):
         if primary is not None:
             layout.addWidget(label(f"左轴  {CATEGORIES[primary]}　　　选择右轴指标", "heading"))
         layout.addWidget(box(self.categories, None, self.detail, self.measure, gap=8))
-        self.subtitle = label("", "muted", True)
-        layout.addWidget(self.subtitle)
         layout.addWidget(box((col(box(self.filter, (self.query, 1)), self.notice, (self.list, 1)), 3),
                              (col(box(self.count, None, self.clear), (self.chosen, 1)), 2), gap=15), 1)
         self.message = label("", "muted")
@@ -153,7 +152,7 @@ class MetricDialog(QDialog):
     def reload(self):
         kind = self.kind
         a = self.studio.anatomy
-        self.subtitle.setText((
+        self.categories.setToolTip((
             "按部位选择关节角度、角速度和空间运动指标。",
             "按部位和肌肉分束查看肌肉长度、相对中立位的变化或伸缩速度。",
             "查看左右脚各方向的地面反作用力或双侧合计值，支持按体重归一化。",
@@ -250,7 +249,7 @@ class MetricDialog(QDialog):
             self.chosen.addItem(item)
         self.count.setText(f"已选 {len(selected)} 项")
         self.apply.setEnabled(bool(selected))
-        self.message.setText("首项作为默认读数，点击右侧条目移除" if self.observing else "点击右侧条目移除")
+        self.message.setText("首项作为默认读数" if self.observing else "")
 
     def accept(self):
         if not self.selected():

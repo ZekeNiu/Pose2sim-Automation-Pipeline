@@ -8,7 +8,16 @@ from pathlib import Path
 from time import monotonic
 
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRunnable, QRectF, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import (
+    QObject,
+    QPointF,
+    QRectF,
+    QRunnable,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QDialog,
@@ -19,7 +28,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .lab_ui import box, btn, check, col, combo, edit, form, label, line, note, scroll, tabs
+from .inline_panel import present_inline
+from .lab_ui import (
+    box,
+    btn,
+    check,
+    col,
+    combo,
+    edit,
+    form,
+    label,
+    line,
+    note,
+    scroll,
+    tabs,
+)
 from .realtime_calibration_core import (
     camera_issues,
     candidate,
@@ -75,6 +98,7 @@ class _ReferenceImage(QWidget):
         self.image = QImage()
         self.points = []
         self.limit = 2
+        self.empty_hint = "截取各路画面后，依次点选两个端点"
         self.zoom, self.pan = 1.0, QPointF()
         self.setToolTip("滚轮以指针为中心缩放，右击复位")
         self.setCursor(Qt.CrossCursor)
@@ -106,13 +130,16 @@ class _ReferenceImage(QWidget):
         with QPainter(self) as p:
             p.fillRect(self.rect(), QColor("#f2f2ef"))
             if self.image.isNull():
-                p.drawText(self.rect(), Qt.AlignCenter, "截取各路画面后，依次点选两个端点")
+                p.drawText(self.rect(), Qt.AlignCenter, self.empty_hint)
                 return
             p.setRenderHint(QPainter.SmoothPixmapTransform)
             area = self.area()
             p.drawImage(area, self.image)
             p.setPen(QPen(QColor("#d56a25"), 2))
-            for i, (x, y) in enumerate(self.points):
+            for i, point in enumerate(self.points):
+                if point is None:
+                    continue
+                x, y = point
                 x = round(area.x() + (x + 0.5) * area.width() / self.image.width())
                 y = round(area.y() + (y + 0.5) * area.height() / self.image.height())
                 p.drawEllipse(x - 6, y - 6, 12, 12)
@@ -148,6 +175,8 @@ class _Landmarks(QWidget):
         self.preview = _ReferenceImage()
         self.preview.changed.connect(self._count)
         self.count = label("待截取", "muted")
+        self.hidden_point = btn("不可见", self._skip)
+        self.hidden_point.hide()
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.addWidget(
@@ -155,6 +184,7 @@ class _Landmarks(QWidget):
                 btn("截取各路画面", on_capture),
                 self.view,
                 self.count,
+                self.hidden_point,
                 btn("退一点", self._back),
                 btn("重选本路", self._restart),
             )
@@ -175,7 +205,13 @@ class _Landmarks(QWidget):
         self.frames = {k: snap[k]["image"].copy() for k in cameras}
         self.pixels = {k: [] for k in cameras}
         self.preview.limit = limit
+        self.hidden_point.setVisible(limit > 2)
         self.view.addItems(list(self.frames))
+
+    def _skip(self):
+        if self.pixels and 2 < self.preview.limit and len(self.preview.points) < self.preview.limit:
+            self.preview.points.append(None)
+            self._count()
 
     def _show(self):
         key = self.view.currentText()
@@ -196,7 +232,10 @@ class _Landmarks(QWidget):
 
     def _count(self):
         done = sum(len(v) == self.preview.limit for v in self.pixels.values())
-        self.count.setText(f"已选 {done} / {len(self.pixels)} 路")
+        n=len(self.preview.points)
+        self.hidden_point.setEnabled(n < self.preview.limit)
+        step=f"请选第 {n+1} 点　" if n < self.preview.limit and self.preview.limit>2 else ""
+        self.count.setText(f"{step}已选 {done} / {len(self.pixels)} 路")
 
 
 def _summary(meta):
@@ -284,8 +323,9 @@ class CalibrationDialog(QDialog):
         self.active = note("当前未启用空间标定。监看、录像和二维分析可直接使用。")
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
-        self.details.setFixedHeight(96)
-        self.details.setPlaceholderText("候选只在这里预览，应用后再用于实时三维。原项目标定保持不变。")
+        self.details.setFixedHeight(78)
+        self.details.hide()
+        self.details.textChanged.connect(lambda: self.details.setVisible(bool(self.details.toPlainText())))
         self.message = label("", "status", True)
         self.message.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lens_info = note("当前没有镜头内参。可载入已有参数，或在「标定板」采集。")
@@ -308,16 +348,13 @@ class CalibrationDialog(QDialog):
         self.undo_btn = btn("撤销应用", self._undo)
         self.export_btn = btn("另存候选", self._export)
         self.clear_btn = btn("停用标定", self._clear)
-        self.actions = box(
-            self.undo_btn, self.clear_btn, self.export_btn, None, btn("关闭", self.close), self.apply_btn
-        )
+        self.actions = box(self.undo_btn, self.clear_btn, self.export_btn, None, self.apply_btn)
         body = QVBoxLayout(self)
-        body.setContentsMargins(22, 18, 22, 18)
-        body.setSpacing(11)
+        body.setContentsMargins(8, 6, 8, 6)
+        body.setSpacing(8)
         for w in (
-            label("空间标定", "heading"),
+            box(label("空间标定", "heading"), None, self.nav, btn("返回", self.close,kind="flat")),
             self.active,
-            box(self.nav, None),
             self.lens_info,
             self.pages,
             line(),
@@ -403,6 +440,7 @@ class CalibrationDialog(QDialog):
 
     def _scene_page(self):
         self.scene = _Landmarks(self._freeze_scene)
+        self.scene.preview.empty_hint = "截取各路画面后，按场景点行号点选"
         self.scene_xyz = QPlainTextEdit()
         self.scene_xyz.setFixedHeight(86)
         self.scene_xyz.setPlaceholderText("每行一个实测点，按 X Y Z 输入，单位为米")
@@ -411,7 +449,7 @@ class CalibrationDialog(QDialog):
         return col(
             note(
                 "填写至少 6 个分散的实测点，尽量覆盖不同高度、距离与方向。"
-                "截取后逐路按行号点选。滚轮缩放，右击复位。"
+                "逐路按行号点选，遮挡时选「不可见」。每路至少六点可见。滚轮缩放，右击复位。"
             ),
             box(
                 (self.scene_xyz, 1),
@@ -454,6 +492,10 @@ class CalibrationDialog(QDialog):
         busy = self.pending is not None
         self.pages.setDisabled(busy)
         self.actions.setDisabled(busy)
+        self.actions.setVisible(bool(self.proposal or self.current[0] or self.undo_stack))
+        self.confirmed.setVisible(bool(self.proposal))
+        self.clear_btn.setVisible(bool(self.current[0]))
+        self.undo_btn.setVisible(bool(self.undo_stack))
         self.nav.setDisabled(busy or self.clock.isActive())
         self.undo_btn.setEnabled(bool(self.undo_stack))
         self.clear_btn.setEnabled(bool(self.current[0]))
@@ -510,7 +552,7 @@ class CalibrationDialog(QDialog):
             picker.setFileMode(QFileDialog.ExistingFile)
             picker.setNameFilter("相机参数 (*.toml *.json)")
         picker.fileSelected.connect(lambda path: callback(Path(path)))
-        picker.show()
+        present_inline(self, picker)
 
     def _select_file(self):
         self._pick("打开相机参数", False, self._read)
@@ -727,7 +769,7 @@ class CalibrationDialog(QDialog):
     def _fit_scene(self):
         if not self.scene.pixels:
             return self._fail("请填写坐标并截取各路画面。")
-        cameras, pixels, xyz = self.intrinsics, self.scene.pixels.copy(), self.scene_coords
+        cameras, pixels, xyz = self.intrinsics, {k: v.copy() for k, v in self.scene.pixels.items()}, self.scene_coords
         ground = self.scene_ground.isChecked()
 
         def ready(result):
@@ -737,7 +779,7 @@ class CalibrationDialog(QDialog):
                 candidate(fitted, self.observed, "实测场景点", quality, scale=True, vertical=ground, floor=ground)
             )
 
-        self._solve(lambda: fit_scene(cameras, pixels, xyz), ready)
+        self._solve(lambda: fit_scene(cameras, pixels, xyz, allow_hidden=True), ready)
 
     def _toggle_samples(self):
         if self.clock.isActive():

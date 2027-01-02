@@ -38,21 +38,30 @@ def phone_capabilities(status, legacy_frame=False):
 
 def open_review(parent, workspace):
     from .realtime_review import ReviewDialog
+    from .inline_panel import present_inline
 
     if not workspace or not (sessions := records(workspace.project_dir)):
         raise ValueError("该项目没有实时运动数据。")
-    path = sessions[0]
+    def show(panel):
+        if hasattr(parent, "present_project_panel"):
+            parent.present_project_panel(panel, panel.finished)
+        else:
+            present_inline(parent.body, panel)
+
+    def review(path):
+        dialog = ReviewDialog(parent, path)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        show(dialog)
+
     if len(sessions) > 1:
         dlg, layout = prompt(parent, "选择运动记录", 490)
         pick = combo([(p.parent.name, p) for p in sessions])
         layout.addWidget(pick)
         layout.addWidget(box(None, btn("取消", dlg.reject), btn("回看", dlg.accept, primary=True)))
-        if not dlg.exec():
-            return
-        path = pick.currentData()
-    dialog = ReviewDialog(parent, path)
-    dialog.setAttribute(Qt.WA_DeleteOnClose)
-    dialog.show()
+        show(dlg)
+        dlg.accepted.connect(lambda: review(pick.currentData()))
+    else:
+        review(sessions[0])
 
 
 class Monitor(QDialog):
@@ -151,8 +160,10 @@ class Monitor(QDialog):
         self.issue = label("", "muted")
         self.issue.setStyleSheet("color:#91451e")
         self.issue.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.save_video, self.save_data = check("保存原片"), check("保存运动数据")
-        self.target = btn("自动新建项目", self.destination, kind="flat")
+        self.record_options = btn("录制", self.toggle_recording, "cam")
+        self.saving_options = False
+        self.save_video, self.save_data = check("原片"), check("运动数据")
+        self.target = btn("实时监控文件夹", self.destination, kind="flat")
         self.review = btn("回看", lambda: self.run(self.review_last), kind="flat")
         self.cancel = btn("取消准备", lambda: self.run(self.session.stop))
         self.act = btn("准备录像", lambda: self.run(self.action), primary=True)
@@ -167,7 +178,7 @@ class Monitor(QDialog):
         )
         self.actions = box(
             self.save_video, self.save_data, self.target, (self.state, 1), self.elapsed,
-            self.review, self.resolve, self.cancel, self.act, gap=8,
+            self.review, self.resolve, self.cancel, self.record_options, self.act, gap=8,
         )
         self.bottom_rule = line()
         self.sheet = col(
@@ -287,6 +298,7 @@ class Monitor(QDialog):
             self.preview.setChecked(True)
             s.settings["device"] = "cpu" if self.host.cpu_only.isChecked() else "auto"
             self.save_video.setChecked(False)
+            self.saving_options = bool(with_data or (sources and self.host.record.isChecked()))
             self.save_data.setChecked(with_data)
             if sources:
                 self.save_video.setChecked(self.host.record.isChecked())
@@ -323,19 +335,26 @@ class Monitor(QDialog):
         self.sticks.points = {}
         self.sticks.update()
 
+    def toggle_recording(self):
+        self.saving_options = not self.saving_options
+        if self.saving_options and not (self.save_video.isChecked() or self.save_data.isChecked()):
+            self.save_video.setChecked(True)
+        self.update_actions()
+
     def destination(self):
         s = self.session
         dlg, layout = prompt(self, "保存到项目", 502)
-        target = combo([("自动新建项目", "")] + [(name, name) for name in list_projects()])
+        target = combo([("实时监控文件夹（新试次）", "")] + [(name, name) for name in list_projects()])
         if s.project:
             target.setCurrentIndex(max(0, target.findData(s.project.name)))
         layout.addWidget(target)
-        layout.addWidget(note("每次测量独立保存。已有录像、运动数据或分析结果的项目将保留原样。"))
         layout.addWidget(box(None, btn("取消", dlg.reject), btn("选择", dlg.accept, primary=True)))
-        if dlg.exec():
+        def selected():
             s.project = ProjectWorkspace(target.currentData()) if target.currentData() else None
             self.refresh()
-        dlg.deleteLater()
+        dlg.accepted.connect(selected)
+        from .inline_panel import present_inline
+        present_inline(self.body, dlg)
 
     def connect_local(self):
         if options := realtime_controls.camera_selector(self):
@@ -493,7 +512,8 @@ class Monitor(QDialog):
         dlg.setAttribute(Qt.WA_DeleteOnClose)
         dlg.destroyed.connect(lambda *_: setattr(self, "cal_dialog", None))
         self.cal_dialog = dlg
-        dlg.show()
+        from .inline_panel import present_inline
+        present_inline(self.body, dlg)
 
     def apply_calibration(self, cameras, meta):
         s = self.session
@@ -515,6 +535,7 @@ class Monitor(QDialog):
         s = self.session
         if s.recording:
             s.stop()
+            self.saving_options = False
             s.project = None
             if not self.isVisible():
                 s.release()
@@ -556,12 +577,15 @@ class Monitor(QDialog):
         for button in (self.add_pc, self.add_phone, self.add_device, self.save_video, self.save_data, self.target):
             button.setEnabled(not busy)
         self.assign.setEnabled(not s.busy)
-        self.save_video.setVisible(not busy)
-        self.save_data.setVisible(not busy)
+        choosing = self.saving_options and not busy
+        self.record_options.setVisible(not busy and bool(s.views))
+        self.record_options.setText("取消" if choosing else "录制")
+        self.save_video.setVisible(choosing)
+        self.save_data.setVisible(choosing)
         self.mode.setEnabled(not s.busy)
         self.quality.setEnabled(not s.busy)
-        self.target.setVisible((self.save_video.isChecked() or self.save_data.isChecked()) and not busy)
-        dest = s.project.name if s.project else "自动新建项目"
+        self.target.setVisible(choosing)
+        dest = s.project.name if s.project else "实时监控文件夹"
         self.target.setText(self.target.fontMetrics().elidedText(dest, Qt.ElideRight, 145))
         self.target.setToolTip(dest)
         self.resolve.setVisible(
@@ -584,7 +608,9 @@ class Monitor(QDialog):
         else:
             action = "准备录像" if self.save_video.isChecked() else "开始保存数据"
             ready = bool(s.views) and not self.control.active
-        self.act.setVisible(busy or self.save_video.isChecked() or self.save_data.isChecked())
+        self.act.setVisible(busy or choosing)
+        if not busy:
+            ready = ready and (self.save_video.isChecked() or self.save_data.isChecked())
         self.act.setText(action)
         self.act.setEnabled(ready and time.monotonic() >= getattr(self, "deadline", 0))
         self.review.setVisible(not busy and bool(s.saved or (s.project and self.mobile.record)))
@@ -607,7 +633,8 @@ class Monitor(QDialog):
 
         dialog = AlignmentDialog(self, self.session.saved or self.session.project)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
-        dialog.show()
+        from .inline_panel import present_inline
+        present_inline(self.body, dialog)
 
     def more(self):
         menu = QMenu(self)
@@ -1211,12 +1238,11 @@ class Monitor(QDialog):
         if self.three.isChecked():
             if result["quality"].get("segment_changed"):
                 self.sticks.center = None
-            self.sticks.points = result["points3d"]
+            self.sticks.set_result(result)
             self.sticks.message = (
                 "请让身体完整入画" if s.settings["mode"] == "mono" else
                 "请先完成空间标定" if not s.cameras else "请检查相机对时和共同视野"
             )
-            self.sticks.hint.setText("三维骨架")
             self.sticks.update()
         if self.metrics.isChecked():
             t = (result["time_s"] if result.get("time_s") is not None else now) - s.origin

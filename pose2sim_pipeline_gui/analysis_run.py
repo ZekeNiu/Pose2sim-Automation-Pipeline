@@ -274,6 +274,9 @@ def _resume_steps(w, steps, skip):
 
 def _plan(w, reviewed, skip, full, calibration_only, preview, steps):
     trials = included_trials(w.project_dir)
+    from .analysis_time import synchronized
+    if synchronized(w.project_dir):
+        skip = True
     if calibration_only:
         return _Plan(trials, False, False, preview, ("calibration",))
     preserve = ()
@@ -316,6 +319,26 @@ def _plan(w, reviewed, skip, full, calibration_only, preview, steps):
         for rel in trials:
             if len(videos(w.project_dir / rel)) < 2:
                 raise ValueError(f"试次 {(w.project_dir / rel).name} 不足两个机位，已保留上次分析结果。")
+    if not plan.reports_only and not w.status().is_batch:
+        from .analysis_time import capture_record, verify_timeline
+        from .lab_projects import latest_calibration
+        from .project_state import calibration_import_pending
+
+        root = w.project_dir
+        cal = latest_calibration(root, for_reuse=True)
+        pending = calibration_import_pending(root)
+        if not cal:
+            if not w.status().has_calibration_source:
+                raise ValueError("请先在「校准」导入相机参数，或核对内外参标定资料。")
+        elif plan.calibrates and not pending:
+            # Use the exact, active TOML. A default 'calculate' setting must
+            # never reopen upstream point pickers or require old board videos.
+            from .pipeline_cli import DEFAULT_STEPS
+            plan = _Plan(trials, skip, reviewed, preview,
+                         tuple(s for s in (steps or DEFAULT_STEPS) if s != "calibration"), preserve)
+        verify_timeline(root)
+        if capture_record(root):
+            raise ValueError("请先在分析页用「原片对时」生成分析副本。")
     return plan
 
 
@@ -323,7 +346,8 @@ def _prepare(w, staged, plan):
     for rel in set([Path("."), *plan.trials]):
         source = w.project_dir / rel
         target = staged.project_dir / rel
-        keep = ["Config.toml", "calibration"]
+        keep = ["Config.toml", "calibration", "source/analysis_time.json", "source/calibration_reviews",
+                "source/videos/recordings.json"]
         keep.extend(p.relative_to(source) for p in (source / "source").glob("calibration_*/.imported"))
         if not plan.calibration_only:
             keep.append("videos")

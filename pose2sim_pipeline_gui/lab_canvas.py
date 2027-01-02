@@ -185,7 +185,7 @@ class StickView(Orbit, QWidget):
                 self.center = (arr.min(0) + arr.max(0)) / 2
                 self.height_m = max(1.65, np.ptp(arr[:, 1]) * 1.1)
             center = self.center.copy()
-            if "Hip" in data:
+            if "Hip" in data and getattr(self, "follow_hip", True):
                 center[[0, 2]] = data["Hip"][[0, 2]]
             rot = self.rotation()
             scale = min(h / self.height_m, w / 1.65) * 0.88 * self.zoom

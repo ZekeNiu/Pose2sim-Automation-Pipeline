@@ -1,0 +1,322 @@
+"""Build an independent analysis trial on a common grid without changing either recording."""
+from __future__ import annotations
+
+from datetime import datetime
+from fractions import Fraction
+import json
+import math
+from pathlib import Path
+import tempfile
+
+import numpy as np
+
+from . import paths
+from .lab_projects import fresh, _publish_project, videos
+from .trial_recordings import _digest, read_sheet
+
+MAP = "source/analysis_time.json"
+
+
+def _json(path):
+    return json.loads(paths.workspace_path(path).read_text(encoding="utf-8"))
+
+
+def synchronized(root):
+    file = root / MAP
+    return file.is_file() and _json(file).get("method") in ("mapped_sensor", "event_offset")
+
+
+def _presentation(path):
+    import av
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        pts = sorted(p.pts for p in container.demux(stream) if p.pts is not None)
+        if len(pts) < 2 or len(set(pts)) != len(pts):
+            raise ValueError(f"{path.name} 缺少唯一的逐帧显示时间。")
+        return (np.asarray(pts) - pts[0]) * float(stream.time_base) * 1000
+
+
+def regular_rate(files):
+    """Bound accumulated phase error, not just the average container frame rate."""
+    rates = []
+    for path in files:
+        pts = _presentation(path)
+        rate = round(1000 * (len(pts) - 1) / pts[-1])
+        if rate <= 0 or np.max(np.abs(pts * (rate / 1000) - np.arange(len(pts)))) > .5:
+            return False
+        rates.append(rate)
+    return len(set(rates)) == 1
+
+
+def _imported_tracks(root):
+    from .realtime_alignment import Track
+    from .trial_recordings import inspect_sheet
+    sheet = read_sheet(root)
+    files = videos(root)
+    if sheet.trial_id:
+        if not inspect_sheet(root, sheet, verify=True).ready:
+            raise ValueError("请先在视频页核对机位与原片。")
+        sources = {f"cam{r.camera:02d}": r.path for r in sheet.recordings if r.camera}
+    else:
+        sources = {p.stem: p for p in files}
+    if set(sources) != {f.stem for f in files}:
+        raise ValueError("原片与工作视频机位不符，请先核对录像。")
+    tracks, original = [], {}
+    for i, file in enumerate(files, 1):
+        source = original[i] = paths.workspace_path(sources[file.stem])
+        pts = _presentation(source)
+        tracks.append(Track(file.stem, pts.tolist(), [], dict(
+            camera=i, key=file.stem, files={"video.mp4": _digest(source)}, timeSource="playback_pts")))
+    return tracks, original
+
+
+def capture_record(project):
+    """Only an exact recording set can inherit capture clocks."""
+    files = list((project / "source/captures").glob("*/session.json"))
+    if not files:
+        return None
+    sheet = read_sheet(project)
+    digests = {r.camera: r.digest for r in sheet.recordings if r.camera is not None}
+    if len(digests) < 2:
+        return None
+    matches = []
+    for file in files:
+        data = _json(file)
+        if data.get("trial_id") != sheet.trial_id or file.parent.name != data.get("capture"):
+            continue
+        registered = {n: data["devices"][d]["files"][0]["sha256"] for d, n in data["cameras"].items()
+                      if data["devices"][d]["state"] == "published"}
+        if digests == registered:
+            matches.append(data)
+    if len(matches) > 1:
+        raise ValueError("有多份拍摄记录与原片相符，请核对机位。")
+    return next(iter(matches), None)
+
+
+def revisions(project, record):
+    if record is None:
+        return []
+    folder = paths.workspace_path(project / "source/alignments" / record["capture"])
+    return sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+
+
+def _clock_axes(tracks, report):
+    from .realtime_alignment import compare, windows
+
+    spans = windows(tracks)
+    if len(spans) != 1:
+        raise ValueError("没有唯一连续的共同录像时段，请先核对中断及时间记录。")
+    if report is not None:
+        roles = {role: [e["frames"] for e in report["events"] if e["role"] == role] for role in ("fit", "held")}
+        fresh = compare(tracks, roles["fit"], roles["held"])
+        if fresh["cameras"] != report["cameras"] or fresh["windows"] != report["windows"]:
+            raise ValueError("对时记录与原片或设备不同，请重新核对。")
+        if not roles["fit"] or not roles["held"]:
+            raise ValueError("请分别填写用于校时和留出核对的事件，再保存对时记录。")
+        axes = [np.array(tracks[0].pts)]
+        for track, result in zip(tracks[1:], fresh["results"]):
+            model = result["models"][0]
+            errors = [c.get("offset_ms") for c in result["checks"]]
+            if any(e is None or abs(e) > max(track.step, tracks[0].step) for e in errors):
+                raise ValueError("留出事件偏差超过一帧或不在共同时间段，请复核原片时间。")
+            # Constant shift: two events alone are insufficient evidence of linear clock drift.
+            axes.append(np.asarray(track.pts) + model["offset_ms"])
+        method = "event_offset"
+    else:
+        if any(t.evidence.get("timeSource") != "sensor_realtime" for t in tracks):
+            raise ValueError("包含电脑收帧时间，请在「原片对时」中核对共同事件并保存。")
+        origin = spans[0]["start_ns"]
+        axes = [np.asarray([(c["host_ns"] - origin) / 1e6 if c else np.nan for c in t.clock]) for t in tracks]
+        method = "mapped_sensor"
+    valid = []
+    for t, axis in zip(tracks, axes):
+        if len(list(t.runs())) != 1:
+            raise ValueError("原片时钟不连续，请先核对原片时间。")
+        # Include the leading/trailing receipt delay when event correction changes the overlap.
+        lo, hi = next(t.runs())
+        valid.append((lo, axis[lo:hi]))
+    return valid, method
+
+
+def sample_grid(axes, fps):
+    """One observation per bin and source. No duplicating a frame to hide a gap."""
+    if not 1 <= fps <= 240 or len(axes) < 2:
+        raise ValueError("分析帧率或机位数量无效。")
+    step = 1000 / fps
+    if any(len(t) < 2 or not np.isfinite(t).all() or np.any(np.diff(t) <= 0) for _, t in axes):
+        raise ValueError("原片时间有缺失或倒序。")
+    start, end = max(t[0] for _, t in axes), min(t[-1] for _, t in axes)
+    # Exact last samples may round down by an ulp after rational PTS conversion.
+    n = math.floor((end - start) / step + 1e-9) + 1
+    if n < 2 or n > 2 * min(len(t) for _, t in axes):
+        raise ValueError("没有足够的共同录像时段，或时间戳跨度异常。")
+    grid = start + np.arange(n) * step
+    indices, deltas = [], []
+    for offset, axis in axes:
+        right = np.searchsorted(axis, grid).clip(1, len(axis) - 1)
+        i = right - (grid - axis[right - 1] <= axis[right] - grid)
+        delta = axis[i] - grid
+        ok = (delta >= -step / 2) & (delta < step / 2)
+        ok[1:] &= ~((np.diff(i) == 0) & ok[:-1])
+        indices.append(np.where(ok, i + offset, -1))
+        deltas.append(np.where(ok, delta, np.nan))
+    valid = np.isfinite(deltas).all(axis=0)
+    if valid.mean() < 0.75:
+        raise ValueError("共同帧覆盖不足四分之三，请检查时钟、机位和录像中断。")
+    skew = np.ptp(np.asarray(deltas)[:, valid], axis=0)
+    return dict(start_ms=float(start), fps=fps, frames=n, complete=int(valid.sum()),
+                spread_p95_ms=float(np.percentile(skew, 95)), spread_max_ms=float(skew.max()),
+                indices=[v.tolist() for v in indices],
+                delta_ms=[[round(float(d), 5) if np.isfinite(d) else None for d in a] for a in deltas])
+
+
+def check_clock_bounds(tracks, data):
+    """Bound pair mismatch with both clock errors. A shared start command proves nothing."""
+    bounds = []
+    for indices in zip(*data["indices"]):
+        intervals = []
+        for t, i in zip(tracks, indices):
+            if i < 0:
+                continue
+            c = t.clock[i]
+            error = c.get("uncertainty_ns")
+            if not isinstance(error, (int, float)) or not 0 <= error <= 20_000_000:
+                raise ValueError("时钟不确定度缺失或过大，请核对共同事件。")
+            intervals.append((c["host_ns"] - error, c["host_ns"] + error))
+        if len(intervals) > 1:
+            worst = max(hi - lo for a, (_, hi) in enumerate(intervals)
+                        for b, (lo, _) in enumerate(intervals) if a != b)
+            if worst > 20_000_000:
+                raise ValueError("计入时钟不确定度后机位时差超过 20 ms，请核对共同事件。")
+            bounds.append(worst / 1e6)
+    data["worst_clock_bound_ms"] = max(bounds)
+
+
+def _transcode(source, dest, track, indices, fps, size, stopped):
+    import av
+
+    timebase = Fraction(1, fps)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(source)) as src, av.open(str(dest), "w") as out:
+        video = out.add_stream("libx264", rate=fps, options={"preset": "veryfast", "crf": "12"})
+        video.width, video.height = size
+        video.pix_fmt = "yuv420p"
+        pos = count = 0
+        for frame in src.decode(video=0):
+            if stopped():
+                raise InterruptedError("已取消对时。")
+            if frame.pts is None or count >= len(track.pts):
+                raise ValueError("解码帧与原片时间记录数量不符。")
+            if count == 0:
+                start = frame.time
+            if abs((frame.time - start) * 1000 - track.pts[count]) > 0.05:
+                raise ValueError("解码时间与原片记录不符，请核对原片。")
+            while pos < len(indices) and indices[pos] in (-1, count):
+                if indices[pos] == -1:
+                    pixels = np.zeros((size[1], size[0], 3), np.uint8)
+                else:
+                    if frame.rotation % 90:
+                        raise ValueError("原片有非直角旋转，无法确认标定画幅。")
+                    pixels = np.rot90(frame.to_ndarray(format="bgr24"), frame.rotation // 90)
+                    if pixels.shape[1::-1] != size:
+                        raise ValueError("原片的方向或画幅与工作视频不一致。")
+                image = av.VideoFrame.from_ndarray(np.ascontiguousarray(pixels), format="bgr24")
+                image.pts, image.time_base = pos, timebase
+                for packet in video.encode(image):
+                    out.mux(packet)
+                pos += 1
+            count += 1
+        if pos != len(indices) or count != len(track.pts):
+            raise ValueError("原片解码不完整，未生成分析副本。")
+        for packet in video.encode():
+            out.mux(packet)
+    with av.open(str(dest)) as encoded:
+        stream = encoded.streams.video[0]
+        if stream.frames != len(indices) or stream.average_rate != fps:
+            raise ValueError("工作视频帧率或帧数异常。")
+
+
+def prepare_trial(w, report_path, log, stopped=lambda: False, *, target_name=None):
+    from .realtime_alignment import load_capture
+    from .analysis_inputs import check_calibration, video_sizes
+    from .lab_projects import copy_calibration, latest_calibration, signature
+    from .config_adapter import load_config, config_text
+
+    root = w.project_dir
+    before = signature(root)
+    record = capture_record(root)
+    if not record and (root / "source/captures").exists():
+        raise ValueError("找不到与本次机位完全一致的原片时间记录，请先核对机位。")
+    report = None
+    if report_path:
+        if report_path not in revisions(root, record):
+            raise ValueError("所选对时记录不属于当前拍摄。")
+        report = _json(report_path)
+        if report.get("trial") != record["trial_id"] or report.get("capture") != record["capture"]:
+            raise ValueError("对时记录来自其他试次。")
+    if record:
+        tracks = load_capture(w, record)
+        axes, method = _clock_axes(tracks, report)
+        original = {r.camera: r.path for r in read_sheet(root).recordings}
+    else:
+        tracks, original = _imported_tracks(root)
+        axes, method = [(0, np.asarray(t.pts)) for t in tracks], "playback"
+    fps = min(round(1000 * (len(t.pts) - 1) / t.pts[-1]) for t in tracks)
+    data = sample_grid(axes, fps)
+    if method == "mapped_sensor":
+        check_clock_bounds(tracks, data)
+    data.update(version=1, method=method, source=w.name, trial=(record or {}).get("trial_id"),
+                capture=(record or {}).get("capture"), alignment=report, tracks=[t.evidence for t in tracks], working={})
+    sizes = video_sizes(videos(root))
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    target = fresh(target_name or f"{w.name}_对时_{stamp}")
+    temp = paths.workspace_path(paths.WORKSPACE_ROOT / ".lab" / "timing")
+    temp.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=temp) as folder:
+        stage = Path(folder) / "trial"
+        for t, ix in zip(tracks, data["indices"]):
+            number = t.evidence["camera"]
+            key = t.evidence.get("key", f"cam{number:02d}")
+            if key not in sizes:
+                raise ValueError("原片与工作视频的机位名称不一致。")
+            log(f"正在对齐机位 {number}，保留原片时间。")
+            dest = stage / "videos" / f"{key}.mp4"
+            src = original[number]
+            _transcode(src, dest, t, ix, fps, sizes[key], stopped)
+            if _digest(src) != t.evidence["files"]["video.mp4"]:
+                raise ValueError("生成期间原片已改变。")
+            data["working"][dest.name] = _digest(dest)
+        cal = latest_calibration(root, for_reuse=True)
+        if cal and not w.status().calibration_pending:
+            from .trial_group import calibration_changed
+            if not calibration_changed(root):
+                check_calibration(root, videos(root))
+                (stage / "calibration").mkdir()
+                copy_calibration(cal, stage)
+        if (root / "Config.toml").exists():
+            cfg = load_config(root / "Config.toml")
+            cfg.setdefault("project", {}).update(frame_rate=fps, frame_range="auto",
+                                                 project_dir=str(target.project_dir))
+            (stage / "Config.toml").write_text(config_text(cfg), encoding="utf-8")
+        (stage / "source").mkdir(exist_ok=True)
+        (stage / MAP).write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        if stopped():
+            raise InterruptedError("已取消对时。")
+        if before != signature(root) or (record and capture_record(root) != record):
+            raise ValueError("对时期间项目资料已更改，请重新核对。")
+        _publish_project(stage, target.project_dir)
+    if method == "playback":
+        log("已统一各路帧率，请继续按动作同步。")
+    else:
+        log(f"共同画面 {data['complete']} / {data['frames']} 帧，帧间时差 P95 为 {data['spread_p95_ms']:.1f} ms。")
+    return target
+
+
+def verify_timeline(project):
+    path = project / MAP
+    if not path.exists():
+        return None
+    record = _json(path)
+    if not record.get("working") or record["working"] != {v.name: _digest(v) for v in videos(project)}:
+        raise ValueError("对时副本的录像已改变，请从原试次重新对时。")
+    return record

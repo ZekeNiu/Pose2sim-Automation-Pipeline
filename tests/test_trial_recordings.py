@@ -225,6 +225,9 @@ def test_analysis_preflight_requires_intact_recorded_inputs(trial, pair):
     def plan():
         return _plan(trial, False, False, True, False, None, ())
 
+    with pytest.raises(ValueError, match="校准"):
+        plan()
+    (trial.project_dir / "calibration/camera.toml").write_text("[metadata]\n")
     assert plan().detects
     movie = lab_projects.videos(trial.project_dir)[0]
     stat = movie.stat()

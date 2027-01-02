@@ -36,7 +36,7 @@ def clean(value):
 class MotionJournal:
     """Single writer; surface slow/failing storage instead of blocking the UI or recorder."""
 
-    def __init__(self, w, capture, sources, calibration, options, raw, *, revision=None):
+    def __init__(self, w, capture, sources, calibration, options, raw, *, revision=None, issues=None):
         self.root = paths.workspace_path(w.project_dir / "source/realtime" / capture)
         self.root.mkdir(parents=True, exist_ok=False)
         self.origin = time.perf_counter()
@@ -48,6 +48,7 @@ class MotionJournal:
                 capture=capture,
                 sources=sources,
                 calibration=calibration,
+                issues=issues or {},
                 options=options,
                 raw=raw,
                 started=datetime.now().astimezone().isoformat(),

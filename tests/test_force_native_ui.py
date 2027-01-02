@@ -231,6 +231,8 @@ def workflow(ui, tmp_path, monkeypatch):
     monkeypatch.setattr(lab_results, "WEIGHTS_PATH", tmp_path / "missing-model")
     w = workspace.ProjectWorkspace("可选受力")
     w.create()
+    # Exercise force scheduling after the calibration gate. No pipeline is run here.
+    (w.project_dir / "calibration/calib.toml").write_text("[metadata]\n", encoding="utf-8")
     (w.project_dir / "Config.toml").write_text("[project]\n", encoding="utf-8")
     for camera in ("cam01.mp4", "cam02.mp4"):
         (w.project_dir / "videos" / camera).touch()

@@ -47,6 +47,30 @@ class PipelineSettings:
     filter_cutoff_hz: float = 6.0
     large_hip_knee_angles: float = 90.0
     trimmed_extrema_percent: float = 50.0
+    # Frequencies are in Hz. Gap and detector intervals count analysis frames.
+    detection_interval: int | None = None
+    pose_confidence: float = 0.5
+    sync_confidence: float = 0.4
+    sync_cutoff_hz: float = 6.0
+    sync_keypoints: str | list[str] = "all"
+    association_confidence: float = 0.3
+    association_reprojection_px: float = 20.0
+    triangulation_confidence: float = 0.3
+    triangulation_reprojection_px: float = 15.0
+    min_cameras: int = 2
+    undistort_points: bool = False
+    handle_lr_swap: bool = False
+    interpolation: str = "linear"
+    max_gap_frames: int = 20
+    fill_large_gaps: str = "last_value"
+    filter_enabled: bool = True
+    reject_outliers: bool = True
+    filter_type: str = "butterworth"
+    filter_order: int = 4
+    acceleration_cutoff_hz: float = 6.0
+    filter_ik: bool = False
+    ik_filter_type: str = "acc_minimizing"
+    legacy_trim_ratio: bool = False
 
     def frame_range_value(self) -> str | list[int]:
         if self.frame_start is None or self.frame_end is None:

@@ -411,6 +411,8 @@ class ReviewDialog(QDialog):
         self.skeleton.message = "该时刻没有可用的三维骨架"
         self.panel = self.skeleton.panel()
         self.metrics = MetricPanel()
+        self.metrics.bind_picture(self.picture, "review")
+        self.metrics.select.clicked.connect(self.pause)
         self.metrics.graph.installEventFilter(self)
         self.slider = QSlider(Qt.Horizontal)
         self.play = btn("播放", self.toggle, primary=True)
@@ -647,10 +649,9 @@ class ReviewDialog(QDialog):
             self._chart(index, result, ref)
             self.index, self.item = index, item
             self._redraw()
-            self.skeleton.points = result.get("points3d", {})
+            self.skeleton.set_result(result)
             if result.get("quality", {}).get("segment_changed") or not self.skeleton.points:
                 self.skeleton.center = None
-            self.skeleton.hint.setText("单机三维估计" if result.get("space") == "mono" else "三维骨架")
             self.skeleton.update()
             self.mark.setText(f"{t:.3f} s")
             self.mark.setToolTip(f"第 {index + 1} 帧\n{source_text(result, ref)}\n{result.get('backend', '')}")

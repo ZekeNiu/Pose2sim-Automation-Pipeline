@@ -100,6 +100,8 @@ def test_legacy_interruption_preserves_results(project, monkeypatch, action, clo
             return self.interrupt(folder, "all")
 
         def run_steps(self, folder, steps, skip, log):
+            if action in ("run_pipeline", "run_existing_config"):
+                assert "calibration" not in steps and "poseEstimation" in steps
             return self.interrupt(folder, "steps")
 
         def generate_reports(self, folder, log):
@@ -107,7 +109,8 @@ def test_legacy_interruption_preserves_results(project, monkeypatch, action, clo
 
     monkeypatch.setattr(app, "PipelineRunner", Interrupted)
     getattr(host, action)()
-    expected = {"run_missing_steps": "steps", "generate_reports": "reports"}.get(action, "all")
+    # A saved calibration now schedules the same run without recalculating it.
+    expected = "reports" if action == "generate_reports" else "steps"
     assert calls == [expected]
     assert before == snapshot()
     assert not host.results and not host.analysis_running

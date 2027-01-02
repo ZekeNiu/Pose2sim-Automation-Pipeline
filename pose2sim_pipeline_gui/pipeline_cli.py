@@ -4,9 +4,11 @@ import argparse
 import os
 import sys
 import traceback
+from contextlib import nullcontext
 from pathlib import Path
 
 from .calibration_compat import upgrade_image_labels
+from .analysis_evidence import EffectiveSettings, run_trial_stage
 from .config_builder import adapt_official_fields
 from .environment import (
     pose2sim_intrinsics_video_extraction_bug_present,
@@ -17,6 +19,7 @@ from .kineo_compat import rectified_reprojection
 from .paths import WORKSPACE_ROOT, output_dir
 from .project_state import calibration_import_pending
 from .report import generate_reports_for_project
+from .sync_selection import manual_selection
 
 
 CALIBRATION_VIDEO_EXTENSIONS = {"mp4", "mov", "avi", "mkv", "wmv", "m4v", "webm"}
@@ -77,11 +80,21 @@ def normalize_config_dicts_for_runtime(config_dicts: list[dict], project_dir: Pa
     uses_percent_trimmed_extrema = pose2sim_uses_percent_trimmed_extrema()
     for config in config_dicts:
         adapt_official_fields(config)
+        config.setdefault("synchronization", {}).setdefault("synchronization_gui", False)
+        if os.environ.get("MOTIONLAB_SYNC_UI") == "1":
+            # Imported demos often request several blocking native windows.
+            # Only override interactive display for this isolated desktop run.
+            config.setdefault("pose", {}).update(display_detection=False, run_pose_editor=False)
+            config["synchronization"]["display_sync_plots"] = False
+            config.setdefault("filtering", {})["display_figures"] = False
         if uses_percent_trimmed_extrema:
             kinematics = config.get("kinematics", {})
             value = kinematics.get("trimmed_extrema_percent")
-            if isinstance(value, (int, float)) and 0 < value <= 1:
+            unit = kinematics.get("motionlab_trim_unit")
+            if isinstance(value, (int, float)) and (unit == "ratio" or (not unit and 0 < value <= 1)):
                 kinematics["trimmed_extrema_percent"] = float(value) * 100
+                kinematics["motionlab_trim_unit"] = "percent"
+                print(f"旧版体段剔除比例 {value:g} 按 {value * 100:g}% 使用，请核对设置。", flush=True)
 
         if intrinsics_image_extension:
             intrinsics = config.get("calibration", {}).get("calculate", {}).get("intrinsics", {})
@@ -126,7 +139,7 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
                 pose.update(backend="onnxruntime", device="cuda")
                 if pose.get("parallel_workers_pose") == "auto":
                     pose["parallel_workers_pose"] = 1
-    marker_aug_failed = False
+    records = [EffectiveSettings(c, skip_synchronization) for c in pipeline.config_dicts]
     stage_methods = {
         "calibration": pipeline.calibration,
         "poseEstimation": pipeline.poseEstimation,
@@ -140,7 +153,7 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
     synchronized = associated = False
     for step in steps:
         if step == "synchronization" and skip_synchronization:
-            print("跳过多机位同步：用户选择视频已硬同步。", flush=True)
+            print("使用已对齐的时间轴，跳过动作同步。", flush=True)
             continue
         print(f"\n==== 开始：{STEP_LABELS.get(step, step)} ====", flush=True)
         if step == "calibration":
@@ -151,20 +164,15 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
             if not should_run_marker_augmentation(pipeline.config_dicts):
                 print("跳过标记点增强：当前 Config 已关闭 use_augmentation。", flush=True)
                 continue
-            try:
-                pipeline.markerAugmentation()
-            except Exception as exc:
-                marker_aug_failed = True
-                for config in pipeline.config_dicts:
-                    config.setdefault("kinematics", {})["use_augmentation"] = False
-                print(f"标记点增强失败，已切换为不使用增强继续运行: {exc}", flush=True)
+            run_trial_stage(pipeline, records, step)
         elif step == "kinematics":
             if any(c.get("kinematics", {}).get("make_bvh") for c in pipeline.config_dicts):
                 print("已按原配置启用 BVH 导出。Pose2Sim 0.10.51 与 OpenSim 4.5.2 组合下动画可能静止，请核对。", flush=True)
-            if marker_aug_failed:
-                for config in pipeline.config_dicts:
-                    config.setdefault("kinematics", {})["use_augmentation"] = False
-            stage_methods["kinematics"]()
+            run_trial_stage(pipeline, records, step)
+            from .analysis_quality import audit_trial
+
+            for record in records:
+                audit_trial(record.root)
         else:
             if step not in stage_methods:
                 raise ValueError(f"未知运行阶段: {step}")
@@ -179,7 +187,8 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
                         check_sync_gaps(trial, frame_range=frame_range)
                     else:
                         validate_association(trial, sync_required=synchronized, frame_range=frame_range)
-            with rectified_reprojection(step, pipeline.config_dicts):
+            sync = manual_selection(pipeline.config_dicts) if step == "synchronization" else nullcontext()
+            with sync, rectified_reprojection(step, pipeline.config_dicts):
                 stage_methods[step]()
             if step == "synchronization":
                 synchronized = True

@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import math
+from datetime import datetime
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QModelIndex,
+    QObject,
+    QPointF,
+    QRectF,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,11 +35,25 @@ from PySide6.QtWidgets import (
 
 from . import paths
 from .analysis_run import run_analysis
+from .inline_panel import present_inline
 from .lab_projects import fresh, videos
-from .lab_ui import Task, box, btn, check, col, combo, confirm, help_btn, label, line, note, text_input
+from .lab_ui import (
+    Task,
+    box,
+    btn,
+    check,
+    col,
+    combo,
+    confirm,
+    help_btn,
+    label,
+    line,
+    note,
+    scroll,
+    text_input,
+)
 from .pose_editor import ALIGNED, EMPTY, PENDING, Review, Session, has_poses
 from .runner import PipelineRunner
-
 
 WORDS = {
     "Nose": "鼻尖",
@@ -325,7 +349,7 @@ class Editor(QDialog):
         self.cache = {}
         self.setWindowTitle("关键点校对 · " + session.trial.name)
         self.resize(1210, 810)
-        self.setMinimumSize(920, 640)
+        self.setMinimumSize(730, 420)
         self.view = FrameView()
         self.view.links = session.lines
         self.view.selected.connect(self.select_kp)
@@ -412,9 +436,10 @@ class Editor(QDialog):
             self.use_calib,
             box(label("置信度", "muted"), (self.confidence, 1), label("偏差", "muted"), (self.percent, 1)),
             box(btn("恢复默认", self.defaults, kind="flat"), None, self.scan_btn),
-            gap=10,
-            margins=(14, 1, 0, 1),
+            gap=8,
+            margins=(12, 1, 0, 1),
         )
+        side = scroll(side)
         side.setMinimumWidth(300)
         main = col(
             (box(self.mini_panel, (self.view, 1), gap=6), 1),
@@ -440,7 +465,7 @@ class Editor(QDialog):
         caption = "已匹配人物" if session.layer == ALIGNED else "原始全帧"
         self.content = col(
             box(
-                label("关键点校对", "title"),
+                label("关键点校对", "heading"),
                 help_btn(self, "关键点校对", _help),
                 label(caption, "muted"),
                 None,
@@ -457,14 +482,14 @@ class Editor(QDialog):
                 self.undo_btn, self.redo_btn, self.restore_btn, (self.status, 1),
                 self.dismiss, self.update_btn, self.save_btn, self.rebuild_btn, gap=8,
             ),
-            gap=16,
+            gap=9,
         )
         self.progress = label("", "status")
         self.abort = btn("取消", self.cancel_task)
         self.progress_box = box((self.progress, 1), self.abort)
         self.progress_box.hide()
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setContentsMargins(8, 6, 8, 6)
         layout.addWidget(self.content, 1)
         layout.addWidget(self.progress_box)
         for button in self.findChildren(QPushButton):
@@ -613,7 +638,7 @@ class Editor(QDialog):
         elif self.session.layer == ALIGNED and not self.view.editable:
             text = "该帧人物未匹配，可切换至原始全帧补点。"
         else:
-            text = "单击选中，拖动修改。补点请用右侧按钮。"
+            text = ""
         self.status.setText(text)
 
     def history(self, redo):
@@ -871,20 +896,44 @@ class Editor(QDialog):
             super().closeEvent(event)
 
 
+class _EditorGuard(QObject):
+    """Use the desktop's task guard for the lifetime of the editing transaction."""
+
+    def __init__(self, host, form):
+        super().__init__(form)
+        self.host, self.form = host, form
+        host.set_busy(True)
+        host.point_editor = form
+        host.installEventFilter(self)
+        present_inline(host.pages, form)
+        form.finished.connect(self.finish)
+
+    def finish(self, *_):
+        self.host.removeEventFilter(self)
+        self.host.point_editor = None
+        self.host.set_busy(False)
+
+    def eventFilter(self, watched, event):
+        if watched is self.host and event.type() == QEvent.Close and not self.form.close():
+            event.ignore()
+            return True
+        return False
+
+
 def choose_source(host, trial, reason=""):
-    dlg = QMessageBox(
-        QMessageBox.Question,
-        "准备关键点",
-        (reason + "\n\n" if reason else "") + "可在独立副本中识别全部帧，或从空白开始逐点标注。",
-        parent=host,
-    )
-    dlg.setTextFormat(Qt.PlainText)
-    detect = dlg.addButton("识别全部帧", QMessageBox.AcceptRole)
-    blank = dlg.addButton("空白标注", QMessageBox.ActionRole)
-    dlg.addButton("取消", QMessageBox.RejectRole)
-    dlg.setDefaultButton(detect)
-    dlg.exec()
-    return {detect: "detect", blank: "blank"}.get(dlg.clickedButton())
+    form = QDialog(host)
+    body = QVBoxLayout(form)
+    body.addStretch()
+    body.addWidget(label("准备关键点", "heading"))
+    body.addWidget(note(reason or "当前试次尚未识别关键点。"))
+    body.addWidget(note("在独立副本中识别全部帧，或从空白开始逐点标注。"))
+    body.addWidget(box(btn("返回", form.reject), None,
+                       btn("空白标注", lambda: form.done(2)),
+                       btn("识别全部帧", form.accept, primary=True)))
+    body.addStretch()
+    form.guard = _EditorGuard(host, form)
+    form.finished.connect(lambda result: open_editor(host, "detect" if result == 1 else "blank")
+                          if result in (1, 2) and host.trial == trial else None)
 
 
 def open_editor(host, mode=None):
@@ -898,7 +947,10 @@ def open_editor(host, mode=None):
         host.alert("请先导入录像并选择试次。")
         return
     if mode is None:
-        mode = "best" if has_poses(trial) else choose_source(host, trial)
+        if not has_poses(trial):
+            choose_source(host, trial)
+            return
+        mode = "best"
     if not mode:
         return
     settings = None
@@ -934,20 +986,18 @@ def open_editor(host, mode=None):
             host.message("已取消关键点检查。")
             return
         if isinstance(result, str):
-            new_mode = choose_source(host, trial, result)
-            if new_mode:
-                open_editor(host, new_mode)
+            choose_source(host, trial, result)
             return
         session, review = result
         if session.recovery_note:
             _warn(host, session.recovery_note)
         host.message("关键点检查完成。")
         dialog = Editor(host, session, review)
-        try:
-            dialog.exec()
-        finally:
-            dialog.release()
-            dialog.deleteLater()
+        dialog.guard = _EditorGuard(host, dialog)
+        dialog.finished.connect(lambda *_: finished(dialog))
+
+    def finished(dialog):
+        dialog.release()
         if dialog.pending_mode:
             open_editor(host, dialog.pending_mode)
         elif dialog.revision is not None:

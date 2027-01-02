@@ -8,6 +8,7 @@ from typing import Any
 import toml
 
 from .environment import pose2sim_uses_percent_trimmed_extrema, uses_modern_calibration
+from .analysis_options import PRESETS, SCIENCE_FIELDS
 from .models import PipelineSettings
 
 
@@ -98,18 +99,13 @@ def parse_scene_points(text: str) -> list[list[float]]:
 
 
 def _pose_speed_values(settings: PipelineSettings) -> tuple[str, int]:
-    if settings.speed_preset == "fast":
-        return "lightweight", 8
-    if settings.speed_preset == "accurate":
-        return "performance", 2
-    return settings.pose_mode, 4
+    mode, interval = PRESETS.get(settings.speed_preset, (settings.pose_mode, 4))
+    return mode, interval if settings.detection_interval is None else settings.detection_interval
 
 
 def trimmed_extrema_config_value(value: float) -> float:
-    numeric = float(value)
-    if pose2sim_uses_percent_trimmed_extrema():
-        return numeric * 100 if 0 < numeric <= 1 else numeric
-    return numeric / 100 if numeric > 1 else numeric
+    # The editor always uses percentage points, including 0.5% and 1%.
+    return float(value) if pose2sim_uses_percent_trimmed_extrema() else float(value) / 100
 
 
 def adapt_official_fields(config: dict) -> None:
@@ -168,21 +164,16 @@ def build_config_dict(project_dir: Path, settings: PipelineSettings) -> dict[str
             "overwrite_pose": False,
             "save_video": "to_video" if settings.save_overlay_video else "none",
             "output_format": "openpose",
-            "average_likelihood_threshold_pose": 0.5,
+            "average_likelihood_threshold_pose": settings.pose_confidence,
             "tracking_mode": settings.tracking_mode,
             "max_distance_px": 100,
-            "handle_LR_swap": False,
-            "undistort_points": False,
         },
         "synchronization": {
             "synchronization_gui": bool(settings.manual_sync_selection),
             "display_sync_plots": False,
             "save_sync_plots": True,
-            "keypoints_to_consider": "all",
             "approx_time_maxspeed": sync_value,
             "time_range_around_maxspeed": float(settings.sync_search_range_seconds),
-            "likelihood_threshold_synchronization": 0.4,
-            "filter_cutoff": 6,
             "filter_order": 4,
         },
         "calibration": {
@@ -229,8 +220,6 @@ def build_config_dict(project_dir: Path, settings: PipelineSettings) -> dict[str
         "personAssociation": {
             "likelihood_threshold_association": 0.3,
             "single_person": {
-                "likelihood_threshold_association": 0.3,
-                "reproj_error_threshold_association": 20,
                 "tracked_keypoint": settings.tracked_keypoint,
             },
             "multi_person": {
@@ -239,31 +228,21 @@ def build_config_dict(project_dir: Path, settings: PipelineSettings) -> dict[str
             },
         },
         "triangulation": {
-            "reproj_error_threshold_triangulation": 15,
-            "likelihood_threshold_triangulation": 0.3,
-            "min_cameras_for_triangulation": 2,
             "max_distance_m": 1.0,
             "max_unseen_frames": 100,
-            "interp_if_gap_smaller_than": 20,
-            "interpolation": "linear",
             "remove_incomplete_frames": False,
             "sections_to_keep": "all",
             "min_chunk_size": 10,
-            "fill_large_gaps_with": "last_value",
             "show_interp_indices": True,
             "make_c3d": True,
         },
         "filtering": {
-            "reject_outliers": True,
-            "filter": True,
             "filter_ik": False,
-            "type": "butterworth",
             "display_figures": False,
             "save_filt_plots": True,
             "make_c3d": True,
             "butterworth": {
                 "cut_off_frequency": float(settings.filter_cutoff_hz),
-                "order": 4,
             },
         },
         "markerAugmentation": {
@@ -273,8 +252,6 @@ def build_config_dict(project_dir: Path, settings: PipelineSettings) -> dict[str
         "kinematics": {
             "use_augmentation": bool(settings.marker_augmentation),
             "use_simple_model": bool(settings.use_simple_model),
-            "filter_ik": False,
-            "ik_filter_type": "acc_minimizing",
             "parallel_workers_kinematics": "auto",
             "right_left_symmetry": bool(settings.right_left_symmetry),
             "default_height": float(settings.default_height_m),
@@ -282,11 +259,17 @@ def build_config_dict(project_dir: Path, settings: PipelineSettings) -> dict[str
             "remove_individual_ik_setup": True,
             "large_hip_knee_angles": float(settings.large_hip_knee_angles),
             "trimmed_extrema_percent": trimmed_extrema_config_value(settings.trimmed_extrema_percent),
+            "motionlab_trim_unit": "percent" if pose2sim_uses_percent_trimmed_extrema() else "ratio",
         },
         "logging": {
             "use_custom_logging": False,
         },
     }
+    for key, path in SCIENCE_FIELDS.items():
+        section = config
+        for part in path[:-1]:
+            section = section.setdefault(part, {})
+        section[path[-1]] = getattr(settings, key)
     adapt_official_fields(config)
     if uses_modern_calibration():
         calculate = config["calibration"]["calculate"]

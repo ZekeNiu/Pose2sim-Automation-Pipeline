@@ -620,7 +620,7 @@ class ReadinessPage(QScrollArea):
         passed = sum(step.ready for step in result.steps)
         missing = len(result.steps) - passed
         self.total.setText(f"{passed} / {len(result.steps)} 项已就绪")
-        self.summary.setText(f"基础分析还需准备 {missing} 项" if missing else "基础分析已就绪")
+        self.summary.setText(f"分析环境还需准备 {missing} 项" if missing else "分析环境已就绪")
         self.prepare.setVisible(result.download)
         for step in result.steps:
             state = "ok" if step.ready else "fix" if step.abnormal else "missing"

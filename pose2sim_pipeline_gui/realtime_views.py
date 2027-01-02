@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .inline_panel import present_inline
 from .lab_canvas import LINKS, StickView, curve_style, pen
 from .lab_ui import box, btn, check, col, combo, label
 from .realtime_picker import MetricPicker, MetricTrace, availability, joint_filter
@@ -468,10 +469,187 @@ class Picture(QWidget):
 class Skeleton(StickView):
     def __init__(self):
         super().__init__()
+        from .realtime_rig import DisplayRig
+        self.rig = DisplayRig()
+        self.mode = "bones"
+        self.pose = self.surface = self._loading = None
+        self._failed = False
+        self._bones = None
+        self._line_basis = None
+        self.follow_hip = False  # DisplayRig already follows the pelvis in the viewing plane.
+        self._ready = QTimer(self)
+        self._ready.setInterval(60)
+        self._ready.timeout.connect(self._check_assets)
+        self._graphics_ready = QTimer(self)
+        self._graphics_ready.setSingleShot(True)
+        self._graphics_ready.timeout.connect(self._check_context)
+        self.missing_note = label("", "muted")
+        self.missing_note.setParent(self)
+        self.missing_note.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.missing_note.setStyleSheet("color:white; background:rgba(37,45,49,188); padding:3px 6px")
+        self.missing_note.hide()
         self.pan = QPointF()
         self.origin = None
         self.show_ground = False
         self.axes = True
+
+    @property
+    def points(self):
+        return self._points
+
+    @points.setter
+    def points(self, points):
+        self._points = points
+        if hasattr(self, "rig"):
+            self.set_result({"points3d": points, "space": "3d"})
+
+    def set_result(self, result):
+        self._points = result.get("points3d", {})
+        if self._points:
+            try:
+                self.pose = self.rig.solve(result)
+                # A damaged historical sample must also be safe for the line fallback.
+                self._points = {key: tuple(v) for key, v in self.rig.observed.items()}
+            except (ValueError, ArithmeticError, AttributeError, TypeError, IndexError):
+                self.pose = None
+                self._points = {}
+                self.rig.reset()
+        else:
+            self.pose = None
+            self.rig.reset()
+        self._sync()
+
+    def _load(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from .realtime_surfaces import bones
+        worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Display surface")
+        self._loading = worker.submit(bones)
+        worker.shutdown(wait=False)
+        self._ready.start()
+
+    def _check_assets(self):
+        if not self._loading.done():
+            return
+        self._ready.stop()
+        try:
+            self._bones = self._loading.result()
+        except Exception:
+            self._failed = True
+        self._sync()
+
+    def _unavailable(self):
+        self._failed = True
+        self._sync()
+
+    def _sync(self):
+        msg = ""
+        active = self.mode != "lines" and self.pose is not None
+        if active and self._loading is None and not self._failed:
+            if QApplication.platformName() == "windows":
+                self._load()
+            else:
+                self._failed = True
+        if active and self._failed:
+            msg, active = "模型不可用，已显示线段", False
+        elif active and self._bones is None:
+            msg, active = "正在加载模型…", False
+        elif self.points and self.mode != "lines" and not self.pose:
+            msg = "躯干观测不足，已显示线段"
+        if active and self.surface is None:
+            try:
+                from .realtime_surface_view import SurfaceView
+                self.surface = SurfaceView(self)
+                self.surface.setGeometry(self.rect())
+                self.surface.failed.connect(self._unavailable)
+            except (ImportError, RuntimeError, OSError):
+                self._unavailable()
+                return
+        if self.surface is not None:
+            self.surface.pose = self.pose
+            self.surface.parts = self._bones
+            self.surface.setVisible(active)
+            if active:
+                if not self.surface.isValid() and not self._graphics_ready.isActive():
+                    self._graphics_ready.start(700)
+                self.hits.clear()
+        if active and self.pose.missing:
+            text = "足尖缺测" if set(self.pose.missing) == {"足尖"} else "部分部位缺测"
+            if self.missing_note.text() != text or self.missing_note.isHidden():
+                self.missing_note.setText(text)
+                self.missing_note.adjustSize()
+                self._place_note()
+                self.missing_note.show()
+                self.missing_note.raise_()
+        else:
+            self.missing_note.hide()
+        if hasattr(self, "model_note"):
+            source = ""
+            if self.pose:
+                source = "单目估计，位置相对双髋。" if self.pose.space == "mono" else "多机三维。"
+            note = source + "骨骼仅示意姿态。切换显示不改变原始观测和读数。"
+            if self.pose and "足尖" in self.pose.missing:
+                note += "足尖缺测，足向由脚跟与脚踝粗略估计。"
+            self.style_picker.setToolTip(note)
+            self.setToolTip(note if self.points else "")
+            self.model_note.setText(msg)
+            self.model_note.setVisible(bool(msg))
+        self.update()
+
+    def _check_context(self):
+        if self.surface is not None and self.surface.isVisible() and not self.surface.isValid():
+            self._unavailable()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.surface is not None and not self.surface.isHidden():
+            self._graphics_ready.start(700)
+
+    def set_mode(self, key):
+        if key not in {"lines","bones"}:
+            raise ValueError("未知三维显示方式")
+        self.mode = key
+        if hasattr(self, "style_picker") and self.style_picker.currentData() != key:
+            self.style_picker.setCurrentIndex(self.style_picker.findData(key))
+            return
+        self._sync()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.surface is not None:
+            self.surface.setGeometry(self.rect())
+        self._place_note()
+
+    def _place_note(self):
+        self.missing_note.move(self.width()-self.missing_note.width()-6, self.height()-self.missing_note.height()-6)
+
+    def rotation(self):
+        camera = super().rotation()
+        return camera if self._line_basis is None else camera @ self._line_basis
+
+    def paintEvent(self, event):
+        if self.surface is not None and not self.surface.isHidden():
+            return
+        # Present the same orientation when the field vertical has not been established.
+        ground, axes = self.show_ground, self.axes
+        try:
+            if self.pose is None or not self.pose.floor:
+                self.show_ground = self.axes = False
+            if self.pose is None:
+                self.center = None
+                return super().paintEvent(event)
+            self._line_basis = self.pose.view
+            self.center = self.pose.center + self.pose.view[1]*.05*self.pose.size
+            self.height_m = 2.1*self.pose.size
+            super().paintEvent(event)
+        finally:
+            self._line_basis = None
+            self.show_ground, self.axes = ground, axes
+
+    def update(self, *args):
+        super().update(*args)
+        surface = getattr(self, "surface", None)
+        if surface is not None and not surface.isHidden():
+            surface.update()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.RightButton:
@@ -511,9 +689,14 @@ class Skeleton(StickView):
             action.toggled.connect(lambda value, k=key: (setattr(self, k, value), self.update()))
         button = btn("视角", None, kind="flat")
         button.setMenu(menu)
-        self.hint = label("空间视图", "heading")
-        self.hint.setStyleSheet("font-size:14px")
-        return col(box(self.hint, None, button, gap=1), (self, 1), gap=1)
+        self.style_picker = combo([("骨骼", "bones"), ("线段", "lines")])
+        self.style_picker.setMinimumContentsLength(3)
+        self.style_picker.setFixedWidth(85)
+        self.style_picker.setToolTip("骨骼仅示意姿态。切换显示不改变原始观测和读数。")
+        self.style_picker.currentIndexChanged.connect(lambda _: self.set_mode(self.style_picker.currentData()))
+        self.model_note = label("", "muted")
+        self.model_note.hide()
+        return col(box(self.style_picker, None, button, gap=2), (self, 1), self.model_note, gap=3)
 
 
 def _formatted(value, unit, digits):
@@ -537,6 +720,7 @@ class MetricPanel(QWidget):
         self.reference, self.space = "", ""
         self.primary = {}
         self.prefs = self.picker = None
+        self._review_picture = None
         self.targeting = self._live = self._active = False
         self._visible = None
         self._layout_signature = None
@@ -653,6 +837,8 @@ class MetricPanel(QWidget):
     def bind_picture(self, image, key):
         image.panel, image.camera = self, key
         self.overlayChanged.connect(image.update)
+        if not self._live:
+            self._review_picture = image
 
     def set_overlays(self, enabled, visible=None):
         visible = frozenset(visible) if visible is not None else None
@@ -761,11 +947,16 @@ class MetricPanel(QWidget):
         if self.targeting:
             self._target(False)
         if self.picker is None:
-            self.picker = MetricPicker(self, self.definitions, self.keys, live=self._live)
+            view = self._review_picture
+            self.picker = MetricPicker(self, self.definitions, self.keys, live=self._live or view is not None)
+            if view is not None:
+                enabled = view.isVisible() and bool(view.points)
+                self.picker.pick_button.setEnabled(enabled)
+                if not enabled:
+                    self.picker.pick_button.setToolTip("显示有关键点的骨架画面后可点选关节")
             self.picker.pickJoint.connect(self._start_pick)
             self.picker.finished.connect(self._finish_pick)
-        self.picker.show()
-        self.picker.raise_()
+        present_inline(self.parentWidget() or self, self.picker)
         self.picker.search.setFocus()
 
     def _finish_pick(self, result):
@@ -784,6 +975,7 @@ class MetricPanel(QWidget):
         self.overlayChanged.emit()
 
     def _start_pick(self):
+        self.picker._inline_surface.hide()
         self.picker.hide()
         self._target(True)
 
