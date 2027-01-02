@@ -132,7 +132,7 @@ def _label(key):
     return ("左侧" if key.startswith("L") else "右侧") + a.get(region, region)
 
 
-def diagnostics(trial):
+def diagnostics(trial, *, include_fit=True):
     folder = trial / "kinematics"
     file = folder / "motionlab_quality.json"
     if not file.exists():
@@ -173,7 +173,7 @@ def diagnostics(trial):
                "按滤波前轨迹的第 95 与第 5 百分位之差除以中位数。波动大时复核遮挡与标定。")
     if any(m["missing"] for m in report["motion"].values()):
         yield ("逆运动学", "关节角度", "有缺失值", 2, "检查无效时段，避免解释跨缺口的峰值。")
-    if not any(m["fit_cm"] for m in report["motion"].values()):
+    if include_fit and not any(m["fit_cm"] for m in report["motion"].values()):
         yield ("逆运动学", "标记拟合", "缺少唯一匹配记录", 2, "核对模型对应关系、标记误差文件和时间轴。")
     settings = folder / "motionlab_analysis.json"
     if settings.exists():

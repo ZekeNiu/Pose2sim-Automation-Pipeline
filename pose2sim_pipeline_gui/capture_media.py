@@ -5,6 +5,7 @@ from array import array
 from bisect import bisect_left, bisect_right
 from fractions import Fraction
 import json
+import math
 import os
 from pathlib import Path
 from statistics import median
@@ -113,6 +114,16 @@ def inspect_clip(video: Path, timeline: Path, *, source=None, annotation=None) -
     return report
 
 
+def valid_clock(clock, host):
+    if not isinstance(clock, dict) or type(host) is not int:
+        return False
+    anchor = clock.get("anchor_ns", host)
+    rate = clock.get("drift_ppm")
+    return (type(anchor) is int and type(clock.get("offset")) is int
+            and type(clock.get("uncertainty")) is int and clock["uncertainty"] >= 0
+            and (rate is None or (type(rate) in (int, float) and math.isfinite(rate) and abs(rate) <= 1000)))
+
+
 class ClockHistory:
     """Map samples only within observed clock segments. Never bridge a lost connection."""
     def __init__(self, events):
@@ -125,7 +136,7 @@ class ClockHistory:
             window = self.bounds.setdefault(segment, [stamp, stamp])
             window[0], window[1] = min(stamp, window[0]), max(stamp, window[1])
             clock = event.get("clock")
-            if not clock or any(type(clock.get(k)) is not int for k in ("offset", "uncertainty")):
+            if not valid_clock(clock, stamp):
                 continue
             anchor = clock.get("anchor_ns", stamp)
             self.anchors.append((anchor+clock["offset"], anchor, segment, clock))
@@ -136,16 +147,44 @@ class ClockHistory:
         lo = bisect_left(self.times, sensor_ns - 5_000_000_000)
         hi = bisect_right(self.times, sensor_ns + 5_000_000_000)
         best = {}
+        bracket = {}
         for tick, host, segment, clock in self.anchors[lo:hi]:
             delta = sensor_ns - tick
             rate = 1 + (clock.get("drift_ppm") or 0) * 1e-6
             estimate = host + round(delta / rate)
             start, end = self.bounds[segment]
+            if clock.get("mapping_version") == 2:
+                pair = bracket.setdefault(segment, [None, None])
+                if delta >= 0:
+                    pair[0] = (tick, host, clock)
+                elif pair[1] is None:
+                    pair[1] = (tick, host, clock)
             if start <= estimate <= end and (segment not in best or abs(delta) < best[segment][0]):
                 best[segment] = (abs(delta), dict(host_ns=estimate, segment=segment,
                                                   uncertainty_ns=clock["uncertainty"],
                                                   drift_ppm=clock.get("drift_ppm")))
-        return next(iter(best.values()))[1] if len(best) == 1 else {}
+        if len(best) != 1:
+            return {}
+        segment, (_, selected) = next(iter(best.items()))
+        left, right = bracket.get(segment, (None, None))
+        if not (left and right):
+            return selected
+        t0, h0, c0 = left
+        t1, h1, c1 = right
+        # Only interpolate between nearby, compatible anchors. Older files
+        # retain the original nearest-anchor mapping and saved revisions.
+        span = h1-h0
+        if not 0 < span <= 5_000_000_000:
+            return {}
+        if abs((t1-t0)-span) > c0["uncertainty"] + c1["uncertainty"] + span*.001:
+            return {}
+        alpha = (sensor_ns-t0)/(t1-t0)
+        estimate = h0 + round(alpha*span)
+        if not self.bounds[segment][0] <= estimate <= self.bounds[segment][1]:
+            return {}
+        # The local anchor slope can be dominated by network jitter. Never
+        # advertise better uncertainty than either bracketing clock.
+        return dict(selected, host_ns=estimate, uncertainty_ns=max(c0["uncertainty"], c1["uncertainty"]))
 
 
 def check_phone(folder: Path, capture: str, device: str, *, events=()) -> tuple[dict, dict]:

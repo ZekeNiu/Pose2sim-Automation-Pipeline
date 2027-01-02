@@ -64,15 +64,21 @@ class MotionSummary:
 
 def marker_fit(path: Path, times):
     """A file-level fit belongs to a motion only if identity and timestamps agree."""
-    files = list(path.parent.glob("*_ik_marker_errors.sto"))
-    matching = [f for f in files if f.name == path.stem + "_ik_marker_errors.sto"]
-    if not matching and len(list(path.parent.glob("*.mot"))) == 1:
-        matching = [f for f in files if f.name == "_ik_marker_errors.sto"]
-    if len(matching) != 1 or not len(times):
-        return None
     try:
-        frame = read_mot(matching[0]).frame
-        if len(frame) != len(times) or not np.allclose(frame["time"].to_numpy(float), times, rtol=0, atol=1e-5):
+        error_path = path.with_name(path.stem + "_ik_marker_errors.sto")
+        if not error_path.is_file():
+            if list(path.parent.glob("*.mot")) != [path]:
+                return None
+            error_path = path.with_name("_ik_marker_errors.sto")
+        if not path.is_file() or not error_path.is_file() or error_path.stat().st_mtime_ns < path.stat().st_mtime_ns:
+            return None
+        times = np.asarray(times, dtype=float)
+        if times.ndim != 1 or not len(times) or not np.isfinite(times).all() or (np.diff(times) <= 0).any():
+            return None
+        frame = read_mot(error_path).frame
+        actual = frame["time"].to_numpy(float)
+        if (len(frame) != len(times) or not np.isfinite(actual).all() or (np.diff(actual) <= 0).any()
+                or not np.allclose(actual, times, rtol=0, atol=1e-5)):
             return None
         rms = frame["marker_error_RMS"].to_numpy(float)
         peak = frame["marker_error_max"].to_numpy(float)

@@ -146,21 +146,38 @@ def triangulate(
         if n > 2 and (fit is None or max(fit[1]) > reprojection_limit):
             # Each pair proposes a hypothesis. Only accept a strict majority of cameras.
             best_rank, fit = None, None
+            hypotheses = {}
             for pair in combinations(all_views, 2):
                 candidate = _solve_position(rows, centers, pair, depths)
                 if candidate is None:
                     continue
                 keep = tuple(np.flatnonzero(candidate[1] <= reprojection_limit))
-                if len(keep) <= n // 2:
+                if len(keep) <= n // 2 or keep in hypotheses:
                     continue
                 candidate = _solve_position(rows, centers, keep, depths)
                 if candidate is None:
                     continue
                 residuals = candidate[1][list(keep)]
+                if max(residuals) > reprojection_limit:
+                    continue
+                hypotheses[keep] = candidate[1]
                 rank = (-len(keep), np.mean(residuals**2))
-                if max(residuals) <= reprojection_limit and (best_rank is None or rank < best_rank):
+                if best_rank is None or rank < best_rank:
                     fit, best_rank = (candidate[0], residuals), rank
                     inliers = keep
+            # With three views, two different pairs can each intersect almost
+            # exactly (e.g. a swapped wrist on an epipolar line). A smaller
+            # floating-point residual cannot break this tie. Require the winning
+            # consensus to be compatible with the other equally supported views.
+            if fit is not None and any(
+                len(other) == len(inliers) and other != inliers
+                and max(hypotheses[inliers][list(other)]) > reprojection_limit
+                and max(distances[list(inliers)]) > reprojection_limit
+                for other, distances in hypotheses.items()
+            ):
+                if diagnostics is not None:
+                    diagnostics[key]["reason"] = "多组机位得到相互矛盾的位置"
+                continue
         if fit is not None and max(fit[1]) <= reprojection_limit:
             x, y, z = fit[0]
             result[key] = (float(y), float(z), float(x))

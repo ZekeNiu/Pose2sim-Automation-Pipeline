@@ -157,6 +157,16 @@ def test_guided_calibration_and_holdout_publish_separate_trial(isolated):
         assert "11  12" in panel.fit.toPlainText() and "41  42" in panel.held.toPlainText()
         snapshot(panel, "04-result")
         assert surface.verticalScrollBar().maximum() == surface.horizontalScrollBar().maximum() == 0
+        assert panel.brief.horizontalScrollBar().maximum() == 0
+        assert "调整后" in panel.brief.toPlainText() and "共同事件复核通过" in panel.recap.text()
+        panel.show_details.click()
+        app.processEvents()
+        assert panel.stack.currentWidget() is panel.details
+        assert "复核偏差" in panel.report.toPlainText() and "时间来源" in panel.report.toPlainText()
+        assert panel.report.horizontalScrollBar().maximum() == 0
+        snapshot(panel, "06-details")
+        panel.close_details.click()
+        assert panel.stack.currentWidget() is panel.overview
         panel.modify.click()
         assert panel.stack.currentWidget() is panel.editor
         snapshot(panel, "05-manual")
@@ -238,6 +248,13 @@ def test_sensor_shortcut_and_previous_revision_are_distinct(take, videos, tmp_pa
         wait(lambda: not panel.timer.isActive())
         assert panel.sensor_ok and panel.stack.currentWidget() is panel.overview, panel.issue.text()
         assert panel.start.isEnabled() and panel.use_sensor
+        assert "无需手动选帧" in panel.brief.toPlainText()
+        assert "时钟不确定度" in panel.report.toPlainText()
+        assert panel.check_light.isVisible()
+        panel.check_light.click()
+        wait(lambda: not panel.timer.isActive())
+        assert panel.start.isEnabled() and panel.use_sensor
+        assert "未找到足够的共同明暗标记" in panel.issue.text()
         panel._new()
         assert panel.picker.sensor.isVisible()
         panel.picker.manual.click()
@@ -258,3 +275,60 @@ def test_sensor_shortcut_and_previous_revision_are_distinct(take, videos, tmp_pa
     finally:
         host.close()
         app.processEvents()
+
+
+def test_automatic_suggestion_does_not_label_manual_edits_as_confirmed(isolated, monkeypatch):
+    from pose2sim_pipeline_gui import timing_estimator
+    from pose2sim_pipeline_gui.realtime_alignment import compare
+
+    app = QApplication.instance() or QApplication([])
+    w = clips()
+    host = Host(w)
+    host.resize(610, 440)
+    host.show()
+    record = analysis_time.capture_record(w.project_dir)
+    evidence = compare(load_capture(w, record), [[11, 12]], [[41, 42]], source="自动识别 · 明暗变化")
+    evidence["time_evidence"] = dict(channels=["明暗变化"], held_count=1)
+    monkeypatch.setattr(timing_estimator, "recommend", lambda *args: (False, evidence, ""))
+    panel = TimingPanel(host, w, record)
+    present_inline(host, panel)
+    try:
+        wait(lambda: not panel.timer.isActive())
+        assert panel.stack.currentWidget() is panel.overview
+        assert panel._show_report()["time_evidence"] == evidence["time_evidence"]
+        panel.modify.click()
+        panel.held.setPlainText("42 43")
+        panel.run.click()
+        revised = panel._show_report()
+        assert "time_evidence" not in revised and revised["source"] == "人工修订"
+        panel._new()
+        assert panel.picker.sensor.isVisible()
+        panel.picker.sensor.click()
+        assert panel._show_report()["time_evidence"] == evidence["time_evidence"]
+        assert "41  42" == panel.held.toPlainText()
+    finally:
+        panel.reject()
+        host.close()
+        app.processEvents()
+
+
+def test_report_long_camera_names_and_user_text_remain_plain(isolated):
+    from pose2sim_pipeline_gui.realtime_alignment import compare
+    from pose2sim_pipeline_gui.timing_report import ReportView, report_html
+
+    app = QApplication.instance() or QApplication([])
+    w = clips()
+    rows = load_capture(w, analysis_time.capture_record(w.project_dir))
+    report = compare(rows, [[11, 12]], [[41, 42]], source="<b>共同事件</b>")
+    report["cameras"][0]["name"] = "测试相机" * 35
+    view = ReportView("时间核对")
+    view.resize(530, 320)
+    view.show()
+    try:
+        view.show_report(report_html(report))
+        app.processEvents()
+        assert "<b>共同事件</b>" in view.toPlainText()
+        assert view.horizontalScrollBar().maximum() == 0
+        assert view.verticalScrollBar().maximum() > 0
+    finally:
+        view.close()

@@ -121,6 +121,7 @@ def settings_from_config(project_name: str, config: dict[str, Any]) -> PipelineS
         pose_mode=str(pose.get("mode", "balanced")),
         pose_model=str(pose.get("pose_model", "Body_with_feet")),
         speed_preset=_speed_preset_from_pose(pose.get("mode")),
+        mirror_pose=pose.get("mirror_pose") is True,
         detection_interval=pose.get("det_frequency", 4),
         pose_confidence=float(pose.get("average_likelihood_threshold", pose.get("average_likelihood_threshold_pose", 0.5))),
         calibration_mode=calibration_mode,
@@ -188,6 +189,7 @@ GUI_MANAGED_PATHS = [
     ("project", "frame_range"),
     ("pose", "pose_model"),
     ("pose", "mode"),
+    ("pose", "mirror_pose"),
     ("pose", "det_frequency"),
     ("pose", "save_video"),
     ("pose", "tracking_mode"),
@@ -236,6 +238,12 @@ def merged_config(project_dir: Path, existing_config: dict[str, Any], settings: 
     old.calibration_mode = settings.calibration_mode
     baseline = build_config_dict(project_dir, old)
     for path in GUI_MANAGED_PATHS:
+        if (path == ("pose", "mirror_pose") and "mirror_pose" in existing_config.get("pose", {})
+                and (old.pose_model, old.speed_preset) != (settings.pose_model, settings.speed_preset)):
+            # Do not activate a dormant key from an unsupported/custom model
+            # simply by changing the preset. Only an explicit selection counts.
+            _set_nested(merged, generated, path)
+            continue
         if path != ("project", "project_dir") and path[1] not in {"trimmed_extrema_percent", "motionlab_trim_unit"}:
             if _get(generated, path) == _get(baseline, path):
                 continue

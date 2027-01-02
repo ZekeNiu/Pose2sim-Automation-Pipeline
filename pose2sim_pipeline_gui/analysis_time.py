@@ -115,13 +115,29 @@ def _clock_axes(tracks, report):
         if not roles["fit"] or not roles["held"]:
             raise ValueError("请分别填写用于校时和留出核对的事件，再保存对时记录。")
         axes = [np.array(tracks[0].pts)]
+        steps = [t.step for t in tracks]
+        shifts = [0.]
         for track, result in zip(tracks[1:], fresh["results"]):
             model = result["models"][0]
             errors = [c.get("offset_ms") for c in result["checks"]]
-            if any(e is None or abs(e) > max(track.step, tracks[0].step) for e in errors):
+            limit = max(steps[len(axes)], steps[0]) + 1e-9
+            if any(e is None or abs(e) > limit for e in errors):
                 raise ValueError("留出事件偏差超过一帧或不在共同时间段，请复核原片时间。")
+            index = len(axes)
+            if any(abs(track.pts[row[index]-1] + model["offset_ms"] - tracks[0].pts[row[0]-1]) > limit
+                   for row in roles["fit"]):
+                raise ValueError("校时事件之间的时差不一致，请检查误选、丢帧或时钟漂移。")
             # Constant shift: two events alone are insufficient evidence of linear clock drift.
+            shifts.append(model["offset_ms"])
             axes.append(np.asarray(track.pts) + model["offset_ms"])
+        # Two opposite residuals can each fit the reference and still differ
+        # by two frames between non-reference views. Test every pair.
+        for event in fresh["events"]:
+            corrected = [t + offset for t, offset in zip(event["ms"], shifts)]
+            for k in range(2, len(tracks)):
+                for j in range(1, k):
+                    if abs(corrected[k] - corrected[j]) > max(steps[k], steps[j]) + 1e-9:
+                        raise ValueError(f"{tracks[j].name} 与 {tracks[k].name} 的事件相差超过一帧，请核对选帧。")
         method = "event_offset"
     else:
         if any(t.evidence.get("timeSource") != "sensor_realtime" for t in tracks):
@@ -181,7 +197,7 @@ def check_clock_bounds(tracks, data):
                 continue
             c = t.clock[i]
             error = c.get("uncertainty_ns")
-            if not isinstance(error, (int, float)) or not 0 <= error <= 20_000_000:
+            if type(error) not in (int, float) or not 0 <= error <= 20_000_000:
                 raise ValueError("时钟不确定度缺失或过大，请核对共同事件。")
             intervals.append((c["host_ns"] - error, c["host_ns"] + error))
         if len(intervals) > 1:
@@ -191,6 +207,98 @@ def check_clock_bounds(tracks, data):
                 raise ValueError("计入时钟不确定度后机位时差超过 20 ms，请核对共同事件。")
             bounds.append(worst / 1e6)
     data["worst_clock_bound_ms"] = max(bounds)
+
+
+def _screen_sensor_rows(tracks, data):
+    """Preserve the grid, never copy frames, and only revisit unsafe bins.
+
+    Work in relative nanoseconds. A different frame is eligible only inside
+    the *same* half-open bin. Discard unsupported pairings, not an entire
+    recording for a single jitter outlier.
+    """
+    from .realtime_capture import Frame
+    from .realtime_engine import Timeline
+    from .realtime_alignment import windows
+    from bisect import bisect_left
+
+    origin = windows(tracks)[0]["start_ns"]
+    step = 1e9 / data["fps"]
+    start = data["start_ms"] * 1e6
+    stamps = [[r["host_ns"] - origin if r else None for r in t.clock] for t in tracks]
+    runs = [next(t.runs()) for t in tracks]
+    matcher = Timeline()
+    repaired = rejected = 0
+    for row, selected in enumerate(zip(*data["indices"])):
+        ranges = []
+        for k, i in enumerate(selected):
+            if i < 0:
+                continue
+            err = tracks[k].clock[i].get("uncertainty_ns")
+            if type(err) not in (int, float) or not 0 <= err <= 20_000_000:
+                break
+            ranges.append((stamps[k][i]-err, stamps[k][i]+err))
+        else:
+            if all(hi-lo <= 20_000_000 for i, (_, hi) in enumerate(ranges)
+                   for j, (lo, _) in enumerate(ranges) if i != j):
+                continue
+        tick = start + row * step
+        candidates = {}
+        for k, i in enumerate(selected):
+            if i < 0:
+                continue
+            lo, hi = runs[k]
+            a = bisect_left(stamps[k], tick - step/2, lo, hi)
+            b = bisect_left(stamps[k], tick + step/2, a, hi)
+            eligible = []
+            for j in range(a, b):
+                err = tracks[k].clock[j].get("uncertainty_ns")
+                if type(err) in (float, int) and 0 <= err <= 20_000_000:
+                    eligible.append(Frame(str(k), j, 0, stamps[k][j]/1e9, "", None, {}, err/1e9))
+            if eligible:
+                candidates[k] = eligible
+        group = matcher._match(candidates, 0)
+        if not group and candidates:
+            single = min((f for seq in candidates.values() for f in seq),
+                         key=lambda f: abs(f.stamp * 1e9 - tick) + f.margin * 1e9)
+            group[int(single.device)] = single
+        changed = False
+        for k, i in enumerate(selected):
+            next_i = group[k].index if k in group else -1
+            if i == next_i:
+                continue
+            changed = True
+            data["indices"][k][row] = next_i
+            data["delta_ms"][k][row] = round((stamps[k][next_i]-tick)/1e6, 5) if next_i >= 0 else None
+        if changed:
+            if len(group) == len(tracks):
+                repaired += 1
+            else:
+                rejected += 1
+
+    for indices in data["indices"]:
+        actual = [i for i in indices if i >= 0]
+        if any(x >= y for x, y in zip(actual, actual[1:])):
+            raise ValueError("设备时间配对出现重复或倒序，请复核原片。")
+    error_ms = np.asarray(data["delta_ms"], float)
+    valid = np.isfinite(error_ms).all(axis=0)
+    if valid.mean() < .75:
+        raise ValueError("计入时钟不确定度后，20 ms 内的共同画面不足四分之三，请核对共同事件。")
+    spread = np.ptp(error_ms[:, valid], axis=0)
+    data.update(complete=int(valid.sum()), spread_p95_ms=float(np.percentile(spread, 95)),
+                spread_max_ms=float(spread.max()), rematched_bins=repaired, excluded_bins=rejected)
+
+
+def time_grid(tracks, report=None):
+    axes, method = _clock_axes(tracks, report)
+    fps = min(round(1000*(len(t.pts)-1)/t.pts[-1]) for t in tracks)
+    data = sample_grid(axes, fps)
+    if method == "mapped_sensor":
+        try:
+            check_clock_bounds(tracks, data)
+        except ValueError:
+            _screen_sensor_rows(tracks, data)
+            check_clock_bounds(tracks, data)
+    return data, method
 
 
 def _transcode(source, dest, track, indices, fps, size, stopped):
@@ -296,15 +404,14 @@ def prepare_trial(w, report_path, log, stopped=lambda: False, *, target_name=Non
             raise ValueError("对时记录来自其他试次。")
     if record:
         tracks = load_capture(w, record)
-        axes, method = _clock_axes(tracks, report)
+        data, method = time_grid(tracks, report)
+        fps = data["fps"]
         original = {r.camera: r.path for r in read_sheet(root).recordings}
     else:
         tracks, original = _imported_tracks(root)
         axes, method = [(0, np.asarray(t.pts)) for t in tracks], "playback"
-    fps = min(round(1000 * (len(t.pts) - 1) / t.pts[-1]) for t in tracks)
-    data = sample_grid(axes, fps)
-    if method == "mapped_sensor":
-        check_clock_bounds(tracks, data)
+        fps = min(round(1000 * (len(t.pts) - 1) / t.pts[-1]) for t in tracks)
+        data = sample_grid(axes, fps)
     data.update(version=1, method=method, source=w.name, trial=(record or {}).get("trial_id"),
                 capture=(record or {}).get("capture"), alignment=report, tracks=[t.evidence for t in tracks], working={})
     sizes = video_sizes(videos(root))

@@ -160,6 +160,9 @@ def run_steps(project_dir: Path, steps: list[str], skip_synchronization: bool = 
             prepare_calibration(Path(pipeline.session_dir), pipeline.config_dicts[0].get("calibration", {}))
         if step == "reports":
             generate_reports_for_project(project_dir, _report_output(project_dir))
+        elif step == "poseEstimation":
+            from .pose_fusion import run_pose_stage
+            run_pose_stage(pipeline, records)
         elif step == "markerAugmentation":
             if not should_run_marker_augmentation(pipeline.config_dicts):
                 print("跳过标记点增强：当前 Config 已关闭 use_augmentation。", flush=True)

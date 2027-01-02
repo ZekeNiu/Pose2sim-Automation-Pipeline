@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 
 from PySide6.QtCore import QObject, Signal, Slot
-from PySide6.QtWidgets import QDialog, QVBoxLayout, QPlainTextEdit
+from PySide6.QtWidgets import QDialog, QVBoxLayout
 
 from .inline_panel import present_inline
 from .realtime_alignment import AlignmentDialog
@@ -114,44 +114,49 @@ class TimingRecordPanel(QDialog):
 
     def __init__(self, host, workspace):
         from .analysis_time import MAP, _json
-        from .lab_ui import box, btn, label
+        from .lab_ui import box, btn, label, line, note
+        from .timing_report import ReportView, help_button, report_html
 
         super().__init__(host)
         self.host, self.workspace = host, workspace
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 10, 16, 10)
-        layout.addWidget(box(btn("返回", self.reject, "prev", kind="flat"), label("视频同步", "heading"), None))
-        data = self.timeline = _json(workspace.project_dir / MAP)
-        names = {"event_offset": "共同事件", "mapped_sensor": "设备时间", "playback": "统一帧率"}
-        method = data["method"]
+        layout.setSpacing(8)
+        layout.addWidget(box(btn("返回", self.reject, "prev", kind="flat"),
+                             label("视频同步", "heading"), help_button(self), None))
+        layout.addWidget(line())
+        names = {"event_offset": "已按共同事件同步", "mapped_sensor": "已按设备时间同步",
+                 "playback": "已按播放时间统一帧率"}
+        try:
+            data = self.timeline = _json(workspace.project_dir / MAP)
+            method = data["method"]
+            if method not in names or (method == "event_offset" and not data.get("alignment")):
+                raise ValueError
+            html = report_html(data.get("alignment"), grid=data, sensor=method == "mapped_sensor", saved=True)
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, ArithmeticError, IndexError):
+            layout.addWidget(label("无法读取同步记录", "heading"))
+            layout.addWidget(note("请从项目列表打开原试次，核对各路原片后重新同步。当前录像和已有结果仍保留。"))
+            layout.addStretch()
+            return
         layout.addWidget(label(names[method], "heading"))
-        report = QPlainTextEdit()
-        report.setReadOnly(True)
-        report.setAccessibleName("分析时间轴")
-        lines = [
-            f"原试次　{data['source']}",
-            f"工作视频　{data['fps']} 帧/秒　　共同画面　{data['complete']} / {data['frames']} 帧",
-            f"配对帧时间差 P95　{data['spread_p95_ms']:.2f} ms",
-        ]
-        if method == "playback":
-            lines.append("这里只统一了帧率。各机位的起点仍按分析页选择的方式同步。")
-        elif method == "event_offset":
-            evidence = data["alignment"]
-            lines += ["", evidence.get("source") or "原片选帧", f"参照机位　{evidence['reference']}"]
-            for camera in evidence["results"]:
-                delta = camera["models"][0]["offset_ms"]
-                error = max(abs(e["offset_ms"]) for e in camera["checks"])
-                lines.append(f"{camera['camera']}　调整 {delta:+.2f} ms　　留出事件最大偏差 {error:.2f} ms")
-            lines += ["", "事件帧号　" + "　/　".join(t["name"] for t in evidence["cameras"])]
-            for event in evidence["events"]:
-                mode = "校时" if event["role"] == "fit" else "复核"
-                lines.append(f"{mode}　" + "　/　".join(str(f) for f in event["frames"]))
-        elif "worst_clock_bound_ms" in data:
-            lines.append(f"计入时钟不确定度后的最大时差　{data['worst_clock_bound_ms']:.2f} ms")
-        report.setPlainText("\n".join(lines))
-        layout.addWidget(report, 1)
+        layout.addWidget(note("这里仅记录工作视频的选帧。动作同步由分析页的设置决定。" if method == "playback" else
+                              "分析将沿用本次同步记录。要重新同步，请打开原试次。"))
+        self.report = ReportView("分析时间轴")
+        self.report.show_report(html)
+        layout.addWidget(self.report, 1)
         self.issue = label("", "status", True)
-        layout.addWidget(box((self.issue, 1), btn("打开原试次", self.open_source)))
+        layout.addWidget(self.issue)
+        layout.addWidget(line())
+        layout.addWidget(box(btn("打开原试次", self.open_source), None, btn("前往分析", self.analysis, "next", True)))
+
+    def analysis(self):
+        from .lab_trial_view import Page
+
+        if self.workspace is not self.host.workspace:
+            self.reject()
+            return
+        self.accept()
+        self.host.go(Page.ANALYSIS)
 
     def open_source(self):
         from .analysis_time import capture_record
@@ -185,13 +190,11 @@ def before_analysis(host, workspace, record, existing):
     Reuse the exact existing trial when possible. A changed frame range or
     linked force-video choice must be reviewed on the new grid before use.
     """
-    from .analysis_time import (
-        _clock_axes, capture_record, check_clock_bounds, prepare_trial, regular_rate, sample_grid,
-    )
+    from .analysis_time import capture_record, prepare_trial, regular_rate
     from .lab_projects import videos
     from .project_calibration_data import _spec
     from .realtime_alignment import load_capture
-    from .timing_estimator import automatic_events
+    from .timing_estimator import recommend
 
     cancel = threading.Event()
     force = host.estimate_force.isChecked()
@@ -206,20 +209,10 @@ def before_analysis(host, workspace, record, existing):
             candidate = None
             if record:
                 tracks = load_capture(workspace, record)
-                try:
-                    if any(t.evidence.get("timeSource") == "host_receive" for t in tracks):
-                        log("正在寻找共同事件…")
-                        candidate = automatic_events(workspace, record, tracks, cancel.is_set)
-                        if candidate is None:
-                            return "未找到足够的共同事件，请手动选帧。"
-                    axes, method = _clock_axes(tracks, candidate)
-                    grid = sample_grid(axes, min(round(1000*(len(t.pts)-1)/t.pts[-1]) for t in tracks))
-                    if method == "mapped_sensor":
-                        check_clock_bounds(tracks, grid)
-                except InterruptedError:
-                    raise
-                except (ValueError, OSError, KeyError, TypeError, ArithmeticError, IndexError, RuntimeError) as exc:
-                    return f"自动同步需要复核。{exc}"
+                log("正在核对设备时间与共同事件…")
+                sensor, candidate, issue = recommend(workspace, record, tracks, cancel.is_set)
+                if not sensor and candidate is None:
+                    return issue
             else:
                 files = videos(workspace.project_dir)
                 # The normal analysis validation owns missing/undecodable

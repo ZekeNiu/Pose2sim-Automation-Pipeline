@@ -27,6 +27,9 @@ class Clock:
         rtt = (t3 - t0) - (t2 - t1)
         if not 0 <= rtt < 500_000_000 or t2 < t1 or t3 - t0 > 1_000_000_000:
             return
+        # A delayed or duplicated echo must not bootstrap a clock estimate.
+        if self.samples and (t0 <= self.samples[-1][2] or t3 <= self.samples[-1][-1]):
+            return
         delta = ((t1 - t0) + (t2 - t3)) // 2
         if self.samples and (t3 - self.samples[-1][-1] > 5_000_000_000
                              or abs(delta - self.samples[-1][1]) > max(rtt, self.samples[-1][0]) + 15_000_000):
@@ -47,19 +50,43 @@ class Clock:
                 if sample[0] < 20_000_000 and (key not in bins or sample[0] < bins[key][0]):
                     bins[key] = sample
         trend = None
+        scatter = 0.
         if len(bins) >= 5:
             slopes = [(a[1]-b[1]) / (a[-1]-b[-1]) for a in bins.values() for b in bins.values()
                       if a[-1] - b[-1] >= 15_000_000_000]
             if len(slopes) >= 3:
                 fit = median(slopes)
-                if abs(fit) <= .001 and median(abs(s-fit) for s in slopes) <= .0001:
+                spread = median(abs(s-fit) for s in slopes)
+                if abs(fit) <= .001 and spread <= .0001:
                     trend = fit
-        offsets = [v[1] + round((now - v[-1]) * (trend or 0)) for v in best]
+                    scatter = spread
+        ages = [now - (v[2] + v[-1]) // 2 for v in best]
+        offsets = [v[1] + round(age * (trend or 0)) for v, age in zip(best, ages)]
         offset = median(offsets)
         return dict(offset=offset, rtt=best[0][0],
-                    anchor_ns=now, drift_ppm=None if trend is None else trend*1e6,
-                    uncertainty=max(abs(delta - offset) + v[0] // 2 for v, delta in zip(best, offsets)),
+                    anchor_ns=now, drift_ppm=None if trend is None else trend*1e6, mapping_version=2,
+                    uncertainty=max(abs(delta - offset) + (v[0]+1)//2 + math.ceil(scatter*age)
+                                    for v, age, delta in zip(best, ages, offsets)),
                     samples=[v[2:] for v in values])
+
+
+def start_schedule(now, estimates):
+    """One future host instant, projected into each phone's monotonic clock."""
+    from .capture_media import valid_clock
+    target = now + 650_000_000
+    ticks = {}
+    for device, clock in estimates.items():
+        if (not valid_clock(clock, now) or clock["uncertainty"] >= 100_000_000
+                or clock.get("anchor_ns", now) != now):
+            break
+        drift = round((target - now) * (clock.get("drift_ppm") or 0) * 1e-6)
+        tick = target + clock["offset"] + drift
+        if not 0 < tick < 2**63:
+            break
+        ticks[device] = tick
+    if not ticks or len(ticks) != len(estimates):
+        return 0, dict.fromkeys(estimates, 0)
+    return target, ticks
 
 
 KEYS = ("lens", "width", "height", "fps")
@@ -238,7 +265,9 @@ class Coordinator:
         seconds = (sensor_ns - now - clock["offset"]) / 1e9
         if not -5 <= seconds <= .5:
             return {}
-        offset = clock["offset"] + round(seconds * (clock["drift_ppm"] or 0) * 1000)
+        rate = 1 + (clock["drift_ppm"] or 0) * 1e-6
+        host = now + round((sensor_ns - now - clock["offset"]) / rate)
+        offset = int(sensor_ns) - host
         return dict(host_ns=int(sensor_ns)-offset, offset_ns=offset, drift_ppm=clock["drift_ppm"],
                     uncertainty_ns=clock["uncertainty"], segment=p.segment, rtt_ns=clock["rtt"])
 
@@ -338,10 +367,9 @@ class Coordinator:
         self._save()
         now = time.perf_counter_ns()
         estimates = {d: self.phone(d).clock.estimate(now) for d in a["cameras"]}
-        scheduled = all(c and c["uncertainty"] < 100_000_000 for c in estimates.values())
-        target = now + 650_000_000 if scheduled else 0
+        target, ticks = start_schedule(now, estimates)
         for d, clock in estimates.items():
-            when = target + clock["offset"] if target else 0
+            when = ticks[d]
             self._event(d, "start", clock=clock, segment=self.phone(d).segment, target=target, atNs=when)
             self.link.send(d, type="start", capture=a["id"], atNs=when)
 

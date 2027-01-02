@@ -6,7 +6,7 @@ import json
 import logging
 from pathlib import Path
 
-from .analysis_options import SCIENCE_FIELDS
+from .analysis_options import SCIENCE_FIELDS, supports_mirror_pose
 
 
 class _Warnings(logging.Handler):
@@ -32,7 +32,31 @@ class EffectiveSettings:
         self.skip = skip
         self.options = config.setdefault("kinematics", {})
         self.requested = bool(self.options.get("use_augmentation", True))
+        pose = config.get("pose", {})
+        self.pose_run = dict(performed=False, mirror_requested=pose.get("mirror_pose") is True)
         self.warnings = []
+
+    def note_pose(self, mirror_used, *, crops=None, **details):
+        """Called by the inference adapter only after processing this trial."""
+        pose = self.config.get("pose", {})
+        if type(mirror_used) is not bool or (crops is not None and (type(crops) is not int or crops < 0)):
+            raise ValueError("二维识别记录不完整，请核对识别结果。")
+        allowed = supports_mirror_pose(pose.get("pose_model", "Body_with_feet"),
+                                       "accurate" if pose.get("mode") == "performance" else "")
+        if mirror_used and (not allowed or not self.pose_run["mirror_requested"] or crops == 0):
+            raise ValueError("镜像融合记录与本次模型或识别设置不一致。")
+        self.pose_run.update(
+            performed=True, mirror_used=mirror_used, crops=crops,
+            pose_model=pose.get("pose_model", "Body_with_feet"), mode=pose.get("mode", "balanced"),
+            engine=dict(details),
+        )
+        folder = self.root / "pose"
+        if folder.is_dir():
+            # The staging directory is published only after all requested
+            # steps succeed. Keep the source with a pose-only export too.
+            (folder / "motionlab_inference.json").write_text(
+                json.dumps(self.pose_run, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
+            )
 
     def warn(self, message):
         if message not in self.warnings:
@@ -77,6 +101,8 @@ class EffectiveSettings:
             return
         config = self.config
         effective = {}
+        if self.pose_run["performed"]:
+            effective["mirror_pose"] = self.pose_run["mirror_used"]
         for name, path in SCIENCE_FIELDS.items():
             value = config
             for key in path:
@@ -113,6 +139,7 @@ class EffectiveSettings:
             augmented=bool(self.options.get("use_augmentation", True)),
             warnings=self.warnings,
             settings=effective,
+            pose_estimation=self.pose_run,
             skipped_motion_sync=self.skip,
             manual_sync=manual,
         )

@@ -426,14 +426,15 @@ class LabWindow(TrialFlow, QMainWindow):
         self.time_btn.setVisible(bool(may_sync))
         self.time_btn.setEnabled(bool(may_sync and not self.busy))
         self.video.timing.setVisible(bool(may_sync))
+        self.video.timing.setEnabled(bool(may_sync and not self.busy))
         self.video.timing_state.setVisible(multiple)
         if multiple:
             summary = (
                 "沿用已匹配帧" if self.setup._associated else
-                "已按原片时间同步" if self.setup._synchronized else
-                "分析时自动核对时间" if self.capture_record else
-                "已选硬件同步" if self.setup.skip.isChecked() else
-                "识别后手动选人同步" if self.setup.manual.isChecked() else
+                "已同步，可查看记录" if self.setup._synchronized else
+                "开始分析时自动同步" if self.capture_record else
+                "沿用硬件同步" if self.setup.skip.isChecked() else
+                "识别后手动选择动作" if self.setup.manual.isChecked() else
                 "识别后自动同步动作"
             )
             self.video.timing_state.setText(summary)

@@ -8,7 +8,7 @@ from typing import Any
 import toml
 
 from .environment import pose2sim_uses_percent_trimmed_extrema, uses_modern_calibration
-from .analysis_options import PRESETS, SCIENCE_FIELDS
+from .analysis_options import PRESETS, SCIENCE_FIELDS, supports_mirror_pose
 from .models import PipelineSettings
 
 
@@ -156,6 +156,9 @@ def build_config_dict(project_dir: Path, settings: PipelineSettings) -> dict[str
         "pose": {
             "pose_model": settings.pose_model,
             "mode": mode,
+            "mirror_pose": settings.mirror_pose is True and supports_mirror_pose(
+                settings.pose_model, settings.speed_preset
+            ),
             "det_frequency": int(det_frequency),
             "device": "auto",
             "backend": "auto",

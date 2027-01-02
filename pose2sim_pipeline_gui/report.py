@@ -16,7 +16,7 @@ import numpy as np
 from .joint_metadata import metadata_for
 from .lab_metrics import paired_model
 from .live_sources import pairing_warnings
-from .report_metrics import summarize, rom_difference
+from .report_metrics import marker_fit, summarize, rom_difference
 from .report_space import origin_series
 from .mot import angle_columns, read_mot
 from .paths import assert_under_workspace
@@ -38,18 +38,6 @@ class ReportVideo:
     label: str
     source_type: str
     note: str = ""
-
-
-def _read_sto_table(path: Path) -> pd.DataFrame:
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    try:
-        end_idx = next(i for i, line in enumerate(lines) if line.strip().lower() == "endheader")
-    except StopIteration:
-        return pd.DataFrame()
-    if len(lines) <= end_idx + 1:
-        return pd.DataFrame()
-    columns = lines[end_idx + 1].split()
-    return pd.read_csv(path, sep=r"\s+", skiprows=end_idx + 2, names=columns, engine="python")
 
 
 def _numbers_from_brackets(text: str) -> list[float]:
@@ -113,7 +101,7 @@ def _add_quality_check(
     risk_scores.append(score)
 
 
-def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
+def _parse_quality_diagnostics(project_dir: Path, *, selected: Path | None = None) -> QualityDiagnostic:
     sections: dict[str, list[str]] = {
         "校准": [],
         "同步": [],
@@ -324,7 +312,7 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
 
     from .analysis_quality import diagnostics
     try:
-        for category, metric, current, score, advice in diagnostics(project_dir):
+        for category, metric, current, score, advice in diagnostics(project_dir, include_fit=False):
             _add_quality_check(
                 sections=sections, rows=rows, risk_scores=risk_scores, category=category, metric=metric,
                 current=current, good_range="见试次记录", caution_range="结合动作与采集条件复核", score=score,
@@ -336,38 +324,40 @@ def _parse_quality_diagnostics(project_dir: Path) -> QualityDiagnostic:
             current="记录不完整", good_range="文件与试次一致", caution_range="待复核", score=2,
             explanation="无法完整读取试次质量记录。", suggestion="请核对本次分析文件。",
         )
-    ik_files = sorted((project_dir / "kinematics").glob("*marker_errors*.sto"))
-    if not ik_files:
-        ik_files = sorted((project_dir / "kinematics").glob("_ik_marker_errors.sto"))
-    for ik_file in ik_files:
+    motions = [selected] if selected else sorted((project_dir / "kinematics").glob("*.mot"))
+    unmatched = []
+    for motion in motions:
         try:
-            table = _read_sto_table(ik_file)
+            times = read_mot(motion).frame["time"].to_numpy(float)
+            fit = marker_fit(motion, times)
         except (OSError, TypeError, KeyError, ValueError):
-            continue
-        if not table.empty and "marker_error_RMS" in table:
-            try:
-                rms = table["marker_error_RMS"].to_numpy(float)
-                maxima = table["marker_error_max"].to_numpy(float)
-            except (KeyError, ValueError, TypeError):
-                continue
-            if not np.isfinite([rms, maxima]).all() or min(rms.min(), maxima.min()) < 0:
-                continue
-            mean_rms = float(rms.mean())
-            max_err = float(maxima.max())
-            score = 3 if mean_rms > 0.04 else 2 if mean_rms > 0.02 or max_err > 0.04 else 1
+            fit = None
+        if fit is None:
+            unmatched.append(motion.name)
+        else:
+            mean_rms, max_err = fit
+            score = 3 if mean_rms > 4 else 2 if mean_rms > 2 or max_err > 4 else 1
             _add_quality_check(
                 sections=sections,
                 rows=rows,
                 risk_scores=risk_scores,
                 category="逆运动学",
-                metric="IK 标记拟合 · " + ik_file.name,
-                current=f"平均 RMS {mean_rms*100:.2f} cm，最大值 {max_err*100:.2f} cm",
+                metric="IK 标记拟合 · " + motion.name,
+                current=f"平均 RMS {mean_rms:.2f} cm，最大值 {max_err:.2f} cm",
                 good_range="平均 RMS ≤2 cm 且最大值 ≤4 cm",
                 caution_range="平均 RMS 超过 2 cm 或最大值超过 4 cm",
                 score=score,
                 explanation="模型标记与三维标记间的拟合距离，参考范围依动作和模型而异。",
                 suggestion="结合视频复核遮挡与关键点，核查模型缩放和实测身高。",
             )
+
+    if unmatched:
+        _add_quality_check(
+            sections=sections, rows=rows, risk_scores=risk_scores, category="逆运动学", metric="标记拟合",
+            current="无法对应　" + "、".join(unmatched), score=2,
+            good_range="运动文件与误差记录唯一对应", caution_range="记录缺失、已过期或时间轴不符",
+            explanation="未找到与这些运动文件唯一对应的有效误差记录。",
+            suggestion="核对人物、误差文件和逐帧时间，必要时重新运行逆运动学。")
 
     trc_files = sorted((project_dir / "pose-3d").glob("*.trc"))
     for trc_file in trc_files[:3]:
@@ -706,7 +696,7 @@ def generate_reports(project_dir: Path, output_dir: Path, *, selected: Path | No
     assert_under_workspace(reports_dir)
     reports_dir.mkdir(parents=True, exist_ok=True)
     videos = [] if selected else _copy_report_videos(project_dir, reports_dir / "media")
-    diagnostics = _parse_quality_diagnostics(project_dir)
+    diagnostics = _parse_quality_diagnostics(project_dir, selected=selected)
     subjects, work, records = [], [], []
     for index, path in enumerate(mot_files, start=1):
         mot = read_mot(path)

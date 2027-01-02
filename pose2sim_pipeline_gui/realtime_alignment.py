@@ -555,7 +555,7 @@ class EventPicker(QWidget):
         self.seconds.editingFinished.connect(self.jump)
         self.mark = btn("选定此帧", self.confirm, primary=True)
         self.manual = btn("按帧号填写", dialog.edit_rows, kind="flat")
-        self.sensor = btn("用传感器时间", dialog.sensor_report)
+        self.sensor = btn("用传感器时间", dialog.recommended)
         self.sensor.hide()
         self.return_step = btn("上一步", self.previous)
         layout = QVBoxLayout(self)
@@ -582,14 +582,17 @@ class EventPicker(QWidget):
         self.reference.present(QImage())
         self.return_step.setVisible(more or (role == "held" and bool(self.dialog.fit.toPlainText().strip())))
         self.return_step.setText("返回结果" if more else "重选校时画面")
-        self.sensor.setVisible(role == "fit" and not more and self.dialog.sensor_ok)
-        self.title.setText("选同一瞬间" if role == "fit" else "独立复核")
+        self.sensor.setText("按设备时间同步" if self.dialog.sensor_ok else "返回自动结果")
+        self.sensor.setVisible(role == "fit" and not more and
+                               bool(self.dialog.sensor_ok or self.dialog.auto_events))
+        self.title.setText("校时 · 对齐起点" if role == "fit" else "复核 · 检查偏差")
         self.rule.setText(
-            "用同一瞬间对齐各路原片。逐路找到清晰可辨的一帧，例如拍手时双手刚碰到的画面。"
+            "逐路选同一次动作的同一瞬间，例如第一次拍手时双手刚碰到的画面。选完后还需另一次动作复核。"
             if role == "fit" else
-            "另找一次各路都能看清的动作，检查对时后还差多少。不要重复使用校时画面。"
+            "另选一次动作，例如第二次拍手。各机位选同一瞬间，只检查偏差，不再调整时间。"
         )
         if not self.dialog.can_fit:
+            self.title.setText("比较播放时间")
             self.rule.setText("缺少可比的时钟记录。可逐路选择同一瞬间，核对各自的播放时间。")
         with QSignalBlocker(self.camera):
             self.camera.clear()
@@ -661,7 +664,8 @@ class EventPicker(QWidget):
             remaining = [i for i, n in enumerate(self.selected) if n is None and i != self.reading[0]]
             self.mark.setText("选定并看下一机位" if remaining else
                               ("选定并查看结果" if self.role == "held" or self.more else "选定并继续复核"))
-            self.dialog.issue.clear()
+            if self.dialog.issue.text() != self.dialog.auto_issue:
+                self.dialog.issue.clear()
         except (OSError, ValueError, KeyError, RuntimeError, IndexError, TypeError) as exc:
             self.pause()
             self.view.present(QImage())
@@ -749,6 +753,7 @@ class AlignmentDialog(QDialog):
 
     def __init__(self, parent, workspace, *, analysis=False, record=None, review_issue=""):
         super().__init__(parent)
+        from .timing_report import ReportView, help_button
         self.workspace, self.analysis = workspace, analysis
         self.record, self.tracks = None, []
         self.requested_capture = record and record["capture"]
@@ -757,9 +762,11 @@ class AlignmentDialog(QDialog):
         self.setWindowTitle("视频同步")
         self.abort = threading.Event()
         self.auto_events = None
+        self.original_evidence = None
         self.auto_issue = review_issue
         self.resize(828, 610)
         self.exit = btn("返回", self.reject, "prev", kind="flat")
+        self.guide = help_button(self)
         self.issue = label("", "status", True)
         self.issue.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         layout = QVBoxLayout(self)
@@ -772,18 +779,32 @@ class AlignmentDialog(QDialog):
         self.separate.setVisible(analysis)
         if analysis and record is None:
             self.start.setText("统一帧率")
-            layout.addWidget(box(self.exit, label(self.windowTitle(), "heading"), None))
-            layout.addStretch()
-            layout.addWidget(label("按动作同步", "heading"))
-            layout.addWidget(note("开始分析后，软件先识别人体，再按各机位的共同动作同步。动作重复时，可手动指定人物、关节和动作时刻。"))
-            layout.addWidget(box(btn("自动同步动作", self.auto_action, primary=True),
-                                 btn("手动选择同步动作", self.manual_action), None))
+            layout.addWidget(box(self.exit, label(self.windowTitle(), "heading"), self.guide, None))
             layout.addWidget(line())
-            layout.addWidget(label("帧率不同或帧间隔不稳定", "heading"))
-            layout.addWidget(note("按播放时间统一帧率，截取共同长度。保留原片，按需生成工作视频。之后仍需同步动作。"))
+            layout.addSpacing(8)
+            setup = getattr(parent, "setup", None)
+            hardware = bool(setup and setup.skip.isChecked())
+            manual = bool(setup and setup.manual.isChecked())
+            heading = "已选择硬件同步" if hardware else "识别后手动选择动作" if manual else "开始分析时自动同步"
+            self.method = label(heading, "heading")
+            layout.addWidget(self.method)
+            layout.addWidget(note(
+                "已确认各路同时曝光且帧序一致时，可直接返回并开始分析。选择下方的动作同步会取消硬件同步。" if hardware else
+                "可以直接进入分析。识别人体后，逐路选择同一个人、关节和动作时刻。" if manual else
+                "通常无需额外操作。进入分析后点「开始分析」，软件将识别人体，按各机位的共同动作对齐。"))
+            layout.addSpacing(11)
+            layout.addWidget(line())
+            layout.addWidget(label("需要自己指定动作时", "heading"))
+            layout.addWidget(note("画面中有多人或连续重复动作时，可选「手动选择同步动作」。点击后进入分析设置。"))
+            layout.addWidget(line())
+            layout.addWidget(label("只统一帧率", "heading"))
+            layout.addWidget(note("帧率不同时，分析会按需生成等帧率视频。也可先在此生成，保留原片。此操作不会对齐动作。"))
             self.start.setProperty("primary", False)
             layout.addWidget(box(self.start, self.separate, None))
             layout.addStretch()
+            layout.addWidget(line())
+            layout.addWidget(box(None, btn("手动选择同步动作", self.manual_action),
+                                 btn("自动同步动作", self.auto_action, primary=not hardware)))
             return
 
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Original timing")
@@ -799,7 +820,7 @@ class AlignmentDialog(QDialog):
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.stack.setMinimumSize(430, 312)
-        layout.addWidget(box(self.exit, label(self.windowTitle(), "heading"), self.stage,
+        layout.addWidget(box(self.exit, label(self.windowTitle(), "heading"), self.guide, self.stage,
                              None, (self.previous, 1), gap=6))
         layout.addWidget(line())
         layout.addWidget(self.stack, 1)
@@ -809,9 +830,8 @@ class AlignmentDialog(QDialog):
         self.stack.addWidget(self.waiting)
         self.picker = EventPicker(self)
         self.devices = note("")
-        self.fit, self.held, self.report = (QPlainTextEdit() for _ in range(3))
-        self.report.setReadOnly(True)
-        self.report.setAccessibleName("完整时间核对报告")
+        self.fit, self.held = QPlainTextEdit(), QPlainTextEdit()
+        self.report = ReportView("完整时间核对报告")
         self.source = edit(hint="如计时屏、闪光或拍手")
         self.resolution = edit(hint="未知可留空")
         self.resolution.setMaximumWidth(108)
@@ -826,36 +846,50 @@ class AlignmentDialog(QDialog):
         self.return_from_editor = btn("返回选帧", self._back_from_edit)
         self.editor = col(
             label("按帧号填写", "heading"), self.devices,
-            note("每行填同一瞬间在各机位的原片帧号，从 1 开始。独立复核请另选事件。"),
-            (box((col(label("用于校时"), self.fit, gap=4), 1),
-                 (col(label("独立复核"), self.held, gap=4), 1)), 1),
+            note("每行填写一次动作。按上方机位顺序输入原片帧号，从 1 开始，用空格分隔。两栏请用不同的动作。"),
+            (box((col(label("校时 · 用于调整起点"), (self.fit, 1), gap=4), 1),
+                 (col(label("复核 · 只检查偏差"), (self.held, 1), gap=4), 1)), 1),
             box(label("事件参照"), (self.source, 1), label("分辨率 · ms"), self.resolution),
             line(), box(self.return_from_editor, None, self.run))
-        self.brief = QPlainTextEdit()
+        self.brief = ReportView("同步结果与独立复核偏差")
         # Do not force the scroll area to fit the preferred height of a hidden
         # report/editor while selecting frames on a shorter screen.
         for area in (self.fit, self.held, self.report, self.brief):
             area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
-        self.brief.setReadOnly(True)
-        self.brief.setAccessibleName("对时结果与独立复核偏差")
         self.recap = label("", "heading", True)
         self.add_fit = btn("添加校时事件", lambda: self.pick("fit", more=True))
         self.add_held = btn("添加复核事件", lambda: self.pick("held", more=True))
         self.modify = btn("修改帧号", self.edit_rows)
         self.edit_bar = box(self.add_fit, self.add_held, self.modify, None, gap=6)
-        self.save = btn("另存为新修订", self._save, primary=not analysis)
+        self.save = btn("保存修订", self._save, primary=not analysis)
+        self.save.setToolTip("保存此次选帧和复核结果，不生成工作视频，不覆盖已有修订。")
         self.outcome = note("")
         self.outcome.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.show_details = btn("完整报告", lambda: self._page(self.details), "book", kind="flat")
+        self.check_light = btn("检查明暗标记", self._check_light, kind="flat")
+        self.check_light.setToolTip("逐路检查黑白切换与设备时间是否一致，可能需要扫描整段录像。")
+        self.check_light.hide()
+        self._checking_light = False
         self.overview = col(
-            box((self.recap, 1), btn("完整报告", lambda: self._page(self.details), kind="flat")),
+            box((self.recap, 1), self.check_light, self.show_details),
             (self.brief, 1), self.edit_bar, self.outcome, line(),
             box(btn("重新选帧", self._new), None, self.separate, self.save, self.start, gap=6))
-        self.details = col((self.report, 1), box(btn("返回结果", lambda: self._page(self.overview)), None))
+        self.close_details = btn("返回结果", lambda: self._page(self.overview), "prev")
+        self.details = col((self.report, 1), line(), box(self.close_details, None, btn("复制报告", self._copy_report)))
         for page in (self.picker, self.editor, self.overview, self.details):
             self.stack.addWidget(page)
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
         self._start(self._load, "正在核对各机位的原片和时间记录…")
+
+    def _copy_report(self):
+        from PySide6.QtCore import QMimeData
+        from PySide6.QtWidgets import QApplication
+        content = QMimeData()
+        content.setHtml(self.report.toHtml())
+        content.setText(self.report_text)
+        QApplication.clipboard().setMimeData(content)
+        self.issue.setText("已复制完整报告。")
 
     def _release(self):
         if getattr(self, "_released", False):
@@ -880,27 +914,21 @@ class AlignmentDialog(QDialog):
         if len(records) != 1:
             raise ValueError("请选择含同一次拍摄、至少两路已核收原片的项目。")
         tracks = load_capture(self.workspace, records[0])
-        ready = False
-        if self.analysis and all(t.evidence.get("timeSource") == "sensor_realtime" for t in tracks):
-            from .analysis_time import _clock_axes, check_clock_bounds, sample_grid
-            try:
-                axes, _ = _clock_axes(tracks, None)
-                fps = min(round(1000*(len(t.pts)-1)/t.pts[-1]) for t in tracks)
-                check_clock_bounds(tracks, sample_grid(axes, fps))
-                ready = True
-            except ValueError:
-                pass  # Manual events may still provide an independent basis.
-        events, issue = None, self.auto_issue
-        if self.analysis and not ready and not issue and any(
-                t.evidence.get("timeSource") == "host_receive" for t in tracks):
-            from .timing_estimator import automatic_events
-            try:
-                events = automatic_events(self.workspace, records[0], tracks, self.abort.is_set)
-                if not events:
-                    issue = "未找到足够的共同事件，请手动选帧。"
-            except (ValueError, OSError, KeyError, TypeError, ArithmeticError, IndexError, RuntimeError) as exc:
-                issue = f"自动同步需要复核。{exc}"
+        ready, events, issue = False, None, self.auto_issue
+        if self.analysis and not issue:
+            from .timing_estimator import recommend
+            ready, events, issue = recommend(self.workspace, records[0], tracks, self.abort.is_set)
         return records[0], tracks, ready, events, issue
+
+    def _check_light(self):
+        if not self.sensor_ok or self.timer.isActive():
+            return
+        from .timing_estimator import recommend
+        record, tracks = self.record, self.tracks
+        self._checking_light = True
+        self._start(lambda: (record, tracks, *recommend(
+            self.workspace, record, tracks, self.abort.is_set, check_light=True
+        )), "正在逐路检查明暗标记，可能需要扫描整段录像…")
 
     def _start(self, work, hint):
         self.issue.clear()
@@ -918,20 +946,16 @@ class AlignmentDialog(QDialog):
         self.stack.setEnabled(True)
         try:
             value = self.job.result()
-            if not self.record:
+            if not self.record or self._checking_light:
+                self._checking_light = False
                 self.record, self.tracks, self.sensor_ok, self.auto_events, self.auto_issue = value
                 self.can_fit = bool(windows(self.tracks))
                 self.devices.setText("顺序　" + "　/　".join(
                     f"{t.name}（{len(t.pts)} 帧）" for t in self.tracks))
                 self._refresh()
-                if self.sensor_ok:
-                    self.sensor_report()
-                elif self.auto_events:
-                    for role, field in (("fit", self.fit), ("held", self.held)):
-                        field.setPlainText("\n".join("  ".join(map(str, e["frames"]))
-                                                    for e in self.auto_events["events"] if e["role"] == role))
-                    self.source.setText(self.auto_events["source"])
-                    self.results()
+                if self.sensor_ok or self.auto_events:
+                    self.recommended()
+                    self.issue.setText(self.auto_issue)
                 else:
                     self._new()
                     self.issue.setText(self.auto_issue)
@@ -991,6 +1015,7 @@ class AlignmentDialog(QDialog):
                 widget.setPlainText("\n".join("  ".join(map(str, row)) for row in rows[role]))
             self.source.setText(data.get("source", ""))
             self.resolution.setText(str(data.get("resolution_ms") or ""))
+            self.original_evidence = data
             self.revision = file
             self.previous.setCurrentIndex(index)
             self.results()
@@ -999,6 +1024,7 @@ class AlignmentDialog(QDialog):
             self.issue.setText("无法读取这份修订，请核对拍摄编号和时间表。")
 
     def _new(self):
+        self.original_evidence = None
         self.previous.setCurrentIndex(0)
         self.revision = None
         for item in (self.fit, self.held, self.source, self.resolution):
@@ -1010,7 +1036,7 @@ class AlignmentDialog(QDialog):
         self.picker.stop()
         self.issue.clear()
         self.stack.setCurrentWidget(page)
-        self.stage.setText("3 / 3" if page in (self.overview, self.details) and self.can_fit else "")
+        self.stage.setText("完整报告" if page is self.details else "")
 
     def pick(self, role, start=None, *, more=False, replace=False):
         self._page(self.picker)
@@ -1019,7 +1045,7 @@ class AlignmentDialog(QDialog):
             start = 1 if role == "fit" else 1 + len(self.tracks[0].pts)//2
         self.picker.begin(role, start, more=more)
         if self.can_fit and not more:
-            self.stage.setText("1 / 3" if role == "fit" else "2 / 3")
+            self.stage.setText("第 1 步　校时" if role == "fit" else "第 2 步　复核")
 
     def add_event(self, role, numbers, more):
         try:
@@ -1056,67 +1082,75 @@ class AlignmentDialog(QDialog):
         else:
             self.results()
 
-    def _show_report(self):
+    def _show_report(self, sensor=False):
+        from .timing_report import report_html
         self.report.clear()
         try:
-            text = self.resolution.text().strip()
+            text = self.resolution.text().strip() if not sensor else ""
             if text and not text.replace(".", "", 1).isdigit():
                 raise ValueError("请填写正数，未知可留空。")
             result = compare(
-                self.tracks, parse_events(self.fit.toPlainText()), parse_events(self.held.toPlainText()),
-                float(text) if text else None, self.source.text(),
+                self.tracks, [] if sensor else parse_events(self.fit.toPlainText()),
+                [] if sensor else parse_events(self.held.toPlainText()),
+                float(text) if text else None, "" if sensor else self.source.text(),
             )
-            self.report.setPlainText(summary(result))
+            original = self.original_evidence
+            if not sensor and original and result["source"] == original.get("source"):
+                if result["events"] == original["events"] and original.get("time_evidence"):
+                    result["time_evidence"] = original["time_evidence"]
+                elif result["events"] != original["events"] and result["source"].startswith("自动识别"):
+                    result["source"] = "人工修订"
+            self.report.show_report(report_html(result, sensor=sensor))
             return result
         except ValueError as exc:
             self.issue.setText(str(exc))
 
-    def sensor_report(self):
-        self.results(sensor=True)
+    def recommended(self):
+        if self.sensor_ok:
+            self.results(sensor=True)
+        elif self.auto_events:
+            self.original_evidence = self.auto_events
+            for role, field in (("fit", self.fit), ("held", self.held)):
+                field.setPlainText("\n".join("  ".join(map(str, e["frames"]))
+                                            for e in self.auto_events["events"] if e["role"] == role))
+            self.source.setText(self.auto_events["source"])
+            self.resolution.clear()
+            self.results()
 
     def results(self, *, sensor=False):
-        from .analysis_time import _clock_axes
+        from .analysis_time import time_grid
+        from .timing_report import overview, report_html
 
-        result = self._show_report()
+        result = self._show_report(sensor)
         if result is None:
             return
         self._page(self.overview)
         self.use_sensor = sensor
+        self.check_light.setVisible(bool(sensor and self.sensor_ok))
         self.edit_bar.setVisible(not sensor)
         self.save.setVisible(not sensor)
         self.add_fit.setEnabled(self.can_fit)
-        events = result["events"]
-        count = sum(e["role"] == "fit" for e in events)
-        self.recap.setText("按传感器时间对齐" if sensor else f"校时 {count} 次　独立复核 {len(events)-count} 次")
-        text = []
-        for item in result["results"]:
-            errors = [abs(c["offset_ms"]) for c in item["checks"] if "offset_ms" in c]
-            if errors:
-                before = [abs(c["start_ms"]) for c in item["checks"] if "offset_ms" in c]
-                text.append(f"{item['camera']}　复核最大偏差 {max(before):.2f} → {max(errors):.2f} ms")
-            elif not self.can_fit and item["checks"]:
-                delay = max(abs(c["start_ms"]) for c in item["checks"])
-                text.append(f"{item['camera']}　按各自首帧计算，播放时间最多相差 {delay:.2f} ms")
-            elif sensor:
-                text.append(f"{item['camera']}　按校时后的传感器时间选帧")
-            else:
-                text.append(f"{item['camera']}　还需同一连续时段内的校时和独立复核事件")
-        group = "　/　".join(f"{t.step:.2f}" for t in self.tracks)
-        text.extend(("", f"各机位每帧间隔中位数　{group} ms"))
-        if not sensor and len(events)-count < 3:
-            text.append("要检查整段录像的时间变化，可再选开头、中间和结尾的不同动作。")
-        source = f"{result['source']}\n" if result["source"] and not sensor else ""
-        self.brief.setPlainText(f"{source}参照机位　{result['reference']}\n\n" + "\n".join(text))
+        grid = None
         try:
-            _clock_axes(self.tracks, None if sensor else result)
-            self.start.setEnabled(True)
-            self.outcome.setText("按设备时间生成或复用工作视频，保留原片。" if sensor else
-                                 "按固定时差生成或复用工作视频，保留原片。" if self.analysis else
-                                 "保存修订后，可在视频页选择同步结果。")
+            grid, _ = time_grid(self.tracks, None if sensor else result)
+            heading = "设备时间可用" if sensor else "共同事件复核通过"
+            tip = ("点「使用同步结果」打开分析试次。原片保留，已有相同工作视频时直接复用。"
+                   if self.analysis else "可保存本次修订。稍后在视频页打开「视频同步」使用。")
+            self.report.show_report(report_html(result, grid=grid, sensor=sensor))
         except ValueError as exc:
-            self.start.setEnabled(False)
-            self.outcome.setText(str(exc) if self.can_fit else
-                                 "缺少连续的共同时间记录，可保存核对结果，无法生成同步视频。")
+            heading = "请复核选帧" if self.can_fit else "只能核对播放时间"
+            tip = (str(exc) if self.can_fit else
+                   "缺少连续的共同时间记录。可以保存核对结果，无法据此生成同步视频。")
+        self.recap.setText(heading)
+        self.report_text = summary(result)
+        if grid:
+            self.report_text = (f"分析帧率 {grid['fps']:g} 帧/秒　共同画面 {grid['complete']} / {grid['frames']} 帧"
+                                f"　配对时差 P95 {grid['spread_p95_ms']:.2f} ms\n" + self.report_text)
+        self.start.setEnabled(grid is not None)
+        self.separate.setEnabled(grid is not None)
+        self.outcome.setText(tip)
+        self.outcome.setStyleSheet("color:#555650" if grid else "color:#815018")
+        self.brief.show_report(overview(result, grid, sensor and grid is not None))
 
     def _save(self, *, prepare=False):
         if result := self._show_report():

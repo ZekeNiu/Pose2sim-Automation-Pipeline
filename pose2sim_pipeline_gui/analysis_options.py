@@ -84,6 +84,10 @@ def model_family(model):
     return native.get(name, next((key for key in MODEL_NAMES if name == key.upper()), model))
 
 
+def supports_mirror_pose(model, preset):
+    return preset == "accurate" and model_family(model) == "Body_with_feet"
+
+
 def association_points(model):
     # Virtual midpoints (id=None) cannot be used by personAssociation.
     model = model_family(model)

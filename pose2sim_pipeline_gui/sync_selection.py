@@ -200,6 +200,22 @@ def check_joint_support(spans):
         raise UncertainMotion("各机位对齐后的共同动作过短，请逐路选择同一人、同一时刻和可见的关节。")
 
 
+def check_cycles(trace, offset, witnesses):
+    """Reject conflicting timing triangles, never invent a weighted offset.
+
+    For rounded frame shifts, round(b-a) differs from round(b) - round(a)
+    by at most one. A third view may have no usable direct estimate at all.
+    That is missing evidence, not an independent zero-lag measurement.
+    """
+    for previous, prior in witnesses:
+        try:
+            direct, *_ = motion_lag(previous, trace, min(len(previous), len(trace))//2)
+        except UncertainMotion:
+            continue
+        if abs(direct - (offset-prior)) > 1:
+            raise UncertainMotion("不同机位的动作时差不一致，请逐路确认同一人和同一次动作。")
+
+
 @contextmanager
 def manual_selection(configs):
     """Install the chosen landmarks *before* 0.10.51 computes its column indices.
@@ -215,6 +231,7 @@ def manual_selection(configs):
     original_sync = engine.synchronize_cams_all
     plots = True
     spans = []
+    witnesses = []
     common_search = False
 
     def select(config, reason=""):
@@ -245,6 +262,8 @@ def manual_selection(configs):
                 spans.append((0, len(camx)))
             spans.append((-offset, len(camy) - offset))
             check_joint_support(spans)
+            check_cycles(camy, offset, witnesses)
+            witnesses.append((camy, offset))
         fig = None
         if show or plots:
             from matplotlib import pyplot as plt
@@ -266,6 +285,7 @@ def manual_selection(configs):
         params = config_dict.get("synchronization", {})
         plots = params.get("save_sync_plots", True)
         spans.clear()
+        witnesses.clear()
         # Different user-selected search centres already contain a relative
         # shift. The raw correlation lag alone is not a global frame number.
         common_search = (not params.get("synchronization_gui", True)

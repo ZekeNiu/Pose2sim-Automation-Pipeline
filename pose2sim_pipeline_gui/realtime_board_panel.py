@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 from .lab_ui import box, btn, check, col, combo, edit, label
 from .realtime_board import BoardSeries, StableBoard, MAX_VIEWS, coverage_hint, read_boards
 from .realtime_calibration_core import candidate, difference
+from .realtime_calibration_checks import lens_summary
 from .realtime_calibration_fit import Target, fit_board, fit_intrinsics
 from .realtime_calibration_preview import CameraPreview, camera_name
 
@@ -18,6 +19,7 @@ from .realtime_calibration_preview import CameraPreview, camera_name
 class BoardPanel:
     def _board_page(self):
         self.lens_series, self.space_series = BoardSeries(), BoardSeries()
+        self.lens_from_board = False
         self.origin_index = None
         self.auto_generation = 0
         self.auto_job = None
@@ -42,6 +44,11 @@ class BoardPanel:
         for control in (self.mm, self.cols, self.rows, self.bits):
             control.textChanged.connect(lambda: self.measured.setChecked(False))
         self.flat = check("原点板位平放地面，正面向上")
+        self.flat.toggled.connect(self._discard_board_proposal)
+        self.measured.toggled.connect(self._discard_board_proposal)
+        self.kind.currentIndexChanged.connect(self._discard_board_proposal)
+        for field in (self.mm, self.cols, self.rows, self.bits):
+            field.textChanged.connect(self._discard_board_proposal)
         self.capture_info = label("", "status", True)
         self.board_hint = label("", "status", True)
         self.board_preview = CameraPreview()
@@ -138,9 +145,27 @@ class BoardPanel:
         i = self.board_index.currentIndex()
         if i >= 0:
             if self.origin_index != i:
+                self._discard_board_proposal()
                 self.flat.setChecked(False)
             self.origin_index = i
             self._list_boards(i)
+
+    def _discard_board_proposal(self):
+        if self.proposal and (self.alternatives or self.proposal[1]["source"] == "标定板"):
+            self._set_proposal(None)
+
+    def _changed_observations(self):
+        # The draft is distinct from the already active session calibration.
+        # Never switch or deactivate the latter as a side effect of editing.
+        if self._common:
+            self._discard_board_proposal()
+        elif self.lens_from_board:
+            self.lens_from_board = False
+            self.intrinsics, self.observed, self.lens_quality = {}, {}, {}
+            self.stage.model().item(1).setEnabled(False)
+            self.scene.clear()
+            self.frames.clear()
+            self._set_proposal(None)
 
     def _drop(self, index=None):
         if not self._series.records:
@@ -149,6 +174,7 @@ class BoardPanel:
             index = self.board_index.currentIndex()
         index %= len(self._series.records)
         self._series.remove(index)
+        self._changed_observations()
         if self._common and self.origin_index is not None:
             if index == self.origin_index:
                 self.origin_index = None
@@ -159,6 +185,7 @@ class BoardPanel:
         self._list_boards(min(index, len(self._series.records) - 1))
 
     def _reset(self):
+        self._changed_observations()
         if self._common:
             self.space_series = BoardSeries()
             self.origin_index = None
@@ -174,6 +201,8 @@ class BoardPanel:
             changed = self.lens_series.renew_lenses(self._snapshot()[1])
         except ValueError as exc:
             return self._fail(exc)
+        if changed:
+            self._changed_observations()
         self.repair.hide()
         self.message.setText("请补采 " + "、".join(map(camera_name, changed)) if changed else "成像设置一致")
         self._list_boards()
@@ -279,6 +308,7 @@ class BoardPanel:
 
     def _append_board(self, target, observed, views, times=None):
         self._series.append(target, observed, views, times)
+        self._changed_observations()
         # A manually captured single exterior board is an intentional placement.
         # Automatic captures never choose the coordinate frame for the operator.
         if self._common and times is None and len(self._series.records) == 1:
@@ -356,6 +386,7 @@ class BoardPanel:
 
     def _lens(self):
         samples = self.samples
+        labels = {key: [i for i, row in enumerate(self.lens_series.records, 1) if key in row] for key in samples}
         try:
             self._board_snapshot()
             if not samples:
@@ -369,20 +400,25 @@ class BoardPanel:
                 {k: item[0] for k, item in results.items()},
                 observed,
                 {k: item[1] for k, item in results.items()},
+                from_board=True,
             )
             self._set_proposal(None)
             if self.waiting_for_lens:
                 self.show_method(self.waiting_for_lens)
                 self.waiting_for_lens = None
-            self.message.setText(
-                "内参已就绪　" + "　".join(f"{k} · {v[1]['rms_px']:.2f} px" for k, v in results.items())
-            )
+            attention = [
+                f"{camera_name(k)}　{lens_summary(v[1])}" for k, v in results.items()
+                if v[1]["crosscheck"].get("review_views") or v[1]["crosscheck"]["unavailable"]
+            ]
+            self.message.setText(attention[0] if attention else
+                                 "内参已就绪　" + "　".join(
+                                     f"{camera_name(k)} · {v[1]['rms_px']:.2f} px" for k, v in results.items()))
 
         def solve():
             results = {}
             for key, views in samples.items():
                 try:
-                    results[key] = fit_intrinsics(observed[key]["size"], views)
+                    results[key] = fit_intrinsics(observed[key]["size"], views, view_ids=labels[key])
                 except ValueError as exc:
                     raise ValueError(f"{camera_name(key)}　{exc}") from exc
             return results

@@ -602,6 +602,8 @@ class ProjectCalibrationPanel(QWidget):
         self._work(read, ready)
 
     def _review(self, data):
+        from .realtime_calibration_checks import lens_summary
+
         self.proposal = data
         cameras, meta = data
         quality = meta["quality"]
@@ -627,6 +629,8 @@ class ProjectCalibrationPanel(QWidget):
             text = f"{name}　{c.size[0]} × {c.size[1]}"
             if (v := quality.get("intrinsics", {}).get(name, {})) and "rms_px" in v:
                 text += f"　内参 {v['views']} 幅，均方根误差 {v['rms_px']:.2f} 像素"
+                if summary := lens_summary(v):
+                    text += "　" + summary
             if v := quality.get("fit", {}).get(name):
                 text += f"　外参 {v['count']} 点，重投影误差第 95 百分位 {v['p95_px']:.2f} 像素"
             lines.append(text)

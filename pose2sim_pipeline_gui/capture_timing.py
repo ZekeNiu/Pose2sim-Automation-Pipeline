@@ -13,6 +13,7 @@ from .capture_optics import lock_warning, optics_lines
 
 
 def estimate(slot, key):
+    from .capture_media import valid_clock
     meta = slot["meta"]
     if not slot.get("media", {}).get("clock_verified") or meta.get("timeSource") != "sensor_realtime":
         return None
@@ -34,13 +35,13 @@ def estimate(slot, key):
         c = e.get("clock")
         if not segment or e.get("segment") != segment or not c:
             continue
-        if any(type(c.get(k)) is not int for k in ("offset", "uncertainty")):
+        if not valid_clock(c, e.get("host_ns")):
             continue
         host = tick - c["offset"]
         if c.get("drift_ppm") and c.get("anchor_ns"):
             anchor = c["anchor_ns"]
             host = anchor + round((host-anchor) / (1 + c["drift_ppm"] * 1e-6))
-        distance = abs(host - e["host_ns"])
+        distance = max(abs(host-e["host_ns"]), abs(host-c.get("anchor_ns", e["host_ns"])))
         if distance <= 5_000_000_000:
             candidates.append((distance, host, c["uncertainty"]))
     return min(candidates)[1:] if candidates else None

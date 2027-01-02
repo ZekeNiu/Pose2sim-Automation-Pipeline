@@ -71,6 +71,7 @@ class PipelineSettings:
     filter_ik: bool = False
     ik_filter_type: str = "acc_minimizing"
     legacy_trim_ratio: bool = False
+    mirror_pose: bool = False
 
     def frame_range_value(self) -> str | list[int]:
         if self.frame_start is None or self.frame_end is None:

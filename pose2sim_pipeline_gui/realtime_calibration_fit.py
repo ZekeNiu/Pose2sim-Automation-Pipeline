@@ -169,13 +169,11 @@ def _errors(values):
     return dict(count=len(values), median_px=float(p50), p95_px=float(p95))
 
 
-def fit_intrinsics(size, samples):
-    if len(samples) < 10 or any(len(s.uv) < 6 for s in samples):
-        raise ValueError("每台相机至少需要 10 幅不同位置和角度的棋盘格或 ChArUco 画面")
+def _lens_fit(size, samples):
     centers = np.array([s.uv.mean(axis=0) for s in samples])
     if min(np.ptp(centers, axis=0) / size) < 0.15:
         raise ValueError("板面覆盖不足，请移到画面四角并改变倾角")
-    rms, k, d, rotations, _ = cv2.calibrateCamera(
+    rms, k, d, rotations, translations = cv2.calibrateCamera(
         [s.xyz.astype("f") for s in samples],
         [s.uv.astype("f") for s in samples],
         tuple(size),
@@ -187,15 +185,40 @@ def fit_intrinsics(size, samples):
     if np.linalg.norm(np.ptp(normals, axis=0)) < 0.25:
         raise ValueError("姿态变化不足，请沿两个方向倾斜标定板")
     if not (
-        0 <= rms <= 2.5
+        np.isfinite(rms) and rms >= 0
+        and np.isfinite(k).all()
         and np.isfinite(d).all()
         and 0 < k[0, 2] < size[0]
         and 0 < k[1, 2] < size[1]
         and 0.1 * max(size) < min(k[0, 0], k[1, 1]) <= max(k[0, 0], k[1, 1]) < 10 * max(size)
     ):
         raise ValueError("镜头拟合不稳定，请检查清晰度、裁切和板面平整度后重拍")
+    return rms, k, d, rotations, translations
+
+
+def fit_intrinsics(size, samples, *, view_ids=None):
+    from .realtime_calibration_checks import lens_crosscheck, lens_geometry, validate_samples
+
+    if len(samples) < 10 or any(len(s.uv) < 6 for s in samples):
+        raise ValueError("每台相机至少需要 10 幅不同位置和角度的棋盘格或 ChArUco 画面")
+    view_ids = list(range(1, len(samples) + 1)) if view_ids is None else list(view_ids)
+    validate_samples(samples, view_ids)
+    try:
+        rms, k, d, rotations, translations = _lens_fit(size, samples)
+        quality = lens_geometry(k, d, samples, rotations, translations, view_ids)
+    except (cv2.error, np.linalg.LinAlgError) as exc:
+        raise ValueError("无法稳定拟合镜头，请检查板面、角点和画面覆盖") from exc
+    worst = max(quality["per_view"], key=lambda row: row["rms_px"])
+    if rms > 2.5:
+        raise ValueError(f"内参均方根误差 {rms:.2f} 像素，请先核查板位 {worst['view']} 的角点和清晰度")
+    quality.update(views=len(samples), rms_px=float(rms),
+                   crosscheck=lens_crosscheck(size, samples, view_ids, _lens_fit))
     camera = Camera(tuple(size), k, d.ravel(), np.eye(3, 4), np.zeros(3))
-    return camera, {"views": len(samples), "rms_px": float(rms)}
+    return camera, quality
+
+
+class _AmbiguousPose(ValueError):
+    """Both planar branches are plausible. Never choose from the same view alone."""
 
 
 def _planar_pose(camera, points):
@@ -220,7 +243,7 @@ def _planar_pose(camera, points):
     err, i, best = choices[0]
     if len(choices) > 1 and choices[1][0] <= err + max(0.15, 0.15 * err):
         if np.linalg.norm(best.center - choices[1][2].center) > 0.05 * np.linalg.norm(best.center):
-            raise ValueError("平面存在两个接近的解，请加大倾角或使用实测场景点")
+            raise _AmbiguousPose("平面存在两个接近的解，请加大倾角或使用实测场景点")
     r, t = cv2.solvePnPRefineLM(objects, points.uv, camera.matrix, camera.distortion, rv[i], tv[i])
     return _camera(camera, cv2.Rodrigues(r)[0] @ flip, t.ravel())
 
@@ -238,7 +261,7 @@ def fit_board(intrinsics, captures, *, origin=0):
     if len(intrinsics) < 2 or not captures:
         raise ValueError("请至少用两台已知内参的相机采集一次共同板位")
     names = list(intrinsics)
-    initial = []
+    initial, ambiguous = [], []
     for index, samples in enumerate(captures, 1):
         if samples.keys() != intrinsics.keys() or len({s.tag for s in samples.values()}) != 1:
             raise ValueError("各路须同时观察同一块静止标定板或编号相同的标记")
@@ -246,14 +269,34 @@ def fit_board(intrinsics, captures, *, origin=0):
         for name in names:
             try:
                 placement[name] = _planar_pose(intrinsics[name], samples[name])
+            except _AmbiguousPose:
+                if index - 1 not in ambiguous:
+                    ambiguous.append(index - 1)
             except ValueError as exc:
                 raise ValueError(f"板位 {index} · {name}　{exc}") from exc
         initial.append(placement)
     if not 0 <= origin < len(captures):
         raise ValueError("请选择原点板位")
+    if ambiguous:
+        ids = [i for i in range(len(captures)) if i not in ambiguous]
+        anchors = [captures[i] for i in ids]
+        # The same distinct-view test used for sampling also applies to manually
+        # triggered anchors. Repeating the same image adds no geometric evidence.
+        if not any(
+            np.percentile(np.linalg.norm(_project(initial[j][name], obs.xyz) - obs.uv, axis=1), 90)
+            >= 0.015 * max(intrinsics[name].size)
+            for i, j in combinations(ids, 2) for name, obs in captures[i].items()
+        ):
+            raise ValueError(f"板位 {ambiguous[0] + 1}　平面存在两个接近的解，请补采不同倾角的共同板位")
+        # The provisional rig is estimated without any data from ambiguous views.
+        reference, _ = fit_board(intrinsics, anchors)
+        for i in ambiguous:
+            initial[i] = _recover_placement(reference, captures[i], i + 1)
     initial.insert(0, initial.pop(origin))
     captures = list(captures)
     captures.insert(0, captures.pop(origin))
+    numbers = list(range(1, len(captures) + 1))
+    numbers.insert(0, numbers.pop(origin))
     anchor = initial[0][names[0]].extrinsic
     seed = [_pose(c) for c in initial[0].values()]
     for placement in initial[1:]:
@@ -266,17 +309,25 @@ def fit_board(intrinsics, captures, *, origin=0):
         poses = params.reshape(-1, 6)
         cameras = {name: _camera(intrinsics[name], *_unpack(p)) for name, p in zip(names, poses)}
         errors = {name: [] for name in names}
+        per_view = {}
         for j, capture in enumerate(captures):
             r, t = _unpack(poses[len(names) + j - 1]) if j else (np.eye(3), np.zeros(3))
             for name, obs in capture.items():
                 xyz = obs.xyz @ r.T + t
                 cam = cameras[name]
-                if final and np.any(xyz @ cam.extrinsic[2, :3] + cam.extrinsic[2, 3] <= 0):
-                    raise ValueError(f"{name}　板位在镜头后方，请核对角点次序")
-                errors[name].append(_project(cam, xyz) - obs.uv)
+                delta = _project(cam, xyz) - obs.uv
+                if final:
+                    if (np.any(xyz @ cam.extrinsic[2, :3] + cam.extrinsic[2, 3] <= 0)
+                            or (cam.center - t) @ r[:, 2] <= 0):
+                        raise ValueError(f"板位 {numbers[j]} · {name}　板面朝向或深度异常，请核对角点次序")
+                    detail = _errors(np.linalg.norm(delta, axis=1))
+                    per_view.setdefault(str(numbers[j]), {})[name] = detail
+                    if not detail["p95_px"] <= 4:
+                        raise ValueError(f"板位 {numbers[j]} · {name}　重投影误差过大，请核对或补采")
+                errors[name].append(delta)
         joined = {k: np.concatenate(v) for k, v in errors.items()}
         if final:
-            return cameras, {k: _errors(np.linalg.norm(v, axis=1)) for k, v in joined.items()}
+            return cameras, {k: _errors(np.linalg.norm(v, axis=1)) for k, v in joined.items()}, per_view
         return np.concatenate(list(joined.values())).ravel()
 
     params = np.concatenate(seed)
@@ -287,7 +338,7 @@ def fit_board(intrinsics, captures, *, origin=0):
         if not result.success:
             raise ValueError("多板位联合求解未收敛，请核对板面和拍摄顺序")
         params = result.x
-    cameras, errors = residual(params, True)
+    cameras, errors, per_view = residual(params, True)
     for name, values in errors.items():
         if values["p95_px"] > 4 or not np.isfinite(values["p95_px"]):
             raise ValueError(f"{name}　拟合误差过大，请检查机位、板面、内参和镜头锁定")
@@ -297,7 +348,8 @@ def fit_board(intrinsics, captures, *, origin=0):
         baseline_angles.append(np.linalg.norm(np.cross(x, y)) / (np.linalg.norm(x) * np.linalg.norm(y)))
     if not max(baseline_angles) >= np.sin(np.deg2rad(2)):
         raise ValueError("观察方向过于接近，请增大机位间距")
-    return cameras, {"placements": len(captures), "fit": errors}
+    return cameras, {"placements": len(captures), "fit": errors, "placement_fit": per_view,
+                     "resolved_placements": [i + 1 for i in ambiguous]}
 
 
 def fit_scene(intrinsics, pixels, xyz_mm, *, allow_hidden=False):
@@ -359,9 +411,13 @@ def fit_scene(intrinsics, pixels, xyz_mm, *, allow_hidden=False):
             rv, tv = cv2.solvePnPRefineLM(xyz, uv, c.matrix, c.distortion, rv, tv)
             r, t = cv2.Rodrigues(rv)[0], tv.ravel()
         cameras[name] = _camera(c, r, t)
-        errors[name] = _errors(np.linalg.norm(_project(cameras[name], xyz) - uv, axis=1))
+        distances = np.linalg.norm(_project(cameras[name], xyz) - uv, axis=1)
+        errors[name] = _errors(distances)
+        worst = int(np.argmax(distances))
+        errors[name]["worst_point"] = (ids[worst] if allow_hidden else worst) + 1
         if np.any(xyz @ r[2] + t[2] <= 0) or not errors[name]["p95_px"] <= 8:
-            raise ValueError(f"{name}　场景点拟合不稳，请检查单位、选点顺序和镜头内参")
+            raise ValueError(f"{name}　场景点拟合不稳，偏差最大为第 {errors[name]['worst_point']} 点。"
+                             "请检查单位、选点顺序和镜头内参")
     return cameras, dict(scene_mm=np.asarray(xyz_mm).tolist(), image_points=pixels, fit=errors)
 
 
@@ -394,6 +450,36 @@ def _board_from_scene(cameras, group):
     # Rigid alignment with no rescaling. The entered length must still fit.
     rotation = vt.T @ np.diag([1., 1., np.sign(np.linalg.det(vt.T @ u.T))]) @ u.T
     return rotation, b - rotation @ a
+
+
+def _recover_placement(reference, group, number):
+    """Pose of one rigid board against a rig from other unambiguous placements."""
+    from scipy.optimize import least_squares
+
+    seed = _board_from_scene(reference, group)
+    if seed is None:
+        raise ValueError(f"板位 {number}　共同角点不足或无法交会，请增大板面倾角后补采")
+
+    def residual(pose):
+        r, t = _unpack(pose)
+        return np.concatenate([_project(reference[k], v.xyz @ r.T + t) - v.uv for k, v in group.items()]).ravel()
+
+    result = least_squares(residual, np.r_[cv2.Rodrigues(seed[0])[0].ravel(), seed[1]],
+                           loss="soft_l1", f_scale=1., max_nfev=50)
+    if not result.success or not np.isfinite(result.x).all():
+        raise ValueError(f"板位 {number}　各路无法确定一致朝向，请补采")
+    r, t = _unpack(result.x)
+    placement = {}
+    for k, cam in reference.items():
+        rotation = cam.extrinsic[:, :3]
+        fitted = _camera(cam, rotation @ r, rotation @ t + cam.extrinsic[:, 3])
+        obs = group[k]
+        delta = _project(fitted, obs.xyz) - obs.uv
+        if (fitted.center[2] <= 0 or np.any(obs.xyz @ fitted.extrinsic[2, :3] + fitted.extrinsic[2, 3] <= 0)
+                or not np.percentile(np.linalg.norm(delta, axis=1), 95) <= 4):
+            raise ValueError(f"板位 {number} · {k}　与其他共同板位不一致，请检查相机是否移动或重新采集")
+        placement[k] = fitted
+    return placement
 
 
 def fit_board_scene(scene, captures):

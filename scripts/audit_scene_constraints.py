@@ -15,15 +15,20 @@ from scripts.audit_joint_calibration import joint_fit, project_points
 from scripts.audit_wand_calibration import score, synthetic
 
 
-def boards(lenses, truth, seed, scale):
-    """Six fixed placements, with an optional error in the *entered* pitch only."""
+def board_pose(i):
+    rotation = cv2.Rodrigues(np.array([np.pi / 2 + .15 * (i % 3 - 1), .28 * (-1)**i, .12]))[0]
+    return rotation, np.array([(-.54, -.12, .30)[i % 3], .28 * (-1)**i, .58 + .21 * i])
+
+
+def boards(lenses, truth, seed, scale, *, pitch=.029):
+    """Six fixed placements. Scale perturbs the entered pitch only."""
     rng = np.random.default_rng(seed + 1000)
     xy = np.mgrid[1:8, 1:5].T.reshape(-1, 2)
-    xyz = np.column_stack((xy * [.029, -.029], np.zeros(len(xy))))
+    xyz = np.column_stack((xy * [pitch, -pitch], np.zeros(len(xy))))
     observations = []
     for i in range(6):
-        normal = cv2.Rodrigues(np.array([np.pi / 2 + .15 * (i % 3 - 1), .28 * (-1)**i, .12]))[0]
-        world = xyz @ normal.T + [(-.54, -.12, .30)[i % 3], .28 * (-1)**i, .58 + .21 * i]
+        rotation, translation = board_pose(i)
+        world = xyz @ rotation.T + translation
         uv = project_points(lenses, truth, world)
         uv += rng.normal(0., .25, size=uv.shape)
         observations.append({str(j): Detection(xyz * scale, row) for j, row in enumerate(uv)})

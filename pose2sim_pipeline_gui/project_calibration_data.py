@@ -304,7 +304,10 @@ def solve(settings, frames, sizes, lenses=None, lens_info=None):
                 obs = f.observe(objects(settings, f.kind), size)
                 observations.append(obs)
                 evidence[f.kind].append(f.label(obs))
-            cameras[name], quality["intrinsics"][name] = fit_intrinsics(size, observations)
+            try:
+                cameras[name], quality["intrinsics"][name] = fit_intrinsics(size, observations)
+            except ValueError as exc:
+                raise ValueError(f"{name}　{exc}") from exc
         rows = [f for f in accepted if f.kind == "extrinsics"]
         if len(rows) != 1:
             raise ValueError(f"{name} 请只采纳一幅外参画面，各路必须拍到同一组固定参照点")

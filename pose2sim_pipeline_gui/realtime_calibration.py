@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 from .inline_panel import present_inline
 from .realtime_board import BoardSeries
 from .realtime_board_panel import BoardPanel
+from .realtime_calibration_checks import lens_summary
 from .lab_ui import (
     box,
     btn,
@@ -260,6 +261,13 @@ def _summary(meta):
 def _describe(meta):
     lines = [_summary(meta)]
     quality = meta["quality"]
+    if quality.get("resolved_placements"):
+        lines.append("结合其余板位核对朝向　板位 " + "、".join(map(str, quality["resolved_placements"])))
+    lenses = quality.get("intrinsics")
+    if isinstance(lenses, dict):
+        for name, check in lenses.items():
+            if isinstance(check, dict) and (summary := lens_summary(check)):
+                lines.append(f"{camera_name(name)}　内参{summary}")
     if "scene_mm" in quality:
         lines.append(f"场景点 {len(quality['scene_mm'])} 个　拟合重投影误差")
     if "placements" in quality and "board_fit" not in quality:
@@ -640,6 +648,8 @@ class CalibrationDialog(BoardPanel, QDialog):
     def show_method(self, method):
         if self.pending:
             return
+        if method != "review":
+            self.confirmed.setChecked(False)
         self._pause_auto()
         if self.clock.isActive():
             self._toggle_samples()
@@ -1000,7 +1010,8 @@ class CalibrationDialog(BoardPanel, QDialog):
         except ValueError as exc:
             self._fail(exc)
 
-    def _use_lens(self, cameras, observed, quality):
+    def _use_lens(self, cameras, observed, quality, *, from_board=False):
+        self.lens_from_board = from_board
         self.intrinsics = cameras
         self.observed = observed
         self.lens_quality = quality
@@ -1290,7 +1301,7 @@ class CalibrationDialog(BoardPanel, QDialog):
         return True
 
     def _apply(self):
-        if not self.proposal or not self.confirmed.isChecked():
+        if self.pending or self.page != "review" or not self.proposal or not self.confirmed.isChecked():
             return
         cameras, meta = self.proposal
         issues = camera_issues(cameras, meta, self.snapshot())

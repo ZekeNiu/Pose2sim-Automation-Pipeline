@@ -930,35 +930,54 @@ class CapturePage(QWidget):
         self.clock_target.show()
 
     def report(self):
+        from PySide6.QtWidgets import QStackedWidget
+        from .capture_summary import capture_summary
+        from .timing_report import ReportView
+
         rec = self.record
         if not rec:
             return
-        dlg, layout = prompt(self, "采集记录", 640)
+        dlg, layout = prompt(self, "采集记录", 680)
+        pages = QStackedWidget()
+        report = ReportView("采集概览")
         body = QPlainTextEdit()
+        body.setAccessibleName("原片明细")
         body.setReadOnly(True)
-        body.setPlainText(timing_report(rec))
-        layout.addWidget(body)
-        dlg.resize(700, 555)
+        pages.addWidget(report)
+        pages.addWidget(body)
+        layout.addWidget(pages, 1)
+        dlg.resize(820, 590)
         capture = rec["capture"]
         folder = self.store.evidence(self.host.need(), capture)
+
+        def refresh(current):
+            report.show_report(capture_summary(current))
+            body.setPlainText(timing_report(current))
+
+        def toggle():
+            pages.setCurrentIndex(1-pages.currentIndex())
+            details.setText("返回概览" if pages.currentIndex() else "原片明细")
+
+        refresh(rec)
+        details = btn("原片明细", toggle, kind="flat")
 
         def save(values, result):
             for d, pair in values.items():
                 self.store.event(capture, d, kind="visual", first_ms=pair[0], last_ms=pair[1],
                                  spread_ms=result, method="manual_screen")
-            body.setPlainText(timing_report(self.store.status(capture)))
+            refresh(self.store.status(capture))
 
         check_btn = btn("录入共同画面时码", lambda: visual_check(dlg, rec, save))
         check_btn.setEnabled(not rec.get("read_only") and len(rec["devices"]) >= 2)
         def compare():
             from .inline_panel import present_inline
             from .realtime_alignment import AlignmentDialog
-            dialog = AlignmentDialog(dlg,self.host.need())
+            dialog = AlignmentDialog(dlg, self.host.need(), record=rec)
             dialog.setAttribute(Qt.WA_DeleteOnClose)
             present_inline(dlg, dialog)
         alignment = btn("视频同步",compare)
         alignment.setEnabled(check_btn.isEnabled() and not rec.get("historical"))
-        layout.addWidget(box(btn("查看时间文件", lambda: self.host.open_path(folder)),check_btn,alignment,None,
+        layout.addWidget(box(details, btn("查看时间文件", lambda: self.host.open_path(folder)), None, check_btn, alignment,
                              btn("关闭", dlg.close)))
         dlg.exec()
 
@@ -1148,7 +1167,9 @@ class CapturePage(QWidget):
             self.summary.setText(status)
         elif active:
             ready = sum(ctl.ready(d) for d in a["cameras"])
-            self.summary.setText(f"已就绪 {ready}/{len(a['cameras'])} 台")
+            count = len(a["cameras"])
+            cue = "　开录后拍两次手，结束前再拍一次" if ready == count and count > 1 else ""
+            self.summary.setText(f"已就绪 {ready}/{count} 台" + cue)
             self.secondary.setText("取消准备")
             show_secondary = True
             self.main.setText("开始全部录像")

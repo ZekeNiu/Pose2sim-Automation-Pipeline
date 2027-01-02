@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QLabel, QSizePolicy, QStackedWidget
 from PySide6.QtCore import QSignalBlocker
 
 from .models import PipelineSettings
-from .analysis_options import MODEL_NAMES, POINT_NAMES, PRESETS, association_points, model_family
+from .analysis_options import MODEL_NAMES, POINT_NAMES, PRESETS, association_points, model_family, supports_mirror_pose
 from .lab_ui import box, btn, check, col, combo, edit, form, label, line, note, tabs
 
 
@@ -89,6 +89,7 @@ class AnalysisEditor:
         self.skip = check("已硬件同步")
         self.manual = check("选人和同步点")
         self.save_overlay = check("保存识别视频")
+        self.mirror_pose = check("镜像融合")
         self.augment = check("增强标记点")
         self.sym = check("左右对称缩放")
         self.feet = check("整体平移至地面")
@@ -163,6 +164,8 @@ class AnalysisEditor:
             ("推理模式", self.speed, "speed"),
             ("同步事件 · s", self.sync, "sync"),
         )
+        self.mirror_row = toggle("mirror_pose")
+        self.pose_form.layout().insertRow(2, self.mirror_row)
         self.sync_state = label("", "status", True)
         self.sync_note = box((self.sync_state, 1), self.option_help("timing"), gap=3)
         self.review_note = box(label("沿用已校对的二维姿态", "status"), self.option_help("review"), None, gap=3)
@@ -276,6 +279,7 @@ class AnalysisEditor:
             "multi_person": self.multi,
             "manual_sync_selection": self.manual,
             "save_overlay_video": self.save_overlay,
+            "mirror_pose": self.mirror_pose,
             "marker_augmentation": self.augment,
             "feet_on_floor": self.feet,
             "right_left_symmetry": self.sym,
@@ -421,6 +425,7 @@ class AnalysisEditor:
         self.interval.setText(
             str(PRESETS[preset][1] if preset in PRESETS else self.settings.detection_interval or 4)
         )
+        self.adjust_options()
 
     def _change_model(self):
         if self._loading:
@@ -476,6 +481,9 @@ class AnalysisEditor:
         sync = self.uses_motion_sync()
         matching = not (d2 or self._associated or self.multi.isChecked())
         manual = self.manual.isChecked()
+        mirror = detect and supports_mirror_pose(self.pose.currentData(), self.speed.currentData())
+        _show_row(self.pose_form, self.mirror_row, mirror)
+        self.mirror_pose.setEnabled(mirror)
         self.identify_heading.setText("识别与同步" if detect and sync else "姿态识别" if detect else "校对结果")
         self.review_note.setVisible(not detect)
         self.sync_buttons.setVisible(not timing and not d2)
@@ -558,6 +566,8 @@ class AnalysisEditor:
         enabled = set()
         if detect:
             enabled.update(("pose", "speed", "interval", "min_pose", "save_overlay", "tracker"))
+            if mirror:
+                enabled.add("mirror_pose")
         if sync:
             enabled.update(("sync_points", "min_sync", "sync_hz"))
             if windowed:
@@ -647,6 +657,8 @@ class AnalysisEditor:
             _select(w, getattr(s, attr), title)
         for attr, w in self._checks.items():
             w.setChecked(getattr(s, attr))
+        if not supports_mirror_pose(s.pose_model, s.speed_preset):
+            self.mirror_pose.setChecked(False)
         for attr, (w, _, _, _) in self._numeric.items():
             value = getattr(s, attr)
             if value is None and attr == "detection_interval":
@@ -671,6 +683,11 @@ class AnalysisEditor:
 
         data = {attr: w.currentData() for attr, w in self._combos.items()}
         data.update({attr: w.isChecked() for attr, w in self._checks.items()})
+        if not supports_mirror_pose(data["pose_model"], data["speed_preset"]):
+            unchanged = (data["pose_model"], data["speed_preset"]) == (
+                self.settings.pose_model, self.settings.speed_preset
+            )
+            data["mirror_pose"] = self.settings.mirror_pose if unchanged else False
         for attr, (w, name, integer, key) in self._numeric.items():
             if key not in self._recommended:
                 data[attr] = getattr(self.settings, attr)
@@ -701,6 +718,7 @@ class AnalysisEditor:
                 "detection_interval",
                 "pose_confidence",
                 "save_overlay_video",
+                "mirror_pose",
                 "multi_person",
                 "skip_synchronization",
             }

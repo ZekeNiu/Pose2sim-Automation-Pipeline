@@ -57,6 +57,58 @@ def test_read_mot_excludes_translation_columns(tmp_path: Path) -> None:
     assert angle_columns(mot.frame) == ["pelvis_tilt", "hip_flexion_l", "knee_angle_l", "ankle_angle_l"]
 
 
+def test_quality_only_uses_current_motion_and_its_time_grid(tmp_path: Path) -> None:
+    from pose2sim_pipeline_gui.analysis_quality import audit_trial
+    from pose2sim_pipeline_gui.report_metrics import marker_fit
+
+    folder = tmp_path / "kinematics"
+    folder.mkdir()
+    one, two = folder / "trial_P1.mot", folder / "trial_P2.mot"
+    for motion in (one, two):
+        motion.write_text(SAMPLE_MOT, encoding="utf-8")
+    (folder / "_ik_marker_errors.sto").write_text(SAMPLE_MARKER_ERRORS, encoding="utf-8")
+    (folder / "unrelated_ik_marker_errors.sto").write_text(SAMPLE_MARKER_ERRORS, encoding="utf-8")
+    assert marker_fit(one, [0, .1]) is None
+    audit_trial(tmp_path)
+    table = report_module.quality_diagnostics_for_project(tmp_path).table
+    assert table["指标"].tolist().count("标记拟合") == 1
+    assert "平均 RMS" not in table.to_string()
+    assert "无法对应" in table.to_string()
+    (folder / "trial_P1_ik_marker_errors.sto").write_text(SAMPLE_MARKER_ERRORS, encoding="utf-8")
+    (folder / "trial_P2_ik_marker_errors.sto").write_text(
+        SAMPLE_MARKER_ERRORS.replace("0.1 0.1400", "0.2 0.1400"), encoding="utf-8")
+    table = report_module.quality_diagnostics_for_project(tmp_path).table
+    good = table[table["指标"] == "IK 标记拟合 · trial_P1.mot"]
+    assert len(good) == 1 and good.iloc[0]["当前值"] == "平均 RMS 14.67 cm，最大值 75.69 cm"
+    assert table[table["指标"] == "标记拟合"].iloc[0]["当前值"] == "无法对应　trial_P2.mot"
+    selected = report_module._parse_quality_diagnostics(tmp_path, selected=two).table
+    assert "trial_P1.mot" not in selected.to_string()
+    assert "平均 RMS" not in selected.to_string()
+
+
+def test_marker_fit_rejects_stale_or_non_increasing_times(tmp_path: Path) -> None:
+    import os
+    from pose2sim_pipeline_gui.report_metrics import marker_fit
+
+    folder = tmp_path / "kinematics"
+    folder.mkdir()
+    motion = folder / "demo.mot"
+    motion.write_text(SAMPLE_MOT, encoding="utf-8")
+    errors = folder / "_ik_marker_errors.sto"
+    errors.write_text(SAMPLE_MARKER_ERRORS, encoding="utf-8")
+    assert marker_fit(motion, [0, .1]) is not None
+    old = motion.stat().st_mtime_ns - 5_000_000_000
+    os.utime(errors, ns=(old, old))
+    assert marker_fit(motion, [0, .1]) is None
+    assert "无法对应" in report_module.quality_diagnostics_for_project(tmp_path).table.to_string()
+    # Duplicate times can agree to within the numerical tolerance and still be invalid.
+    errors.write_text(SAMPLE_MARKER_ERRORS.replace("0.1 0.1400", "0.0 0.1400"), encoding="utf-8")
+    assert marker_fit(motion, [0, .000001]) is None
+    errors.write_text(SAMPLE_MARKER_ERRORS.replace("0.1 0.1400", "0.000001 0.1400"), encoding="utf-8")
+    assert marker_fit(motion, [0, 0]) is None
+    assert marker_fit(motion, [0, -.000001]) is None
+
+
 def test_generate_reports_from_mot() -> None:
     project_dir = PROJECTS_DIR / "_test_report"
     output_dir = OUTPUTS_DIR / "_test_report"
