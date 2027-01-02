@@ -19,6 +19,10 @@ from .realtime_mono import MODEL_ID, MonoWorker, mono_available
 
 __all__ = ["Vision", "METRICS", "mono_available"]
 _DETECT_INTERVALS = {"fast": 8, "balanced": 4, "accurate": 2}
+# RTMPose expands a detection by 1.25 before correcting its aspect ratio.
+# Use at most half the extra space on each side for detector jitter.
+_CROP_PADDING = (1.25 - 1.0) / 2.0
+_CROP_MARGIN = _CROP_PADDING / 2.0
 _TORSO = {"LShoulder", "RShoulder", "LHip", "RHip"}
 _BONES = [
     (s + a, s + b)
@@ -30,6 +34,7 @@ _BONES = [
 @dataclass
 class _Track:
     box: np.ndarray
+    crop: np.ndarray
     shape: tuple
     stamp: float
     index: int
@@ -37,6 +42,15 @@ class _Track:
     until_detect: int
     points: dict
     identity: int
+
+
+@dataclass
+class _Miss:
+    stamp: float
+    index: int
+    reason: str
+    delay: float
+    probe_next: bool
 
 
 def _iou(box, other):
@@ -65,12 +79,29 @@ def _select_box(boxes, previous):
     return valid[index], ""
 
 
-def _identity_jump(previous, points, box):
+def _torso_shift(previous, points, box):
     common = _TORSO & previous.keys() & points.keys()
     if len(common) < 2:
-        return False
+        return 0.0
     displacement = np.median([math.dist(previous[k], points[k]) for k in common])
-    return displacement > 0.35 * np.linalg.norm(box[2:] - box[:2])
+    return float(displacement / math.dist(box[2:], box[:2]))
+
+
+def _pose_crop(box, track, detections):
+    """Keep a stable sampling grid for small box fluctuations, never reuse pixels or points."""
+    if track is None or detections != 1 or len(track.points) != len(HALPE_26):
+        return box
+    # Compare to the actual crop, not the latest detection. A series of
+    # individually small shifts must still move the crop as the person moves.
+    anchor = track.crop
+    limit = (anchor[2:] - anchor[:2]) * _CROP_MARGIN
+    # A joint close to the frame boundary may leave the image. Recenter
+    # there, even for small movements. Detectors can include empty margins.
+    size = track.shape[1::-1]
+    points = np.asarray(list(track.points.values()))
+    if np.any(points < limit) or np.any(points + limit > size):
+        return box
+    return anchor if np.all(np.abs(box - anchor).reshape(2, 2) <= limit) else box
 
 
 def _pose_inputs(model, crops):
@@ -113,7 +144,7 @@ class _Tracking:
 
     def predict(self, images, times, indices):
         candidates, scores, poses, views = {}, {}, {}, {}
-        pending, refresh = {}, []
+        pending, refresh, detections = {}, [], {}
         interval = self.options.detect_every
         for name, image in images.items():
             poses[name], scores[name] = {}, {}
@@ -128,10 +159,10 @@ class _Tracking:
                 track = None
                 self.tracks.pop(name)
             missed = self.missed.pop(name, None)
-            if missed is not None and 0 < t - missed[0] < missed[3] and index > missed[1]:
+            if missed and not missed.probe_next and 0 < t - missed.stamp < missed.delay and index > missed.index:
                 # Do not spend every frame detecting a crowd/empty image at the
                 # expense of the other cameras. Never repeat a stale skeleton.
-                view["reason"] = missed[2]
+                view["reason"] = missed.reason
                 self.missed[name] = missed
                 continue
             detect = track is None or track.until_detect <= 1 or t - track.detected >= min(0.2, interval / 30)
@@ -160,17 +191,27 @@ class _Tracking:
                 if error:
                     view["reason"] = error
                     self.tracks.pop(name, None)
-                    # Repeatedly detecting a crowd on several slow views can consume
-                    # the entire frame budget. Back off only after consecutive failures.
-                    retry = 0.075
-                    if len(images) > 2 and missed and index > missed[1] and 0 < t - missed[0] < 0.5:
-                        retry = min(0.225, missed[3] * 2)
-                    self.missed[name] = t, index, error, retry
-                    view["retry_s"] = retry
+                    # After an isolated empty refresh, permit one new acquisition
+                    # on the next frame. A second miss keeps the original deadline
+                    # so a long absence doesn't delay the regular search.
+                    empty = not view["detections"]
+                    recent = missed and index > missed.index and 0 < t - missed.stamp < 0.5
+                    if empty and recent and missed.probe_next and t - missed.stamp < missed.delay:
+                        missed.probe_next = False
+                        self.missed[name] = missed
+                        view["retry_s"] = missed.delay - (t - missed.stamp)
+                    else:
+                        retry = min(0.225, missed.delay * 2) if len(images) > 2 and recent else 0.075
+                        probe = track is not None and empty
+                        self.missed[name] = _Miss(t, index, error, retry, probe)
+                        view["retry_s"] = 0.0 if probe else retry
                     continue
+                crop = _pose_crop(box, track, view["detections"])
             else:
                 box = track.box
-            candidates[name] = (image, box)
+                crop = track.crop
+            detections[name] = box
+            candidates[name] = (image, crop)
         crops = list(candidates.values())
         predictions = None
         if self.batch and len(crops) > 1:
@@ -181,7 +222,8 @@ class _Tracking:
                 self.batch = False
         if predictions is None:
             predictions = [self.model.pose_model(image, bboxes=[box]) for image, box in crops]
-        for (name, (image, box)), (xy, score) in zip(candidates.items(), predictions):
+        for (name, (image, crop)), (xy, score) in zip(candidates.items(), predictions):
+            box = detections[name]
             if xy.shape != (1, len(HALPE_26), 2) or score.shape != (1, len(HALPE_26)):
                 raise ValueError("当前模型的输出与 HALPE26 不符。")
             h, w = image.shape[:2]
@@ -195,8 +237,20 @@ class _Tracking:
             view = views[name]
             if len(points) < 5 or not points.keys() & _TORSO:
                 view["reason"] = "可见关键点不足"
-            elif track and _identity_jump(track.points, points, box):
-                view["reason"] = "目标位置突变，正在重新识别"
+            elif track:
+                shift = _torso_shift(track.points, points, box)
+                if shift > 0.35:
+                    view["reason"] = "目标位置突变，正在重新识别"
+                elif shift > _CROP_PADDING and len(points) < len(track.points) and "detections" not in view:
+                    # Sudden displacement plus lost landmarks can be a second
+                    # person in the crop. Verify on this image before accepting
+                    # the pose. A clear fast-moving subject keeps its raw points.
+                    boxes = self.model.det_model(image)
+                    checks = [] if boxes is None else boxes
+                    view["verification_detections"] = len(checks)
+                    _, error = _select_box(checks, box)
+                    if error or len(checks) != 1:
+                        view["reason"] = error or "目标不明确，请分开站位"
             if "reason" in view:
                 self.tracks.pop(name, None)
                 continue
@@ -205,6 +259,8 @@ class _Tracking:
             identity = track.identity if track else self.serial
             poses[name] = points
             view.update(track=identity, valid=len(points), box=box.tolist())
+            if crop is not box:
+                view["pose_crop"] = crop.tolist()
             index = indices[name]
             if track is None:
                 # Spread periodic detector refreshes across views, without waiting
@@ -213,7 +269,7 @@ class _Tracking:
             else:
                 remaining = interval if "detections" in view else track.until_detect - 1
             detected = times[name] if "detections" in view else track.detected
-            self.tracks[name] = _Track(box, image.shape, times[name], index, detected, remaining, points, identity)
+            self.tracks[name] = _Track(box, crop, image.shape, times[name], index, detected, remaining, points, identity)
         return poses, scores, views
 
 
@@ -296,6 +352,9 @@ class Vision:
             detect_every=options.detect_every,
             redetect_s=min(0.2, options.detect_every / 30),
             missing_retry_s=0.075,
+            first_empty_refresh_retry_s=0.0,
+            pose_crop_margin=_CROP_MARGIN,
+            partial_pose_verify_shift=_CROP_PADDING,
             max_retry_s=0.225,
         )
         for package in (

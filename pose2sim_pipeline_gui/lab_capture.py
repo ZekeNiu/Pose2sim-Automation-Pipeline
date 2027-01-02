@@ -1168,7 +1168,7 @@ class CapturePage(QWidget):
         elif active:
             ready = sum(ctl.ready(d) for d in a["cameras"])
             count = len(a["cameras"])
-            cue = "　开录后拍两次手，结束前再拍一次" if ready == count and count > 1 else ""
+            cue = "　请让各机位都能拍到同一动作" if ready == count and count > 1 else ""
             self.summary.setText(f"已就绪 {ready}/{count} 台" + cue)
             self.secondary.setText("取消准备")
             show_secondary = True

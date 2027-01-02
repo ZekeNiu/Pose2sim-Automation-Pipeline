@@ -319,7 +319,9 @@ def solve(settings, frames, sizes, lenses=None, lens_info=None):
         placements[name] = obs
         pixels[name] = [f.points[j] for j in range(len(world))]
     if scene:
-        fitted, report = fit_scene(cameras, pixels, world * 1000, allow_hidden=True)
+        fitted, report = fit_scene(cameras, pixels, world * 1000, allow_hidden=True,
+                                   lens_quality=quality["intrinsics"])
+        quality["scene_coverage"] = report["scene_coverage"]
         quality["axes"] = "measured_xyz"
     else:
         fitted, report = fit_board(cameras, [placements])

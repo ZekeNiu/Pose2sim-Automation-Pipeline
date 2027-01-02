@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 from .inline_panel import present_inline
 from .realtime_board import BoardSeries
 from .realtime_board_panel import BoardPanel
-from .realtime_calibration_checks import lens_summary
+from .realtime_calibration_checks import coverage_hint, lens_summary
 from .lab_ui import (
     box,
     btn,
@@ -282,6 +282,8 @@ def _describe(meta):
         lines.append(
             f"{camera_name(k)}　中位数 {r['median_px']:.2f} 像素　第 95 百分位 {r['p95_px']:.2f} 像素"
         )
+        if hint := coverage_hint(quality.get("scene_coverage", {}).get(k)):
+            lines.append(hint)
     if "board_fit" in quality:
         lines.append(f"共同板位 {quality['placements']} 组　拟合重投影误差")
         for k, r in quality["board_fit"].items():
@@ -1116,8 +1118,10 @@ class CalibrationDialog(BoardPanel, QDialog):
         except ValueError as exc:
             return self._fail(exc)
 
+        lens_quality = self.lens_quality
+
         def solve():
-            scene = fit_scene(cameras, pixels, xyz, allow_hidden=True)
+            scene = fit_scene(cameras, pixels, xyz, allow_hidden=True, lens_quality=lens_quality)
             if joint:
                 return [fit_board_scene(scene, placements), scene]
             return [scene]

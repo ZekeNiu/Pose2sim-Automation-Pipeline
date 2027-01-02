@@ -18,6 +18,7 @@ from .lab_metrics import paired_model
 from .live_sources import pairing_warnings
 from .report_metrics import marker_fit, summarize, rom_difference
 from .report_space import origin_series
+from .report_subframe import AlignmentRecord, alignment_record
 from .mot import angle_columns, read_mot
 from .paths import assert_under_workspace
 from .results_export import export_pose2sim_outputs
@@ -29,6 +30,7 @@ class QualityDiagnostic:
     summary: str
     sections: dict[str, list[str]]
     table: pd.DataFrame
+    alignment: AlignmentRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -413,7 +415,14 @@ def _parse_quality_diagnostics(project_dir: Path, *, selected: Path | None = Non
                 "建议": "查看 Pose2Sim 原始日志、叠加视频和 OpenSim 输出。",
             }
         )
-    return QualityDiagnostic(confidence=confidence, summary=summary, sections=sections, table=pd.DataFrame(rows))
+    alignment = alignment_record(project_dir)
+    if alignment:
+        # Provenance is descriptive. It must not change the quality grade.
+        rows[:0] = [{"类别": "同步", "指标": title, "当前值": value, "解释": detail, "建议": "",
+                     "等级": "未知", "合理区间": "", "谨慎区间": ""}
+                    for title, value, detail in alignment.quality_rows()]
+    return QualityDiagnostic(confidence=confidence, summary=summary, sections=sections,
+                             table=pd.DataFrame(rows), alignment=alignment)
 
 
 def _select_report_video_sources(project_dir: Path) -> list[ReportVideo]:
@@ -697,6 +706,7 @@ def generate_reports(project_dir: Path, output_dir: Path, *, selected: Path | No
     reports_dir.mkdir(parents=True, exist_ok=True)
     videos = [] if selected else _copy_report_videos(project_dir, reports_dir / "media")
     diagnostics = _parse_quality_diagnostics(project_dir, selected=selected)
+    alignment = diagnostics.alignment
     subjects, work, records = [], [], []
     for index, path in enumerate(mot_files, start=1):
         mot = read_mot(path)
@@ -738,6 +748,7 @@ def generate_reports(project_dir: Path, output_dir: Path, *, selected: Path | No
         "LOGO": base64.b64encode(icon.getvalue()).decode("ascii"),
         "ALERT": html.escape(warning),
         "PROJECT": html.escape(project_dir.name),
+        "ALIGNMENT": "　·　" + html.escape(alignment.label) if alignment else "",
         "DATA": payload,
         "VIDEO": _video_grid(videos),
         "QUALITY": diagnostics.table[["类别", "指标", "当前值", "解释", "建议"]].to_html(index=False, border=0),
@@ -745,6 +756,8 @@ def generate_reports(project_dir: Path, output_dir: Path, *, selected: Path | No
     page = re.sub(r"@@(\w+)@@", lambda m: parts[m[1]], template)
     for record in records:
         record["帧号异常提示"] = warning
+        if alignment:
+            record["对齐方法"] = alignment.method
     excel, web = reports_dir / (name + ".xlsx"), reports_dir / (name + ".html")
     with tempfile.TemporaryDirectory(dir=reports_dir) as temp:
         book = Path(temp) / "report.xlsx"

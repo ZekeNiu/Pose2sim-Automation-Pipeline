@@ -381,10 +381,14 @@ class LabWindow(TrialFlow, QMainWindow):
         self.prev.setEnabled(not self.busy and i > 0)
         self.next.setVisible(i == Page.ENVIRONMENT)
         self.next.setEnabled(not self.busy and i + 1 < len(self.nav) and self.nav[i + 1].isEnabled())
-        self.required(self.save_button, selected and not self.batch, "请先选单个项目")
+        comparison = bool(selected and (trial / "source/subframe.json").is_file())
+        self.required(self.save_button, selected and not self.batch and not comparison,
+                      "请在原分析试次调整设置" if comparison else "请先选单个项目")
         self.required(self.setup.cal_choices[2], selected and not self.batch, "请先选择单次项目")
         self.required(self.open_folder, selected, "请先选择项目")
-        self.required(self.edit_top, paths, "请先导入录像")
+        self.required(self.edit_top, paths and not comparison,
+                      "请在原分析试次中校对关键点" if comparison else "请先导入录像")
+        self.edit_top.setVisible(not comparison and (i == Page.ANALYSIS or (i == Page.RESULTS and bool(paths))))
         self.required(self.preview_camera, has_capture, "请先添加设备或填写地址")
         for j, valid in enumerate([True, replayable or has_project_video, paths, mot or self.report_available]):
             self.required(
@@ -417,7 +421,7 @@ class LabWindow(TrialFlow, QMainWindow):
         required_cal = pending_cal and not mot and not self.workspace.status().has_calibration_source
         timing = bool(selected and self.capture_record and not mot)
         self.compute_btn.setText("核对标定" if required_cal else "开始分析")
-        self.full_run.setVisible(bool(selected and (mot or has_trc or (trial / "pose").is_dir())))
+        self.full_run.setVisible(bool(selected and not comparison and (mot or has_trc or (trial / "pose").is_dir())))
         self.recompute_help.setVisible(not self.full_run.isHidden())
         multiple = bool(selected and not self.batch and len(paths) > 1)
         may_sync = (multiple and self.recordings_ready and
@@ -439,13 +443,14 @@ class LabWindow(TrialFlow, QMainWindow):
             )
             self.video.timing_state.setText(summary)
             self.video.timing_state.setToolTip(summary)
-        self.original_btn.setVisible(not required_cal and not timing)
+        self.original_btn.setVisible(not comparison and not required_cal and not timing)
         self.to_video.setVisible(not pending_cal)
         self.required(self.to_video, selected and not pending_cal, "请先完成校准")
         self.required(self.original_btn, ready and has_config, reason if not ready else "请先保存设置")
         self.required(self.compute_btn, ready, reason)
         self.required(self.reload_all, len(paths) >= 2, "重新计算至少需要两路原片")
-        self.required(self.config_btn, selected and not self.batch, "批处理使用原配置")
+        self.required(self.config_btn, selected and not self.batch and not comparison,
+                      "请在原分析试次调整设置" if comparison else "批处理使用原配置")
         self.required(
             self.history_btn, selected and (WORKSPACE_ROOT / ".lab/history" / self.workspace.name).exists(), "暂无历史结果"
         )
@@ -837,6 +842,7 @@ class LabWindow(TrialFlow, QMainWindow):
 
     def reload_project(self, *, keep_fields=False):
         w = self.workspace
+        method = self.setup.alignment.currentData() if keep_fields else None
         self.folder = w.name.rpartition("/")[0]
         self.refresh_picker()
         status = w.status()
@@ -863,6 +869,8 @@ class LabWindow(TrialFlow, QMainWindow):
             self.record.setChecked(False)
             self.full_run.setChecked(False)
         self.change_trial()
+        if method and self.setup.alignment.isEnabled():
+            self.setup.alignment.setCurrentIndex(self.setup.alignment.findData(method))
         self.prefs.setValue("recent", w.name)
         self.prefs.sync()
         self.message("")
@@ -1099,6 +1107,13 @@ class LabWindow(TrialFlow, QMainWindow):
                 self.analysis_issue = f"请先核对拍摄记录。{exc}"
         self.setup.set_analysis_context(files, reviewed=is_revision(self.trial), batch=self.batch,
                                         synchronized=synchronized(self.trial), needs_timing=bool(self.capture_record))
+        if (self.trial / "source/subframe.json").is_file():
+            from .subframe import read_summary
+            try:
+                record = read_summary(self.trial)
+                self.setup.alignment.setCurrentIndex(self.setup.alignment.findData(record["strategy"]))
+            except (ValueError, OSError, TypeError, KeyError):
+                self.analysis_issue = "无法读取对齐记录，请核对原分析。"
         if self.setup.initial is not None:
             self.setup.initial.skip_synchronization = self.setup.skip.isChecked()
 
@@ -1219,8 +1234,29 @@ class LabWindow(TrialFlow, QMainWindow):
 
     def analyze(self, existing=False, calibration_only=False, *, timing_checked=False):
         from .pose_editor import is_revision
+        from .analysis_flow import selected_alignment, run_aligned
 
         w = self.need()
+        method = "original" if existing or calibration_only else selected_alignment(self)
+        if (w.project_dir / "source/subframe.json").is_file():
+            if calibration_only:
+                self.message("请在原分析试次核对标定。")
+                return
+            from .subframe import read_summary
+            from .subframe_trial import base_workspace
+            unchanged = self.setup.read() == self.setup.initial and not self.estimate_force.isChecked()
+            if unchanged and read_summary(w.project_dir)["strategy"] == method:
+                self.view_report()
+                return
+            base = base_workspace(w)
+            self.choose_name(base.name, keep_fields=True)
+            if self.workspace.name != base.name:
+                return
+            if unchanged and method == "original" and base.status().has_kinematics:
+                self.view_report()
+            else:
+                self.analyze(existing=existing, timing_checked=True)
+            return
         status = w.status()
         reviewed = not calibration_only and is_revision(w.project_dir)
         if not calibration_only and (not reviewed or status.is_batch):
@@ -1270,6 +1306,13 @@ class LabWindow(TrialFlow, QMainWindow):
         skip = self.setup.skip.isChecked()
         full = self.full_run.isChecked()
         previous = status.has_kinematics or status.has_pose or status.has_pose_3d
+        if method != "original":
+            if self.setup.frame_start.text().strip() or self.setup.frame_end.text().strip():
+                raise ValueError("对齐需要完整录像，请清空分析帧范围或选择原帧配对。")
+            if status.has_kinematics and not full and not preview and self.setup._synchronized:
+                force = self.optional_force.settings() if self.estimate_force.isChecked() else None
+                run_aligned(self, w, method, force)
+                return
         if reviewed:
             if not confirm(
                 self,
@@ -1310,6 +1353,9 @@ class LabWindow(TrialFlow, QMainWindow):
                 return
             self.console.hide()
             self.reload_project()
+            if method != "original":
+                run_aligned(self, w, method, force)
+                return
             if calibration_only:
                 self.confirmed_calibration = self.calibration_key()
             self.message(

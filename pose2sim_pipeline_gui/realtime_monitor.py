@@ -1462,7 +1462,7 @@ class Monitor(QDialog):
             if issue:
                 msg += "　" + issue
             elif s.raw and len(s.views) > 1:
-                msg += "　开录后拍两次手，结束前再拍一次"
+                msg += "　请让各机位都能拍到同一动作"
         elif s.recording:
             count = sum(
                 self.control.phone(d).online

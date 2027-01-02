@@ -6,6 +6,46 @@ import cv2
 import numpy as np
 
 
+def image_coverage(size, samples):
+    """Image support of real calibration corners, without interpolating a mask."""
+    pixels = np.concatenate([s.uv for s in samples]).astype(np.float32)
+    return dict(size=list(map(int, size)), hull=cv2.convexHull(pixels).reshape(-1, 2).tolist())
+
+
+def scene_coverage(size, lens, pixels):
+    support = lens.get("image_coverage") if isinstance(lens, dict) else None
+    if not isinstance(support, dict) or support.get("size") != list(size):
+        return None
+    try:
+        hull = np.asarray(support.get("hull"), dtype=np.float32)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if hull.ndim != 2 or hull.shape[1] != 2 or len(hull) < 3 or not np.isfinite(hull).all():
+        return None
+    outside = []
+    count = 0
+    for number, p in enumerate(pixels, 1):
+        if p is None:
+            continue
+        count += 1
+        distance = cv2.pointPolygonTest(hull, tuple(map(float, p)), True)
+        if distance < -.5:
+            outside.append((distance, number))
+    if not outside:
+        return dict(count=count, outside=[])
+    farthest = min(outside)[1]
+    x, y = np.clip(np.floor(np.asarray(pixels[farthest-1]) / size * 3).astype(int), 0, 2)
+    area = (("左上", "上方", "右上"), ("左侧", "中央", "右侧"), ("左下", "下方", "右下"))[y][x]
+    return dict(count=count, outside=[i for _, i in outside], farthest=farthest, area=area)
+
+
+def coverage_hint(info):
+    if not info or not info.get("outside"):
+        return ""
+    return (f"{len(info['outside'])}/{info['count']} 个点超出内参采样区，"
+            f"可在画面{info['area']}第 {info['farthest']} 点附近补拍标定板。")
+
+
 def validate_samples(samples, view_ids):
     if len(view_ids) != len(samples) or len(set(view_ids)) != len(samples):
         raise ValueError("板位编号缺失或重复，请重新核对")

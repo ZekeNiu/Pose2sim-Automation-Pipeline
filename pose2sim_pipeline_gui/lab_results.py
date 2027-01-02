@@ -12,6 +12,7 @@ from .lab_ui import box, col, label, btn, note, combo, line, form, edit, scroll,
 from .lab_canvas import Trace, curve_style
 from .lab_metrics import paired_model
 from .report_metrics import summarize, marker_fit, rom_difference
+from .report_subframe import alignment_record
 from .live_sources import pairing_warnings
 from .report_space import origin_series
 from .mot import read_mot
@@ -248,11 +249,12 @@ class Results(QWidget):
 
     def refresh(self, trial):
         self.trial = trial
+        alignment = alignment_record(trial)
         self.motion.blockSignals(True)
         self.motion.clear()
         self.motion.setPlaceholderText("尚未生成 OpenSim 运动文件")
         for path in sorted((trial / "kinematics").glob("*.mot")):
-            self.motion.addItem(path.stem, str(path))
+            self.motion.addItem(f"{alignment.label}　·　{path.stem}" if alignment else path.stem, str(path))
             self.motion.setItemData(self.motion.count()-1, path.name, Qt.ToolTipRole)
         if self.motion.count():
             self.motion.setCurrentIndex(0)
@@ -532,6 +534,7 @@ class Results(QWidget):
         while layout.count():
             item = layout.takeAt(0)
             if item.widget():
+                item.widget().hide()
                 item.widget().deleteLater()
         s = self.summary
         layout.addWidget(label("记录与拟合", "heading"))
@@ -545,7 +548,8 @@ class Results(QWidget):
         diagnosis = quality_diagnostics_for_project(self.trial)
         for _, r in diagnosis.table.iterrows():
             layout.addWidget(label(f"{r['类别']}　·　{r['指标']}　　 {r['当前值']}", "status", True))
-            layout.addWidget(note(r["解释"] + r["建议"]))
+            if r["解释"] or r["建议"]:
+                layout.addWidget(note(r["解释"] + r["建议"]))
         layout.addWidget(line())
         layout.addWidget(label("指标计算", "heading"))
         layout.addWidget(note("活动范围为有效样本极差。绝对差为两侧活动范围之差的绝对值。有效时刻不同、受模型约束或角度跨界时，绝对差留空。"))

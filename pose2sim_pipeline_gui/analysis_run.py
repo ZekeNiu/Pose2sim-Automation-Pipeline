@@ -275,6 +275,11 @@ def _resume_steps(w, steps, skip):
 def _plan(w, reviewed, skip, full, calibration_only, preview, steps):
     trials = included_trials(w.project_dir)
     from .analysis_time import synchronized
+    if any((w.project_dir / rel / "source/subframe.json").exists() for rel in trials):
+        if (calibration_only or full or preview or reviewed or tuple(steps) not in ((), ("reports",))
+                or len(trials) != 1 or trials[0] != Path(".") or inputs_changed(w, True)):
+            raise ValueError("请回到原分析调整参数或重新计算。已保留对齐结果。")
+        return _Plan(trials, True, False, None, ("reports",))
     if synchronized(w.project_dir):
         skip = True
     if calibration_only:
@@ -346,7 +351,7 @@ def _prepare(w, staged, plan):
     for rel in set([Path("."), *plan.trials]):
         source = w.project_dir / rel
         target = staged.project_dir / rel
-        keep = ["Config.toml", "calibration", "source/analysis_time.json", "source/calibration_reviews",
+        keep = ["Config.toml", "calibration", "source/analysis_time.json", "source/subframe.json", "source/calibration_reviews",
                 "source/videos/recordings.json"]
         keep.extend(p.relative_to(source) for p in (source / "source").glob("calibration_*/.imported"))
         if not plan.calibration_only:

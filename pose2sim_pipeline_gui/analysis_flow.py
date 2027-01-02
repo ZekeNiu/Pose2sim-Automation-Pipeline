@@ -10,6 +10,54 @@ from .inline_panel import present_inline
 from .realtime_alignment import AlignmentDialog
 
 
+def selected_alignment(host):
+    control = getattr(host.setup, "alignment", None)
+    if control is not None and control.isEnabled() and not control.isHidden():
+        return control.currentData() or "original"
+    return "original"
+
+
+def run_aligned(host, workspace, strategy, force=None):
+    """Align only after detection and association, without rerunning the detector."""
+    from .runner import PipelineRunner
+    from .subframe import NoAdjustment
+    from .subframe_trial import run_trial
+
+    run = PipelineRunner()
+    host.sync_bridge.attach(run)
+    host.console.show()
+
+    def work(log):
+        try:
+            return run_trial(workspace, run, log, strategy), ""
+        except NoAdjustment as exc:
+            return workspace, str(exc)
+        except InterruptedError:
+            return None
+
+    def done(result):
+        if not result:
+            host.message("已停止对齐，原分析保持不变。")
+            return
+        target, note = result
+        if host.workspace is not workspace:
+            return
+        host.console.hide()
+        if target is not workspace:
+            host.choose_name(target.name)
+            if not host.workspace or host.workspace.name != target.name:
+                return
+        if force and host.force.camera.findData(force.camera) >= 0:
+            host.section(2)
+            host.force.fill(force)
+            host.force.run(after_motion=True)
+        else:
+            host.section(3)
+            host.message("请在「估算受力」重新选择机位。" if force else note or "分析完成，已更新报告。")
+
+    host.run_task(work, done, cancel=run.cancel)
+
+
 class SyncBridge(QObject):
     requested = Signal(object)
 

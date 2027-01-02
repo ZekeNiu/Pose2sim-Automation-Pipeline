@@ -190,15 +190,17 @@ def sample_grid(axes, fps):
 def check_clock_bounds(tracks, data):
     """Bound pair mismatch with both clock errors. A shared start command proves nothing."""
     bounds = []
+    maxima = [0.] * len(tracks)
     for indices in zip(*data["indices"]):
         intervals = []
-        for t, i in zip(tracks, indices):
+        for k, (t, i) in enumerate(zip(tracks, indices)):
             if i < 0:
                 continue
             c = t.clock[i]
             error = c.get("uncertainty_ns")
             if type(error) not in (int, float) or not 0 <= error <= 20_000_000:
                 raise ValueError("时钟不确定度缺失或过大，请核对共同事件。")
+            maxima[k] = max(maxima[k], error / 1e6)
             intervals.append((c["host_ns"] - error, c["host_ns"] + error))
         if len(intervals) > 1:
             worst = max(hi - lo for a, (_, hi) in enumerate(intervals)
@@ -207,6 +209,7 @@ def check_clock_bounds(tracks, data):
                 raise ValueError("计入时钟不确定度后机位时差超过 20 ms，请核对共同事件。")
             bounds.append(worst / 1e6)
     data["worst_clock_bound_ms"] = max(bounds)
+    data["clock_uncertainty_ms"] = maxima
 
 
 def _screen_sensor_rows(tracks, data):
@@ -363,10 +366,12 @@ def _reuse(workspace, expected, sizes, stopped):
             target = ProjectWorkspace(folder.relative_to(paths.PROJECTS_DIR).as_posix())
             root = target.project_dir
             if (not (root / MAP).is_file() or (root / "source/pose_editor.json").exists()
+                    or (root / "source/subframe.json").exists()
                     or hidden(target.name) or target.status().calibration_pending):
                 continue
             prior = _json(root / MAP)
-            if any(prior.get(k) != v for k, v in expected.items() if k != "working"):
+            if any(prior.get(k) != v for k, v in expected.items() if k != "working"
+                   and not (k == "clock_uncertainty_ms" and k not in prior)):
                 continue
             # A user may have replaced or added a calibration since the copy.
             current = {p.name: _digest(p) for p in (root / "calibration").glob("*.toml")}

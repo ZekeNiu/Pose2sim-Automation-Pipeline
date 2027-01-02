@@ -185,6 +185,10 @@ def signature(project: Path) -> dict:
         paths.update((trial / "calibration").glob("*.toml"))
         paths.add(trial / "Config.toml")
         paths.add(trial / "source/analysis_time.json")
+        subframe = trial / "source/subframe.json"
+        if subframe.exists():
+            paths.add(subframe)
+            paths.update((trial / "pose-associated").glob("*/*.json"))
         # In a reviewed trial the 2D files are inputs, including their
         # camera/frame correspondence, not disposable detection results.
         review = trial / "source/pose_editor.json"

@@ -90,6 +90,8 @@ class AnalysisEditor:
         self.manual = check("选人和同步点")
         self.save_overlay = check("保存识别视频")
         self.mirror_pose = check("镜像融合")
+        self.alignment = combo([("原帧配对", "original"), ("自动选择", "auto"), ("线性插值", "linear")])
+        self.alignment.setAccessibleName("对齐方法")
         self.augment = check("增强标记点")
         self.sym = check("左右对称缩放")
         self.feet = check("整体平移至地面")
@@ -162,6 +164,7 @@ class AnalysisEditor:
         self.pose_form = option_rows(
             ("姿态模型", self.pose, "pose"),
             ("推理模式", self.speed, "speed"),
+            ("对齐方法", self.alignment, "alignment"),
             ("同步事件 · s", self.sync, "sync"),
         )
         self.mirror_row = toggle("mirror_pose")
@@ -318,7 +321,7 @@ class AnalysisEditor:
         for key, widget in by_widget.items():
             name = next(name for name, obj in vars(self).items() if obj is widget)
             self._default_values[name] = getattr(defaults, key)
-        self._default_values.update(sync_points="all", key="Neck")
+        self._default_values.update(sync_points="all", key="Neck", alignment="original")
         for key in self._default_values:
             widget = getattr(self, key)
             if key in self._field_names:
@@ -452,6 +455,7 @@ class AnalysisEditor:
         self._forget_undo()
         self._needs_timing = needs_timing
         self._only_2d, self._reviewed, self._batch = only_2d, reviewed, batch
+        self.alignment.setCurrentIndex(0)
         self._associated = False
         paths = list(videos)
         self._single = len(paths) == 1
@@ -484,7 +488,11 @@ class AnalysisEditor:
         mirror = detect and supports_mirror_pose(self.pose.currentData(), self.speed.currentData())
         _show_row(self.pose_form, self.mirror_row, mirror)
         self.mirror_pose.setEnabled(mirror)
-        self.identify_heading.setText("识别与同步" if detect and sync else "姿态识别" if detect else "校对结果")
+        align = (detect and (self._synchronized or self._needs_timing) and not d2 and not self._batch
+                 and not self.multi.isChecked() and model_family(self.pose.currentData()) == "Body_with_feet")
+        _show_row(self.pose_form, self.alignment, align)
+        self.alignment.setEnabled(align)
+        self.identify_heading.setText("识别与同步" if detect and (sync or align) else "姿态识别" if detect else "校对结果")
         self.review_note.setVisible(not detect)
         self.sync_buttons.setVisible(not timing and not d2)
         self.sync_state.setText(
@@ -564,6 +572,8 @@ class AnalysisEditor:
         _show_row(self.subject, self.height, not d2)
         _show_row(self.subject, self.mass, not d2)
         enabled = set()
+        if align:
+            enabled.add("alignment")
         if detect:
             enabled.update(("pose", "speed", "interval", "min_pose", "save_overlay", "tracker"))
             if mirror:

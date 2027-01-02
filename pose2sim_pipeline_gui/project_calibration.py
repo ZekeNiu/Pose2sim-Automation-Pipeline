@@ -406,6 +406,9 @@ class ProjectCalibrationPanel(QWidget):
         self.preview.update()
         loc = self.current.points.get(ix, "待选")
         desc = "不可见" if loc is None else "已选" if isinstance(loc, tuple) else loc
+        if self.preview.projections is not None and isinstance(loc, tuple):
+            delta = np.linalg.norm(self.preview.projections[ix] - np.asarray(loc))
+            desc += f"　偏差 {delta:.2f} 像素"
         if self.current.kind == "extrinsics" and self.settings.calibration_mode == "scene":
             hint = "，".join(f"{n:g}" for n in self.xyz[ix]) + " 米"
         else:
@@ -602,7 +605,7 @@ class ProjectCalibrationPanel(QWidget):
         self._work(read, ready)
 
     def _review(self, data):
-        from .realtime_calibration_checks import lens_summary
+        from .realtime_calibration_checks import coverage_hint, lens_summary
 
         self.proposal = data
         cameras, meta = data
@@ -633,6 +636,8 @@ class ProjectCalibrationPanel(QWidget):
                     text += "　" + summary
             if v := quality.get("fit", {}).get(name):
                 text += f"　外参 {v['count']} 点，重投影误差第 95 百分位 {v['p95_px']:.2f} 像素"
+            if hint := coverage_hint(quality.get("scene_coverage", {}).get(name)):
+                text += "　" + hint
             lines.append(text)
         if self.projections:
             lines.append("返回「采集与选点」的外参画面核对绿色重投影点。")

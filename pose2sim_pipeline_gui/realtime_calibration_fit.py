@@ -197,7 +197,7 @@ def _lens_fit(size, samples):
 
 
 def fit_intrinsics(size, samples, *, view_ids=None):
-    from .realtime_calibration_checks import lens_crosscheck, lens_geometry, validate_samples
+    from .realtime_calibration_checks import image_coverage, lens_crosscheck, lens_geometry, validate_samples
 
     if len(samples) < 10 or any(len(s.uv) < 6 for s in samples):
         raise ValueError("每台相机至少需要 10 幅不同位置和角度的棋盘格或 ChArUco 画面")
@@ -211,7 +211,7 @@ def fit_intrinsics(size, samples, *, view_ids=None):
     worst = max(quality["per_view"], key=lambda row: row["rms_px"])
     if rms > 2.5:
         raise ValueError(f"内参均方根误差 {rms:.2f} 像素，请先核查板位 {worst['view']} 的角点和清晰度")
-    quality.update(views=len(samples), rms_px=float(rms),
+    quality.update(views=len(samples), rms_px=float(rms), image_coverage=image_coverage(size, samples),
                    crosscheck=lens_crosscheck(size, samples, view_ids, _lens_fit))
     camera = Camera(tuple(size), k, d.ravel(), np.eye(3, 4), np.zeros(3))
     return camera, quality
@@ -352,7 +352,7 @@ def fit_board(intrinsics, captures, *, origin=0):
                      "resolved_placements": [i + 1 for i in ambiguous]}
 
 
-def fit_scene(intrinsics, pixels, xyz_mm, *, allow_hidden=False):
+def fit_scene(intrinsics, pixels, xyz_mm, *, allow_hidden=False, lens_quality=None):
     """Fixed measured scene coordinates, including non-coplanar points."""
     xyz = np.asarray(xyz_mm, float) / 1000
     if (
@@ -366,59 +366,78 @@ def fit_scene(intrinsics, pixels, xyz_mm, *, allow_hidden=False):
         raise ValueError("请输入 6 至 100 个分散的实测点，避免共线")
     if len(intrinsics) < 2 or pixels.keys() != intrinsics.keys():
         raise ValueError("请至少核对两台相机的全部场景点")
-    cameras, errors = {}, {}
-    all_points = xyz
+    from .realtime_calibration_checks import scene_coverage, coverage_hint
+    cameras, errors, coverage, issues = {}, {}, {}, []
     for name, c in intrinsics.items():
-        xy, xyz = pixels[name], all_points
-        if allow_hidden:
-            if len(xy) != len(all_points):
-                raise ValueError(f"{name}　请逐个选点，遮挡时标为不可见")
-            ids = [i for i, point in enumerate(xy) if point is not None]
-            xy, xyz = [xy[i] for i in ids], all_points[ids]
-            if len(ids) < 6 or np.linalg.matrix_rank(xyz - xyz.mean(axis=0)) < 2:
-                raise ValueError(f"{name}　至少需要 6 个不共线的可见点")
-        uv = np.asarray(xy, float)
-        if uv.shape != (len(xyz), 2) or not np.isfinite(uv).all():
-            raise ValueError(f"{name}　请按顺序选取全部 {len(xyz)} 个位置")
-        if (np.any(uv < -0.5) or np.any(uv >= np.asarray(c.size) - 0.5)
-                or len(np.unique(uv, axis=0)) != len(uv)):
-            raise ValueError(f"{name}　选点超出画面或重复，请核对点号")
-        if cv2.contourArea(cv2.convexHull(uv.astype("f"))) < 0.002 * np.prod(c.size):
-            raise ValueError(f"{name}　选点范围太小，请使用更分散的参照点")
-        # IPPE for planar scenes permits detection of near-tied mirror poses.
-        if np.linalg.matrix_rank(xyz - xyz.mean(axis=0)) == 2:
-            _, _, basis = np.linalg.svd(xyz - xyz.mean(axis=0), full_matrices=False)
-            if np.linalg.det(basis) < 0:
-                basis[2] *= -1
-            local = (xyz - xyz.mean(axis=0)) @ basis.T
-            if cv2.contourArea(cv2.convexHull(local[:, :2].astype("f"))) <= 1e-8:
-                raise ValueError("实测场景点无法确定平面")
-            # Choose the side of the plane facing the camera from the sign
-            # of the image-to-plane homography at its centroid.
-            h, _ = cv2.findHomography(local[:, :2], uv)
-            if h is None:
-                raise ValueError(f"{name}　无法确定平面，请重新检查选点顺序")
-            if np.linalg.det(h) > 0:
-                basis[1:] *= -1
-                local[:, 1:] *= -1
-            pose = _planar_pose(c, Detection(local, uv))
-            r = pose.extrinsic[:, :3] @ basis
-            t = pose.extrinsic[:, 3] - r @ xyz.mean(axis=0)
-        else:
-            ok, rv, tv = cv2.solvePnP(xyz, uv, c.matrix, c.distortion, flags=cv2.SOLVEPNP_SQPNP)
-            if not ok:
-                raise ValueError(f"{name}　求解失败，请核对三维坐标")
-            rv, tv = cv2.solvePnPRefineLM(xyz, uv, c.matrix, c.distortion, rv, tv)
-            r, t = cv2.Rodrigues(rv)[0], tv.ravel()
-        cameras[name] = _camera(c, r, t)
-        distances = np.linalg.norm(_project(cameras[name], xyz) - uv, axis=1)
-        errors[name] = _errors(distances)
-        worst = int(np.argmax(distances))
-        errors[name]["worst_point"] = (ids[worst] if allow_hidden else worst) + 1
-        if np.any(xyz @ r[2] + t[2] <= 0) or not errors[name]["p95_px"] <= 8:
-            raise ValueError(f"{name}　场景点拟合不稳，偏差最大为第 {errors[name]['worst_point']} 点。"
-                             "请检查单位、选点顺序和镜头内参")
-    return cameras, dict(scene_mm=np.asarray(xyz_mm).tolist(), image_points=pixels, fit=errors)
+        try:
+            camera, detail, depths = _fit_scene_view(name, c, pixels[name], xyz, allow_hidden)
+        except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else "求解失败，请检查选点与场景坐标"
+            issues.append(message if message.startswith(name + "　") else f"{name}　{message}")
+            continue
+        item = scene_coverage(c.size, (lens_quality or {}).get(name), pixels[name])
+        if item:
+            coverage[name] = item
+        if np.any(depths <= 0):
+            issues.append(f"{name}　场景点落在相机后方，请核对坐标轴和点号。")
+        elif not detail["p95_px"] <= 8:
+            issues.append(f"{name}　重投影误差 P95 为 {detail['p95_px']:.2f} 像素，"
+                          f"第 {detail['worst_point']} 点偏差最大。{coverage_hint(item)}")
+        cameras[name], errors[name] = camera, detail
+    if issues:
+        raise ValueError("外参未通过，请核对场景尺寸、点号和镜头设置。\n" + "\n".join(issues))
+    return cameras, dict(scene_mm=np.asarray(xyz_mm).tolist(), image_points=pixels, fit=errors,
+                         scene_coverage=coverage)
+
+
+def _fit_scene_view(name, c, xy, all_points, allow_hidden):
+    xyz = all_points
+    if allow_hidden:
+        if len(xy) != len(all_points):
+            raise ValueError(f"{name}　请逐个选点，遮挡时标为不可见")
+        ids = [i for i, point in enumerate(xy) if point is not None]
+        xy, xyz = [xy[i] for i in ids], all_points[ids]
+        if len(ids) < 6 or np.linalg.matrix_rank(xyz - xyz.mean(axis=0)) < 2:
+            raise ValueError(f"{name}　至少需要 6 个不共线的可见点")
+    uv = np.asarray(xy, float)
+    if uv.shape != (len(xyz), 2) or not np.isfinite(uv).all():
+        raise ValueError(f"{name}　请按顺序选取全部 {len(xyz)} 个位置")
+    if (np.any(uv < -0.5) or np.any(uv >= np.asarray(c.size) - 0.5)
+            or len(np.unique(uv, axis=0)) != len(uv)):
+        raise ValueError(f"{name}　选点超出画面或重复，请核对点号")
+    if cv2.contourArea(cv2.convexHull(uv.astype("f"))) < 0.002 * np.prod(c.size):
+        raise ValueError(f"{name}　选点范围太小，请使用更分散的参照点")
+    # IPPE for planar scenes permits detection of near-tied mirror poses.
+    if np.linalg.matrix_rank(xyz - xyz.mean(axis=0)) == 2:
+        _, _, basis = np.linalg.svd(xyz - xyz.mean(axis=0), full_matrices=False)
+        if np.linalg.det(basis) < 0:
+            basis[2] *= -1
+        local = (xyz - xyz.mean(axis=0)) @ basis.T
+        if cv2.contourArea(cv2.convexHull(local[:, :2].astype("f"))) <= 1e-8:
+            raise ValueError("实测场景点无法确定平面")
+        # Choose the side of the plane facing the camera from the sign
+        # of the image-to-plane homography at its centroid.
+        h, _ = cv2.findHomography(local[:, :2], uv)
+        if h is None:
+            raise ValueError(f"{name}　无法确定平面，请重新检查选点顺序")
+        if np.linalg.det(h) > 0:
+            basis[1:] *= -1
+            local[:, 1:] *= -1
+        pose = _planar_pose(c, Detection(local, uv))
+        r = pose.extrinsic[:, :3] @ basis
+        t = pose.extrinsic[:, 3] - r @ xyz.mean(axis=0)
+    else:
+        ok, rv, tv = cv2.solvePnP(xyz, uv, c.matrix, c.distortion, flags=cv2.SOLVEPNP_SQPNP)
+        if not ok:
+            raise ValueError(f"{name}　求解失败，请核对三维坐标")
+        rv, tv = cv2.solvePnPRefineLM(xyz, uv, c.matrix, c.distortion, rv, tv)
+        r, t = cv2.Rodrigues(rv)[0], tv.ravel()
+    camera = _camera(c, r, t)
+    distances = np.linalg.norm(_project(camera, xyz) - uv, axis=1)
+    detail = _errors(distances)
+    worst = int(np.argmax(distances))
+    detail["worst_point"] = (ids[worst] if allow_hidden else worst) + 1
+    return camera, detail, xyz @ r[2] + t[2]
 
 
 def reference_layout(lengths, *, frame):

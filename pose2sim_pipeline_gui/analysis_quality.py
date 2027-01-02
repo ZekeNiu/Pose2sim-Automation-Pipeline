@@ -142,18 +142,24 @@ def diagnostics(trial, *, include_fit=True):
         yield ("逆运动学", "记录对应", "运动文件已变动", 3, "重新分析后再比较。")
         return
     review = report.get("review")
+    subframe = (trial / "source/subframe.json").is_file()
     if review and review.get("unavailable"):
-        yield ("关键点", "自动检查", "检查未完成", 2, "打开「关键点校对」复查。")
+        advice = "打开原分析的「关键点校对」复查。" if subframe else "打开「关键点校对」复查。"
+        yield ("关键点", "自动检查", "检查未完成", 2, advice)
     elif review and review.get("intervals"):
         details = "、".join(f"{tag} {num} 段" for tag, num in review["counts"].items())
-        yield ("关键点", "建议复核", details, 2, "在「关键点校对」选择片段定位。无原片时请先检查视频同步。")
+        if subframe:
+            layer = {"pose": "原始识别点", "pose-associated": "对齐后关键点"}.get(review.get("layer"), "关键点")
+            yield ("关键点", layer + "复核", details, 2, "在原分析的「关键点校对」核对画面。")
+        else:
+            yield ("关键点", "建议复核", details, 2, "在「关键点校对」选择片段定位。无原片时请先检查视频同步。")
     timing = trial / "source/analysis_time.json"
     if timing.exists():
         data = json.loads(timing.read_text(encoding="utf-8"))
         count, n = data["complete"], data["frames"]
         spread = data["spread_p95_ms"]
         if data["method"] != "playback":
-            yield ("同步", "共同画面", f"{count} / {n} 帧，时差 P95 为 {spread:.1f} ms",
+            yield ("同步", "原片共同画面" if subframe else "共同画面", f"{count} / {n} 帧，时差 P95 为 {spread:.1f} ms",
                    2 if count < n or data["method"] == "event_offset" else 1,
                    "时差按所选时间轴计算，无法据此确定相机实际曝光时差。")
     points = report["joint_residual_px"]
@@ -163,7 +169,8 @@ def diagnostics(trial, *, include_fit=True):
                3 if points[key] > 15 else 2 if points[key] > 8 else 1, "逐机位核对该关节的遮挡与识别。")
     intervals = sum(len(v.split(",")) for v in report["interpolated_ranges"])
     if intervals:
-        yield ("缺失/插值", "日志记录的插补", f"按标记点累计 {intervals} 段", 2, "核对动作峰值是否经过插补。")
+        yield ("缺失/插值", "三维轨迹插补" if subframe else "日志记录的插补",
+               f"按标记点累计 {intervals} 段", 2, "核对动作峰值是否经过插补。")
     segments = [(v["relative_span"], k) for group in report["segments"].values() for k, v in group.items()
                 if v["finite"] >= 10]
     if segments:
