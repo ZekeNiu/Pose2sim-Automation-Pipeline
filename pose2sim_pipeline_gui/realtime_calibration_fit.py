@@ -233,13 +233,13 @@ def _unpack(pose):
     return cv2.Rodrigues(pose[:3])[0], pose[3:]
 
 
-def fit_board(intrinsics, captures):
-    """Anchor the first static placement. Later placements refine camera poses."""
+def fit_board(intrinsics, captures, *, origin=0):
+    """Anchor the selected static placement. Others refine camera poses."""
     if len(intrinsics) < 2 or not captures:
         raise ValueError("请至少用两台已知内参的相机采集一次共同板位")
     names = list(intrinsics)
     initial = []
-    for samples in captures:
+    for index, samples in enumerate(captures, 1):
         if samples.keys() != intrinsics.keys() or len({s.tag for s in samples.values()}) != 1:
             raise ValueError("各路须同时观察同一块静止标定板或编号相同的标记")
         placement = {}
@@ -247,8 +247,13 @@ def fit_board(intrinsics, captures):
             try:
                 placement[name] = _planar_pose(intrinsics[name], samples[name])
             except ValueError as exc:
-                raise ValueError(f"{name}　{exc}") from exc
+                raise ValueError(f"板位 {index} · {name}　{exc}") from exc
         initial.append(placement)
+    if not 0 <= origin < len(captures):
+        raise ValueError("请选择原点板位")
+    initial.insert(0, initial.pop(origin))
+    captures = list(captures)
+    captures.insert(0, captures.pop(origin))
     anchor = initial[0][names[0]].extrinsic
     seed = [_pose(c) for c in initial[0].values()]
     for placement in initial[1:]:
@@ -303,6 +308,7 @@ def fit_scene(intrinsics, pixels, xyz_mm, *, allow_hidden=False):
         or xyz.shape[1] != 3
         or not 6 <= len(xyz) <= 100
         or not np.isfinite(xyz).all()
+        or len(np.unique(xyz, axis=0)) != len(xyz)
         or np.linalg.matrix_rank(xyz - xyz.mean(axis=0)) < 2
     ):
         raise ValueError("请输入 6 至 100 个分散的实测点，避免共线")
@@ -357,6 +363,152 @@ def fit_scene(intrinsics, pixels, xyz_mm, *, allow_hidden=False):
         if np.any(xyz @ r[2] + t[2] <= 0) or not errors[name]["p95_px"] <= 8:
             raise ValueError(f"{name}　场景点拟合不稳，请检查单位、选点顺序和镜头内参")
     return cameras, dict(scene_mm=np.asarray(xyz_mm).tolist(), image_points=pixels, fit=errors)
+
+
+def reference_layout(lengths, *, frame):
+    """L arms have three X and two Y equal intervals. A frame uses eight corners."""
+    values = np.asarray(lengths, float)
+    if values.shape != ((3,) if frame else (2,)) or not (np.isfinite(values) & (values > 0)).all():
+        raise ValueError("请填写各轴实测长度，单位为米")
+    x, y = values[:2]
+    if frame:
+        return [(u, v, z) for z in (0, values[2]) for u, v in ((0, 0), (x, 0), (x, y), (0, y))]
+    return [(0, 0, 0), (x / 3, 0, 0), (2 * x / 3, 0, 0), (x, 0, 0), (0, y / 2, 0), (0, y, 0)]
+
+
+def _board_from_scene(cameras, group):
+    """Resolve a planar ambiguity using same-ID corners and the independent scene seed."""
+    from .live_geometry import triangulate
+
+    views = {k: {tuple(xyz): uv for xyz, uv in zip(row.xyz, row.uv)} for k, row in group.items()}
+    points, _ = triangulate(cameras, views, 8.)
+    if len(points) < 4:
+        return None
+    local = np.asarray(list(points))
+    # Live reconstruction returns YZX. Work in the same XYZ as fit_scene.
+    world = np.asarray(list(points.values()))[:, [2, 0, 1]]
+    a, b = local.mean(axis=0), world.mean(axis=0)
+    u, s, vt = np.linalg.svd((local - a).T @ (world - b))
+    if s[1] <= max(1e-12, s[0] * 1e-6):
+        return None
+    # Rigid alignment with no rescaling. The entered length must still fit.
+    rotation = vt.T @ np.diag([1., 1., np.sign(np.linalg.det(vt.T @ u.T))]) @ u.T
+    return rotation, b - rotation @ a
+
+
+def fit_board_scene(scene, captures):
+    """Refine a checked scene solution against measured rigid boards, with K fixed.
+
+    The measured points fix the world axes and scale. Each board's transform is
+    free, including the first. Compare errors on the two groups separately.
+    """
+    from scipy.optimize import least_squares
+    from scipy.sparse import lil_matrix
+
+    cameras, report = scene
+    if len(cameras) < 2 or not captures:
+        raise ValueError("请先采集各机位共同看见的静止板位")
+    world = np.asarray(report["scene_mm"], float) / 1000
+    points = {}
+    for name, xy in report["image_points"].items():
+        ids = [i for i, point in enumerate(xy) if point is not None]
+        points[name] = world[ids], np.asarray([xy[i] for i in ids], float)
+
+    seed = [_pose(c) for c in cameras.values()]
+    for i, group in enumerate(captures, 1):
+        if group.keys() != cameras.keys() or len({d.tag for d in group.values()}) != 1:
+            raise ValueError(f"板位 {i}　请核对各路是否为同一块板")
+        # A planar ambiguity in one camera need not invalidate the other cameras.
+        # Rank valid initializations by all views before nonlinear refinement.
+        seeds = []
+        for k, cam in cameras.items():
+            try:
+                e = _planar_pose(cam, group[k]).extrinsic
+            except ValueError:
+                continue
+            r = cam.extrinsic[:, :3].T @ e[:, :3]
+            t = cam.extrinsic[:, :3].T @ (e[:, 3] - cam.extrinsic[:, 3])
+            seeds.append((r, t))
+        rigid = _board_from_scene(cameras, group)
+        if rigid is not None:
+            seeds.append(rigid)
+        guesses = []
+        for r, t in seeds:
+            if any((camera.center - t) @ r[:, 2] <= 0 for camera in cameras.values()):
+                continue
+            errors = [
+                np.linalg.norm(_project(cameras[key], obs.xyz @ r.T + t) - obs.uv, axis=1)
+                for key, obs in group.items()
+            ]
+            guesses.append((np.median(np.concatenate(errors)), np.r_[cv2.Rodrigues(r)[0].ravel(), t]))
+        if not guesses:
+            raise ValueError(f"板位 {i} 姿态不明确，请换倾角补采或剔除")
+        seed.append(min(guesses, key=lambda item: item[0])[1])
+
+    def robust(delta, count):
+        # Isotropic soft L1 with a 2-pixel transition. Normalising after robust
+        # weighting keeps the transition in pixels even for many board corners.
+        squared = np.sum(delta * delta, axis=1, keepdims=True)
+        return delta * np.sqrt(2 / ((1 + np.sqrt(1 + squared / 4)) * count))
+
+    n = len(cameras)
+    counts = {k: sum(len(group[k].uv) for group in captures) for k in cameras}
+    rows = 2 * sum(len(points[k][1]) + counts[k] for k in cameras)
+    pattern = lil_matrix((rows, len(seed) * 6), dtype=int)
+    start = 0
+    for i, key in enumerate(cameras):
+        for j, uv in enumerate([points[key][1], *(group[key].uv for group in captures)]):
+            end = start + 2 * len(uv)
+            pattern[start:end, i * 6 : i * 6 + 6] = 1
+            if j:
+                col = 6 * (j + n - 1)
+                pattern[start:end, col : col + 6] = 1
+            start = end
+
+    def residual(params, final=False):
+        poses = params.reshape(-1, 6)
+        boards = [_unpack(p) for p in poses[n:]]
+        fitted, scene_fit, board_fit = {}, {}, {}
+        values = []
+        for i, (k, camera) in enumerate(cameras.items()):
+            cam = fitted[k] = _camera(camera, *_unpack(poses[i]))
+            xyz, uv = points[k]
+            delta = _project(cam, xyz) - uv
+            values.append(robust(delta, len(xyz)))
+            if final:
+                score = scene_fit[k] = _errors(np.linalg.norm(delta, axis=1))
+                if (not score["p95_px"] <= 8 or np.any(xyz @ cam.extrinsic[2, :3] + cam.extrinsic[2, 3] <= 0)):
+                    raise ValueError(f"{k}　联合结果与实测场景不符，请检查坐标和尺寸")
+            distances = []
+            for j, (r, t) in enumerate(boards):
+                view = captures[j][k]
+                world_points = view.xyz @ r.T + t
+                diff = _project(cam, world_points) - view.uv
+                values.append(robust(diff, counts[k]))
+                if final:
+                    distances.append(np.linalg.norm(diff, axis=1))
+                    if (not np.percentile(distances[-1], 95) <= 4
+                            or np.any(world_points @ cam.extrinsic[2, :3] + cam.extrinsic[2, 3] <= 0)
+                            or (cam.center - t) @ r[:, 2] <= 0):
+                        raise ValueError(f"板位 {j + 1} · {k}　请检查板面尺寸、朝向或剔除后补采")
+            if final:
+                board_fit[k] = _errors(np.concatenate(distances))
+        if final:
+            return fitted, dict(report, fit=scene_fit, board_fit=board_fit,
+                                scene_only_fit=report["fit"], placements=len(boards),
+                                board_poses=poses[n:].tolist(), loss="group_mean_radial_soft_l1_2px")
+        return np.concatenate(values).ravel()
+
+    result = least_squares(residual, np.concatenate(seed), jac_sparsity=pattern.tocsr(),
+                           x_scale="jac", max_nfev=80)
+    if not result.success or not np.all(np.isfinite(result.x)):
+        raise ValueError("场景与板面联合计算未收敛，请复核尺寸和点位")
+    fitted, quality = residual(result.x, True)
+    directions = [c.center - world.mean(axis=0) for c in fitted.values()]
+    if not any(np.linalg.norm(np.cross(a, b)) > np.sin(np.deg2rad(2)) * np.linalg.norm(a) * np.linalg.norm(b)
+               for a, b in combinations(directions, 2)):
+        raise ValueError("观察方向过于接近，请增大机位间距")
+    return fitted, quality
 
 
 def _normalize(camera, uv):

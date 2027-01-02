@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import io
+from itertools import pairwise
 import json
 from pathlib import Path
 import re
@@ -187,6 +188,9 @@ def _read(path):
         points = []
         for p in people:
             a = np.asarray(p.get("pose_keypoints_2d") or [], dtype=np.float64).reshape(-1, 3)
+            # Pose2Sim writes NaN triplets for absent observations. A partially
+            # malformed triplet must not silently become a valid observation.
+            a[np.isnan(a).all(axis=1)] = EMPTY
             if not np.isfinite(a).all():
                 raise ValueError
             points.append(a)
@@ -344,6 +348,28 @@ class Review:
     problems: dict[Key, tuple[str, ...]]
     note: str
     suggestions: dict[Key, tuple[float, float]]
+    gaps: dict[Key, str] = field(default_factory=dict)
+
+    def intervals(self, choice="全部提示"):
+        """Keep exact edit keys, group contiguous samples for navigation only."""
+        groups = {}
+        for source in (self.problems, self.gaps):
+            for key, tags in source.items():
+                c, n, p, k = key
+                for tag in ((tags,) if isinstance(tags, str) else tags):
+                    if choice in ("全部提示", tag):
+                        groups.setdefault((c, p, k, tag), []).append(n)
+        rows = []
+        for (c, p, k, tag), frames in groups.items():
+            frames.sort()
+            start = last = frames[0]
+            for n in frames[1:]:
+                if n != last + 1:
+                    rows.append(((c, start, p, k), last, tag))
+                    start = n
+                last = n
+            rows.append(((c, start, p, k), last, tag))
+        return sorted(rows, key=lambda r: (r[0][1], r[0][0], r[0][3], r[2]))
 
 
 class Session:
@@ -366,6 +392,16 @@ class Session:
         self.previous_log = (self.trial / LOG).read_bytes() if is_revision(self.trial) else None
         self.revision_info = json.loads(self.previous_log) if self.previous_log else {}
         self.clips = [Clip.open(p) for p in videos(self.trial)]
+        from .analysis_time import verify_timeline
+        self.timeline = verify_timeline(self.trial)
+        if self.timeline:
+            indices = self.timeline.get("indices")
+            if (not isinstance(indices, list) or len(indices) != len(self.clips)
+                    or any(not isinstance(ix, list) or len(ix) != clip.count
+                           or any(type(n) is not int or n < -1 for n in ix)
+                           or any(b <= a for a, b in pairwise(n for n in ix if n >= 0))
+                           for ix, clip in zip(indices, self.clips))):
+                raise ValueError("工作帧与原片帧对应不完整，请重新核对视频同步。")
         if not self.clips:
             raise ValueError("先在视频页导入录像，再校对关键点。")
         if len({c.video.stem.casefold() for c in self.clips}) != len(self.clips):
@@ -500,7 +536,16 @@ class Session:
     def can_analyze(self):
         return self.calibration is not None and len(self.clips) >= 2
 
+    def source_frame(self, camera, frame):
+        """Return the mapped zero-based original frame, -1 for a gap, None for no map."""
+        index = frame + self.clips[camera].offset
+        if not 0 <= index < self.clips[camera].count:
+            return -1
+        return self.timeline["indices"][camera][index] if self.timeline else None
+
     def available(self, camera, frame, person):
+        if self.source_frame(camera, frame) == -1:
+            return False
         if self.layer == ALIGNED:
             return (frame, person) in self.links[ALIGNED, camera]
         return 0 <= frame < self.clips[camera].count
@@ -601,6 +646,7 @@ class Session:
                 data[camera, self.index[frame], kp] = v
         problems = {}
         suggestions = {}
+        gaps = {}
         if len(self.clips) < 3:
             note = "跨机位检查需至少 3 台相机"
         elif self.layer != ALIGNED:
@@ -612,20 +658,51 @@ class Session:
         usable = []
         for c in range(len(self.clips)):
             usable.append(np.array([self.available(c, n, person) for n in self.numbers]))
+            # A synthetic black frame is never evidence, even if a detector hallucinated a point.
+            data[c, ~usable[c]] = 0
         for c, block in enumerate(data):
             valid = checks.present(block)
+            seen = valid.any(axis=1)
+            for i, n in enumerate(self.numbers):
+                work = n + self.clips[c].offset
+                if not 0 <= work < self.clips[c].count:
+                    continue
+                if self.source_frame(c, n) == -1:
+                    gaps[c, n, person, 0] = "无原片"
+                elif not seen[i] and self.mode != "blank" and work in self.layers[RAW][c]:
+                    raw = self.layers[RAW][c][work]
+                    if not any(len(row) and checks.present(np.asarray(row)[None]).any() for row in raw):
+                        gaps[c, n, person, 0] = "未检出人物"
+                    elif self.layer == ALIGNED:
+                        gaps[c, n, person, 0] = "人物未匹配"
             low = valid & (block[..., 2] < threshold)
             jump = checks.jumps(block, threshold) > jump_pct
             jump[1:][np.diff(self.numbers) != 1] = False
-            gap = (~valid) & valid.any(axis=0) & usable[c][:, None]
+            gap = (~valid) & valid.any(axis=0) & seen[:, None]
             flags = [(low, "低置信度"), (jump, "跳变"), (gap, "缺失")]
+            # A pair of confident simultaneous jumps that land by the opposite
+            # side is a review cue. Never swap labels on the user's behalf.
+            cross = np.zeros_like(valid)
+            for left, name in enumerate(self.names):
+                if not name.startswith("L") or "R" + name[1:] not in self.names:
+                    continue
+                right = self.names.index("R" + name[1:])
+                both = jump[1:, left] & jump[1:, right]
+                if not both.any():
+                    continue
+                pair = block[:, [left, right], :2]
+                direct = np.linalg.norm(np.diff(pair, axis=0), axis=2).sum(axis=1)
+                swapped = np.linalg.norm(pair[1:] - pair[:-1, ::-1], axis=2).sum(axis=1)
+                cross[1:, left] = cross[1:, right] = both & (swapped < .5 * direct)
+            flags.append((cross, "疑似左右互换"))
+            jump[cross] = False
             if not note:
                 try:
                     _, pct, proposed = checks.disagreement(data, self.cameras, c, threshold, usable=usable)
                 except (ValueError, ArithmeticError, np.linalg.LinAlgError):
                     note = "跨机位检查未完成"
                 else:
-                    flags.append((pct > camera_pct, "机位分歧"))
+                    flags.append(((pct > camera_pct) & seen[:, None], "机位分歧"))
                     clip = self.clips[c]
                     xy = proposed
                     inside = (
@@ -640,9 +717,30 @@ class Session:
                 for row, kp in zip(*np.nonzero(mask)):
                     key = c, self.numbers[row], person, int(kp)
                     problems[key] = problems.get(key, ()) + (reason,)
-        return Review(problems, note or "已检查多机位一致性", suggestions)
+        if self.layer == ALIGNED and self.person_count == 1 and not self.edits:
+            from .analysis_quality import length_alerts
+            try:
+                alerts = list(length_alerts(self.trial))
+            except (ValueError, OSError, IndexError, RuntimeError):
+                alerts = []
+                note = "三维体段检查未完成"
+            for n, marker in alerts:
+                if n not in self.index or marker not in self.names:
+                    continue
+                # A spatial warning is shared by all views. Open just one
+                # available view and show the others alongside, without edits.
+                for c in range(len(self.clips)):
+                    if usable[c][self.index[n]]:
+                        key = c, n, person, self.names.index(marker)
+                        problems[key] = problems.get(key, ()) + ("三维体段长度",)
+                        break
+        return Review(problems, note or "已检查多机位一致性", suggestions, gaps)
 
     def _verify(self):
+        if self.timeline:
+            from .analysis_time import verify_timeline
+            if verify_timeline(self.trial) != self.timeline:
+                raise ValueError("时间映射已改变，请重新打开校对。")
         if self.previous_log is not None and (self.trial / LOG).read_bytes() != self.previous_log:
             raise ValueError("该校对版已被其他窗口修改，请重新打开。")
         for path, before in self.configs.items():
@@ -699,6 +797,9 @@ class Session:
                                 target.write_bytes(raw)
                             continue
                         data = json.loads(raw.decode("utf-8-sig"))
+                        for item, points in zip(data["people"], records[n]):
+                            if len(points):
+                                item["pose_keypoints_2d"] = points.ravel().tolist()
                     else:
                         if changed_only:
                             raise ValueError("校对版缺少原始点位文件，请另存。")
@@ -734,7 +835,7 @@ class Session:
         """A failed copy or changed input never exposes a half-written revision."""
         from .analysis_time import capture_record
         if capture_record(self.trial):
-            raise ValueError("请从原片对时副本进入校对，以保留统一时间轴。")
+            raise ValueError("请从视频同步后的试次进入校对，以保留统一时间轴。")
         w = fresh(name)
         self._verify()
         _check_cancel(runner)

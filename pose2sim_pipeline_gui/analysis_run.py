@@ -338,7 +338,7 @@ def _plan(w, reviewed, skip, full, calibration_only, preview, steps):
                          tuple(s for s in (steps or DEFAULT_STEPS) if s != "calibration"), preserve)
         verify_timeline(root)
         if capture_record(root):
-            raise ValueError("请先在分析页用「原片对时」生成分析副本。")
+            raise ValueError("请先通过「视频同步」核对原片时间。")
     return plan
 
 

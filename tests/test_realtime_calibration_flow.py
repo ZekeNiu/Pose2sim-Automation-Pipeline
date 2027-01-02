@@ -121,6 +121,7 @@ def test_calibration_flow_with_live_preview_stale_profile_and_undo(flow):
     assert d.page == "board" and len(d.board_preview.views) == 2
     assert not d.home_preview.views
     assert d.next_btn.mapTo(host, d.next_btn.rect().bottomLeft()).y() < host.height()
+    d.measured.setChecked(True)
     d.next_btn.click()
     wait(d)
     assert len(d.placements) == 1 and "计算外参" in d.next_btn.text()

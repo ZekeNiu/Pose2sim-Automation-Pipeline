@@ -254,6 +254,17 @@ def read_parameters(path: Path):
         if not isinstance(old, dict):
             raise ValueError("请选择实时标定或采集记录 JSON")
         if isinstance(old.get("calibration"), dict):
+            if (old.get("issues") or old.get("interruptions") or old.get("state") == "open"
+                    or (path.name == "session.json" and any(path.parent.glob("calibration_*.json")))):
+                raise ValueError("采集期间标定失效、发生中断或尚未停录，请选择已核对的独立标定文件。")
+            related = path.with_name(path.stem + ".geometry.json")
+            if path.name == "session.json" and path.parent.parent.name == "realtime":
+                related = path.parents[2] / "recording_calibration" / (path.parent.name + ".geometry.json")
+            if related.exists():
+                status = json.loads(related.read_text(encoding="utf-8"))
+                if (status.get("capture") != old.get("capture") or status.get("trial") != old.get("trial")
+                        or status.get("state") != "closed" or status.get("events")):
+                    raise ValueError("拍摄期间的成像状态发生变化或记录不完整，请重新核对。")
             old = old["calibration"]
         cameras = restore_cameras(old)
     else:

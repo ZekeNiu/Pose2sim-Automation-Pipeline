@@ -3,8 +3,8 @@
 import math
 
 import numpy as np
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
 
@@ -36,10 +36,12 @@ class CameraPreview(QWidget):
         super().__init__()
         self.setMinimumHeight(102)
         self.views = []
+        self.coverage = []
         self.setAccessibleName("各机位取景")
 
-    def show_views(self, names, snapshot, counts=None):
+    def show_views(self, names, snapshot, counts=None, selected=None):
         self.views = []
+        self.coverage = []
         for key in names:
             view = snapshot.get(key, {})
             image = None if view.get("stale") else view.get("image")
@@ -47,10 +49,12 @@ class CameraPreview(QWidget):
             if counts is not None:
                 caption += f"    已采 {len(counts.get(key, []))} 幅"
             self.views.append((caption, image))
+            self.coverage.append(((counts or {}).get(key, []), (selected or {}).get(key)))
         self.update()
 
     def hideEvent(self, event):
         self.views.clear()
+        self.coverage.clear()
         super().hideEvent(event)
 
     def paintEvent(self, event):
@@ -79,6 +83,15 @@ class CameraPreview(QWidget):
                     dest = QRectF(0, 0, scale * image.width(), scale * image.height())
                     dest.moveCenter(area.center())
                     p.drawImage(dest, image)
+                    previous, selected = self.coverage[i]
+                    for board in previous:
+                        u, v = board.uv.mean(axis=0)
+                        point = QPointF(dest.left() + (u + .5) * scale, dest.top() + (v + .5) * scale)
+                        p.setPen(QPen(QColor("#ffffff"), 1.5))
+                        active = board is selected
+                        p.setBrush(QColor("#df6412" if active else "#168078"))
+                        radius = 5 if active else 3
+                        p.drawEllipse(point, radius, radius)
                 else:
                     p.setPen(QColor("#65665f"))
                     p.drawText(area, Qt.AlignCenter, "等待画面")

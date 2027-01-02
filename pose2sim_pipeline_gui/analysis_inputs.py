@@ -25,6 +25,10 @@ def candidates(project):
     record = capture_record(project)
     if not record:
         return []
+    from .capture_geometry import capture_geometry
+    geometry = capture_geometry(project, record)
+    if geometry.get("events") or geometry.get("state") == "open":
+        return []
     folder = paths.workspace_path(project / "source/realtime" / record["capture"])
     session = folder / "session.json"
     if not session.exists():
@@ -48,6 +52,8 @@ def publish_calibration(project, cameras, meta):
     if not meta.get("scale") or not meta.get("vertical"):
         raise ValueError("尚未确认实际尺度和竖直方向，请在校准页核对。")
     checked = restore_cameras(meta)
+    from .capture_geometry import capture_geometry, check_import
+    check_import({}, capture_geometry(project))
     sizes = video_sizes(videos(project)) or {k: v.size for k, v in cameras.items()}
     check_cameras(checked, sizes)
     if meta["cameras"] != {k: camera_table(c) for k, c in cameras.items()}:
@@ -94,11 +100,20 @@ def check_calibration(project, files):
     if list(cameras) != list(sizes):
         raise ValueError("标定文件中的机位顺序与录像不同，请在「校准」重新导入。")
     check_cameras(cameras, sizes)
+    from .capture_geometry import capture_geometry, check_import
+    geometry = capture_geometry(project)
+    check_import({}, geometry)
     evidence = project / "source/calibration_reviews" / cal.with_suffix(".json").name
     if cal.name.startswith("Calib_MotionLab_") and not evidence.exists():
         raise ValueError("缺少标定复核记录，请在校准页重新核对。")
-    if evidence.is_file() and json.loads(evidence.read_text(encoding="utf-8"))["parameters_sha256"] != digest:
-        raise ValueError("相机参数在标定后被修改，请重新核对标定。")
+    if evidence.is_file():
+        review = json.loads(evidence.read_text(encoding="utf-8"))
+        if review["parameters_sha256"] != digest:
+            raise ValueError("相机参数在标定后被修改，请重新核对标定。")
+        details = review.get("quality", {})
+        if review.get("source") == "project-import":
+            check_import({"profiles": details.get("source_profiles", {})}, geometry,
+                         resize=details.get("resized", False))
     return cal
 
 
@@ -120,7 +135,7 @@ def validate_trial(project, skip):
     rates, lengths = zip(*(_spec(f)[1:] for f in files))
     from .analysis_time import regular_rate
     if max(rates) - min(rates) > 0.01 or not regular_rate(files):
-        raise ValueError("机位帧率不同或帧间隔不稳定，请在分析页选择「统一帧率」。")
+        raise ValueError("机位帧率不同或帧间隔不稳定，请打开「视频同步」选择「统一帧率」。")
     rate = cfg.get("project", {}).get("frame_rate", "auto")
     if rate != "auto" and abs(float(rate) - rates[0]) > 0.05:
         raise ValueError("配置帧率与工作视频不符，请重新核对。")

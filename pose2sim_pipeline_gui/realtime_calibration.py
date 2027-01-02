@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
 )
 
 from .inline_panel import present_inline
+from .realtime_board import BoardSeries
+from .realtime_board_panel import BoardPanel
 from .lab_ui import (
     box,
     btn,
@@ -54,14 +56,12 @@ from .realtime_calibration_core import (
     usable_cameras,
 )
 from .realtime_calibration_fit import (
-    Target,
-    detect,
-    fit_board,
-    fit_intrinsics,
+    fit_board_scene,
     fit_motion,
     fit_scene,
     held_out,
     motion_sample,
+    reference_layout,
 )
 from .realtime_calibration_preview import CameraPreview, camera_name, readiness
 
@@ -262,8 +262,10 @@ def _describe(meta):
     quality = meta["quality"]
     if "scene_mm" in quality:
         lines.append(f"场景点 {len(quality['scene_mm'])} 个　拟合重投影误差")
-    if "placements" in quality:
+    if "placements" in quality and "board_fit" not in quality:
         lines.append(f"静止板位 {quality['placements']} 组　拟合重投影误差")
+        if "origin" in quality:
+            lines.append(f"原点 · 板位 {quality['origin']} 左上角")
     if "held_out" in quality:
         lines.append(
             f"求解 {quality['fitted_groups']} 组　留出 {quality['held_out_groups']} 组　留出重投影误差"
@@ -272,6 +274,10 @@ def _describe(meta):
         lines.append(
             f"{camera_name(k)}　中位数 {r['median_px']:.2f} 像素　第 95 百分位 {r['p95_px']:.2f} 像素"
         )
+    if "board_fit" in quality:
+        lines.append(f"共同板位 {quality['placements']} 组　拟合重投影误差")
+        for k, r in quality["board_fit"].items():
+            lines.append(f"{camera_name(k)}　中位数 {r['median_px']:.2f} 像素　第 95 百分位 {r['p95_px']:.2f} 像素")
     if "active_comparison" in quality:
         lines.append("同一留出动作 · 当前标定")
         for k, r in quality["active_comparison"].items():
@@ -291,6 +297,8 @@ def _describe(meta):
                 lines.append(f"{tag} 点 X / Y / Z 差值　" + " / ".join(f"{v:+.1f}" for v in delta) + " mm")
         if "active_error_mm" in latest:
             lines.append(f"同一段 · 当前标定长度差值 {latest['active_error_mm']:+.1f} mm")
+        if "other_error_mm" in latest:
+            lines.append(f"同一段 · {latest['other_source']}长度差值 {latest['other_error_mm']:+.1f} mm")
     return "\n".join(lines)
 
 
@@ -311,7 +319,7 @@ def _review(meta, observed):
     return "\n".join(lines)
 
 
-class CalibrationDialog(QDialog):
+class CalibrationDialog(BoardPanel, QDialog):
     """Nothing is written to a project. Export creates a new file on request."""
 
     monoRequested = Signal()
@@ -324,6 +332,7 @@ class CalibrationDialog(QDialog):
         bounds = self.screen().availableGeometry()
         self.resize(min(840, bounds.width() - 48), min(730, bounds.height() - 54))
         self.snapshot, self.on_apply = snapshot, apply
+        self.motion_snapshot = snapshot
         self.project_dir = project_dir
         self.current = ({}, {})
         self.proposal = None
@@ -331,9 +340,7 @@ class CalibrationDialog(QDialog):
         self.intrinsics = {}
         self.observed = {}
         self.lens_quality = {}
-        self.placements = []
-        self.samples = {}
-        self.target = None
+        self.alternatives = []
         self.frames = []
         self.pending = None
         self.clock = QTimer(self)
@@ -450,7 +457,7 @@ class CalibrationDialog(QDialog):
                 "board": "各路同时看清同一块静止板。"
                 if self.intrinsics
                 else "首次标定先用棋盘格或 ChArUco 采集各镜头内参。",
-                "scene": "用至少 6 个分散的实测点确定机位和坐标方向。",
+                "scene": "用实测点、L 形参照或立体框架定坐标。有共同板位可联合求解。",
                 "body": "一人在共同视野活动。需要可比较的拍摄时间和已知镜头内参。",
             }[key]
         )
@@ -503,45 +510,6 @@ class CalibrationDialog(QDialog):
         self.accept_lens.setChecked(False)
         self._controls()
 
-    def _board_page(self):
-        self.kind = combo(
-            [("ChArUco", "charuco"), ("棋盘格", "chess"), ("ArUco", "aruco"), ("AprilTag 36h11", "april")]
-        )
-        self.cols, self.rows, self.bits, self.mm = edit("7"), edit("4"), edit("4"), edit("35")
-        for control in (self.cols, self.rows, self.bits):
-            control.setFixedWidth(52)
-        self.size_label = label("")
-        self.corners = box(label("内角点"), self.rows, label("行"), self.cols, label("列"), gap=4)
-        self.encoding = box(label("编码位数"), self.bits, gap=6)
-        self.flat = check("首个共同板位平放在地面，印刷面朝上")
-        self.capture_info = label("", "status", True)
-        self.board_hint = label("", "status", True)
-        self.board_preview = CameraPreview()
-        self.board_reset = btn("清空板位", self._reset, kind="flat")
-        self.other_intrinsics = btn("重新计算内参", self._lens, kind="flat")
-        return col(
-            box((self.board_hint, 1), self.other_intrinsics, self.board_reset),
-            box((self.kind, 1), self.size_label, self.mm, self.corners, self.encoding, gap=7),
-            (self.board_preview, 1),
-            self.capture_info,
-            self.flat,
-            gap=9,
-        )
-
-    def _board_options(self):
-        kind = self.kind.currentData()
-        grid = kind in ("chess", "charuco")
-        code = kind in ("charuco", "aruco")
-        self.corners.setVisible(grid)
-        self.encoding.setVisible(code)
-        self.cols.setEnabled(grid)
-        self.rows.setEnabled(grid)
-        self.bits.setEnabled(code)
-        self.size_label.setText("方格边长（毫米）" if grid else "黑边外沿（毫米）")
-        if self.more.isChecked():
-            self._help()
-        self._controls()
-
     def _scene_page(self):
         self.scene = _Landmarks(self._freeze_scene)
         self.scene.preview.empty_hint = "截取后按坐标行号点选，每路至少六点可见"
@@ -551,7 +519,43 @@ class CalibrationDialog(QDialog):
         self.scene_xyz.textChanged.connect(self.scene.clear)
         self.scene_xyz.textChanged.connect(self._controls)
         self.scene_ground = check("Z 轴向上，地面为零")
-        return col(box((self.scene_xyz, 1), self.scene_ground), (self.scene, 1))
+        self.joint = check("联合共同板位")
+        self.joint.toggled.connect(self._controls)
+        self.scene_layout = combo([("自填坐标", "custom"), ("L 形 · 6 点", "arms"), ("立体框架 · 8 点", "frame")])
+        self.spans = [edit(hint=f"{axis} 长度 m") for axis in "XYZ"]
+        for control in self.spans:
+            control.setMaximumWidth(100)
+        self.fill_points = btn("生成坐标", self._fill_points)
+        self.layout_hint = note("")
+        self.scene_layout.currentIndexChanged.connect(self._layout_fields)
+        self._layout_fields()
+        return col(
+            box(self.scene_layout, *self.spans, self.fill_points, None),
+            self.layout_hint, box((self.scene_xyz, 1), col(self.scene_ground, self.joint)),
+            (self.scene, 1), gap=6
+        )
+
+    def _layout_fields(self):
+        kind = self.scene_layout.currentData()
+        for i, control in enumerate(self.spans):
+            control.setVisible(kind == "frame" or (kind == "arms" and i < 2))
+        self.fill_points.setVisible(kind != "custom")
+        self.layout_hint.setVisible(kind != "custom")
+        self.layout_hint.setText(
+            "X 臂三等分、Y 臂二等分。先原点，再沿 X、Y 依次标记。"
+            if kind == "arms" else "从原点沿 X 再沿 Y 绕底面一周，顶面按相同顺序标记。"
+        )
+
+    def _fill_points(self):
+        frame = self.scene_layout.currentData() == "frame"
+        try:
+            coords = reference_layout([float(c.text()) for c in self.spans[:3 if frame else 2]], frame=frame)
+        except ValueError:
+            return self._fail("请填写各轴实测长度，单位为米。")
+        if self.scene_xyz.toPlainText().strip():
+            return self._fail("请先清空原坐标，重新生成后需逐路选点。")
+        self.scene_xyz.setPlainText("\n".join(" ".join(f"{v:.10g}" for v in row) for row in coords))
+        self.message.setText("请对照实物核对点位和坐标。")
 
     def _body_page(self):
         self.baseline = edit(hint="留空时只提供相对尺度")
@@ -577,8 +581,13 @@ class CalibrationDialog(QDialog):
 
     def _review_page(self):
         self.limit = note("")
+        self.compare = combo([])
+        self.compare.setAccessibleName("切换标定候选")
+        self.compare.currentIndexChanged.connect(self._switch_proposal)
+        self.compare.hide()
         self.review_preview = CameraPreview()
         return col(
+            self.compare,
             (self.review_preview, 2),
             (self.details, 1),
             self.limit,
@@ -618,8 +627,8 @@ class CalibrationDialog(QDialog):
                     self.kind.currentData(),
                     "各路只留同一编号的一个完整标记，测量含黑边的外沿。单个标记只能求外参。",
                 )
-                + "首个共同板位的 X 轴向右，Y 轴向上。清空板位会保留已算出的内参。",
-                "scene": "实测点尽量覆盖不同高度和深度。遮挡时选「不可见」。滚轮缩放，右击复位。",
+                + "自动采集时逐处停稳。进入「共同板位」后另采外参，原点板位的 X 轴向右，Y 轴向上。未实测边长时仅有相对尺度。",
+                "scene": "实测点应覆盖不同高度和深度。遮挡时选「不可见」。联合求解前请用实测边长采集共同板位。坐标以场景为准。",
                 "body": "每组时差加两路校时不确定度须在 20 毫秒内。末四分之一动作留作检查。人体辅助不能确定地面与竖直方向。",
                 "check": "滚轮放大，右击复位。长度差值为重建减去实测，另测位置须与标定使用同一坐标系。",
                 "review": "较小的重投影误差仍可能伴随尺度或深度偏差。请另用独立标尺检查。另存文件可在下次打开。",
@@ -631,6 +640,7 @@ class CalibrationDialog(QDialog):
     def show_method(self, method):
         if self.pending:
             return
+        self._pause_auto()
         if self.clock.isActive():
             self._toggle_samples()
         if method in ("scene", "body") and not self.intrinsics:
@@ -691,9 +701,11 @@ class CalibrationDialog(QDialog):
         super().showEvent(event)
         self.page_timer.start()
         self._refresh_preview()
+        self._controls()
 
     def hideEvent(self, event):
         self.page_timer.stop()
+        self._pause_auto()
         super().hideEvent(event)
 
     def _refresh_preview(self):
@@ -702,7 +714,7 @@ class CalibrationDialog(QDialog):
         if (self.page == "scene" and self.scene.frames) or (self.page == "check" and self.reference.frames):
             return
         try:
-            views = self.snapshot()
+            views = self.motion_snapshot() if self.page == "body" else self.snapshot()
             state = self.context()
         except (KeyError, RuntimeError, OSError, ValueError, TypeError):
             views, state = {}, {}
@@ -735,7 +747,10 @@ class CalibrationDialog(QDialog):
                 self.next_btn.setEnabled(True)
                 self.next_btn.setText("继续")
         elif self.page == "board":
-            self.board_preview.show_views(names, views, self.samples if not self.intrinsics else None)
+            series = self._series
+            index = self.board_index.currentIndex()
+            selected = series.records[index] if 0 <= index < len(series.records) else None
+            self.board_preview.show_views(names, views, series.by_camera(), selected)
         elif self.page == "reuse":
             self.import_preview.show_views(names, views)
         elif self.page in ("scene", "check"):
@@ -773,36 +788,6 @@ class CalibrationDialog(QDialog):
     def _import_for_board(self):
         self.waiting_for_lens = self.waiting_for_lens or "board"
         self.show_method("reuse")
-
-    def _board_action(self):
-        grid = self.kind.currentData() in ("chess", "charuco")
-        ready = bool(
-            grid and self.samples and all(len(self.samples.get(k, [])) >= 10 for k in self.capture_profiles)
-        )
-        self.other_intrinsics.setVisible(bool(ready and self.intrinsics))
-        self.board_reset.setVisible(bool(self.samples))
-        self.flat.setVisible(bool(self.intrinsics))
-        if not self.intrinsics:
-            self.board_hint.setText(
-                "每路至少 10 幅，覆盖四角并改变距离、倾角。"
-                if grid
-                else "单个标记只能求外参。请先用棋盘格或 ChArUco 求内参。"
-            )
-            if not grid:
-                return "载入内参", self._import_for_board
-            if ready:
-                return "计算镜头内参", self._lens
-            return "采集板面", self._capture
-        self.board_hint.setText(
-            "各路同看一块静止板。要更换原点，请先清空板位。"
-            if grid and self.placements
-            else "各路同时看清一块静止板。首个共同板位的左上角为原点。"
-            if grid
-            else "各路只保留同一编号的一个完整标记。"
-        )
-        if self.placements:
-            return "计算外参候选", self._board
-        return "采集共同板位", self._capture
 
     def _controls(self):
         busy = self.pending is not None
@@ -851,10 +836,11 @@ class CalibrationDialog(QDialog):
                 self.next_btn.setText("载入项目参数" if self.available.count() else "打开文件…")
         elif self.page == "board":
             caption, action = self._board_action()
-            self.next_btn.setText(caption)
-            if action in (self._board, self._lens):
-                self.extra.setText("继续采集")
-                self.extra.setEnabled(True)
+            sampling = self.auto_timer.isActive()
+            self.next_btn.setText("结束采集" if sampling else caption)
+            if not sampling and action in (self._board, self._lens):
+                self.extra.setText("手动采集")
+                self.extra.setEnabled(not self._full())
                 self.extra.show()
         elif self.page == "lens":
             self.extra.setText("载入已有参数")
@@ -862,7 +848,10 @@ class CalibrationDialog(QDialog):
             self.extra.show()
             self.next_btn.setText("用标定板采集")
         elif self.page == "scene":
-            self.next_btn.setText("计算场景候选" if self.scene.pixels else "截取各路画面")
+            self.joint.setEnabled(bool(self.space_series.records))
+            self.joint.setToolTip("使用场景点和共同板位" if self.space_series.records else "请先采集共同板位")
+            self.next_btn.setText(("计算联合候选" if self.joint.isChecked() else "计算场景候选")
+                                  if self.scene.pixels else "截取各路画面")
         elif self.page == "body":
             self.next_btn.setEnabled(self.body_ready or sampling or len(self.frames) >= 24)
             self.next_btn.setText(
@@ -892,6 +881,8 @@ class CalibrationDialog(QDialog):
             else:
                 self.show_method(self.selected)
         elif self.page == "board":
+            if self.auto_timer.isActive():
+                return self._toggle_auto()
             _, action = self._board_action()
             action()
         elif self.page == "lens":
@@ -921,6 +912,12 @@ class CalibrationDialog(QDialog):
             self._toggle_samples()
         elif self.page == "lens":
             self.show_method("reuse")
+
+    def _queue_auto(self, work, target, observed, times):
+        self.auto_job = self.auto_generation, target, observed, times
+        job = _Solve(work)
+        job.result.ready.connect(self._auto_received, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(job)
 
     def _solve(self, work, done):
         if self.pending is not None:
@@ -1009,6 +1006,8 @@ class CalibrationDialog(QDialog):
         self.lens_quality = quality
         self.frames.clear()
         self.scene.clear()
+        self.stage.model().item(1).setEnabled(True)
+        self.stage.setCurrentIndex(1)
 
     def _prepare_import(self, full):
         if not getattr(self, "loaded", None):
@@ -1041,7 +1040,12 @@ class CalibrationDialog(QDialog):
                     quality["rechecked_changes"][name] = sorted(
                         k for k in before.keys() | now.keys() if before.get(k) != now.get(k)
                     )
-            self._reset()
+            self.lens_series = BoardSeries()
+            self.space_series = BoardSeries()
+            self.joint.setChecked(False)
+            self.origin_index = None
+            self.flat.setChecked(False)
+            self._list_boards()
             self._use_lens(adjusted, observed, quality)
             if full:
                 self._set_proposal(
@@ -1063,112 +1067,6 @@ class CalibrationDialog(QDialog):
                 self.message.setText("内参已载入，请继续确定机位关系。")
         except (KeyError, TypeError, ValueError) as exc:
             self._fail(exc)
-
-    def _reset(self):
-        self.placements.clear()
-        self.samples.clear()
-        self.target = None
-        self.capture_info.clear()
-        self._controls()
-
-    def _target(self):
-        return Target(
-            self.kind.currentData(),
-            int(self.cols.text()) if self.cols.isEnabled() else 7,
-            int(self.rows.text()) if self.rows.isEnabled() else 4,
-            float(self.mm.text()),
-            int(self.bits.text()) if self.bits.isEnabled() else 4,
-        )
-
-    def _capture(self):
-        try:
-            target = self._target()
-            snap, observed = self._snapshot()
-            if self.target and (target != self.target or observed != self.capture_profiles):
-                raise ValueError("板型、机位或成像设置已变，请先清空旧板位")
-            if sum(map(len, self.samples.values())) >= 24 * len(observed):
-                raise ValueError("已有 24 组板位，请先计算或清空")
-            images = {k: v["image"].copy() for k, v in snap.items()}
-        except ValueError as exc:
-            return self._fail(exc)
-
-        def detect_all():
-            views, failures = {}, []
-            for key, frame in images.items():
-                try:
-                    views[key] = detect(frame, target)
-                except ValueError as exc:
-                    failures.append(f"{key}　{exc}")
-            if not views:
-                raise ValueError("　".join(failures))
-            return views, failures
-
-        def receive(result):
-            views, failures = result
-            self.target = target
-            self.capture_profiles = observed
-            if not failures:
-                self.placements.append(views)
-            for k, detection in views.items():
-                self.samples.setdefault(k, []).append(detection)
-            self.capture_info.setText(f"共同板位 {len(self.placements)} 组")
-            if failures:
-                self.message.setText("本次仅将成功机位计入内参。 " + "　".join(failures))
-
-        self._solve(detect_all, receive)
-        if target.kind == "chess":
-            self.message.setText("正在逐路识别棋盘格，之前的板位已保留。仍可查看画面或停录。")
-
-    def _lens(self):
-        if not self.samples or self.samples.keys() != self.capture_profiles.keys():
-            return self._fail("请采集不同位置与倾角的板面。")
-        try:
-            if self._target() != self.target:
-                raise ValueError
-        except ValueError:
-            return self._fail("板型或边长与采集时不同，请恢复配置或清空后重采。")
-        samples = self.samples.copy()
-        observed = self.capture_profiles
-
-        def ready(results):
-            self._use_lens(
-                {k: item[0] for k, item in results.items()},
-                observed,
-                {k: item[1] for k, item in results.items()},
-            )
-            self._set_proposal(None)
-            if self.waiting_for_lens:
-                self.show_method(self.waiting_for_lens)
-                self.waiting_for_lens = None
-            self.message.setText(
-                "镜头内参已就绪。重投影均方根　"
-                + "　".join(f"{k} · {v[1]['rms_px']:.2f} px" for k, v in results.items())
-            )
-
-        self._solve(lambda: {k: fit_intrinsics(observed[k]["size"], v) for k, v in samples.items()}, ready)
-
-    def _board(self):
-        if not self.placements or self.capture_profiles != self.observed:
-            return self._fail("请先为当前机位载入内参，并采集共同静止板位。")
-        placements, cameras = list(self.placements), self.intrinsics
-        target = asdict(self.target)
-        try:
-            if self._target() != self.target:
-                raise ValueError
-        except ValueError:
-            return self._fail("板型或边长与采集时不同，请恢复配置或清空后重采。")
-        if self.target.kind == "chess" and (self.target.cols + self.target.rows) % 2 == 0:
-            return self._fail("该棋盘旋转半圈后无法辨别方向，请改用 ChArUco 或内角点一奇一偶的板。")
-        flat = self.flat.isChecked()
-
-        def ready(result):
-            fitted, quality = result
-            quality.update(target=target, intrinsics=self.lens_quality, axes="board_x_right_y_up")
-            self._set_proposal(
-                candidate(fitted, self.observed, "标定板", quality, scale=True, vertical=flat, floor=flat)
-            )
-
-        self._solve(lambda: fit_board(cameras, placements), ready)
 
     def _freeze_scene(self):
         try:
@@ -1195,17 +1093,37 @@ class CalibrationDialog(QDialog):
             self.scene_coords,
         )
         ground = self.scene_ground.isChecked()
+        joint = self.joint.isChecked()
+        placements = self.space_series.records.copy()
+        try:
+            if self._snapshot()[1] != self.observed:
+                raise ValueError("机位或成像设置已变，请重新核对镜头内参并截取画面")
+            if joint:
+                if not self.measured.isChecked() or not placements:
+                    raise ValueError("请先用已实测边长的标定板采集共同板位")
+                self.space_series.check(self._target(), self.observed)
+        except ValueError as exc:
+            return self._fail(exc)
+
+        def solve():
+            scene = fit_scene(cameras, pixels, xyz, allow_hidden=True)
+            if joint:
+                return [fit_board_scene(scene, placements), scene]
+            return [scene]
 
         def ready(result):
-            fitted, quality = result
-            quality.update(intrinsics=self.lens_quality, axes="measured_xyz")
-            self._set_proposal(
-                candidate(
-                    fitted, self.observed, "实测场景点", quality, scale=True, vertical=ground, floor=ground
-                )
-            )
+            options = []
+            for fitted, quality in result:
+                quality.update(intrinsics=self.lens_quality, axes="measured_xyz")
+                name = "实测场景点"
+                if "board_fit" in quality:
+                    quality.update(target=asdict(self.space_series.target), arrival_s=self.space_series.times)
+                    name = "标定板与场景点"
+                options.append(candidate(fitted, self.observed, name, quality,
+                                         scale=True, vertical=ground, floor=ground))
+            self._set_proposal(options[0], options=options)
 
-        self._solve(lambda: fit_scene(cameras, pixels, xyz, allow_hidden=True), ready)
+        self._solve(solve, ready)
 
     def _toggle_samples(self):
         if self.clock.isActive():
@@ -1223,7 +1141,7 @@ class CalibrationDialog(QDialog):
     def _observe(self):
         previous = self.frames[-1] if self.frames else None
         try:
-            group = motion_sample(self.snapshot(), self.observed, previous)
+            group = motion_sample(self.motion_snapshot(), self.observed, previous)
             if group:
                 self.frames.append(group)
             self.message.setText("" if group else "正在等待通过时间检查的新骨架。")
@@ -1262,8 +1180,21 @@ class CalibrationDialog(QDialog):
 
         self._solve(fit, ready)
 
-    def _set_proposal(self, proposal, *, review=True):
+    def _switch_proposal(self, index):
+        if 0 <= index < len(self.alternatives):
+            self._set_proposal(self.alternatives[index], options=self.alternatives)
+
+    def _set_proposal(self, proposal, *, review=True, options=None):
         self.proposal = proposal
+        self.alternatives = options or []
+        self.compare.blockSignals(True)
+        self.compare.clear()
+        for i, option in enumerate(self.alternatives):
+            self.compare.addItem(option[1]["source"])
+            if option is proposal:
+                self.compare.setCurrentIndex(i)
+        self.compare.blockSignals(False)
+        self.compare.setVisible(len(self.alternatives) > 1)
         self.confirmed.setChecked(False)
         self.reference.clear()
         self.message.clear()
@@ -1311,19 +1242,23 @@ class CalibrationDialog(QDialog):
                 result["active_version"] = previous["version"]
             except ValueError:
                 self.message.setText("旧标定未通过同一段的交会检查。")
+        options = self.alternatives.copy()
+        for other in options:
+            if other is self.proposal:
+                continue
+            try:
+                result["other_error_mm"] = check_reference(other[0], self.reference.pixels, length)["error_mm"]
+                result["other_source"] = other[1]["source"]
+                result["other_version"] = other[1]["version"]
+            except ValueError:
+                pass
         quality = dict(meta["quality"])
         quality["checks"] = [*quality.get("checks", []), result]
-        self._set_proposal(
-            candidate(
-                cameras,
-                meta["profiles"],
-                meta["source"],
-                quality,
-                scale=True,
-                vertical=meta["vertical"],
-                floor=meta["floor"],
-            )
-        )
+        checked = candidate(cameras, meta["profiles"], meta["source"], quality, scale=True,
+                            vertical=meta["vertical"], floor=meta["floor"])
+        if options:
+            options[self.compare.currentIndex()] = checked
+        self._set_proposal(checked, options=options)
         self.details.verticalScrollBar().setValue(self.details.verticalScrollBar().maximum())
         self.message.setText("长度核对未参与拟合。静态长度误差不能代替动态人体测量误差。")
 
@@ -1405,4 +1340,5 @@ class CalibrationDialog(QDialog):
 
     def done(self, result):
         self.clock.stop()
+        self._pause_auto()
         super().done(result)

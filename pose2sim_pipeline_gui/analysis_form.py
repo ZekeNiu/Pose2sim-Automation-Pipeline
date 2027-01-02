@@ -482,15 +482,19 @@ class AnalysisEditor:
         self.sync_state.setText(
             "已沿用校对时的帧对应和人物匹配。"
             if self._associated
-            else "原片已经对时，无需按动作重复同步。"
+            else "已按原片时间同步，无需重复匹配动作。"
             if self._synchronized
-            else "请先通过「原片对时」建立共同时间轴。"
+            else "开始分析时自动核对时间，必要时生成工作视频。可在「视频同步」手动选帧。"
             if self._needs_timing
             else "只有一个机位。离线三维分析至少需要两个机位。"
             if self._single
             else "取消硬件同步后可按动作同步。"
+            if self.skip.isChecked()
+            else "识别后，逐路选择人物和同步关节。"
+            if manual
+            else "识别后自动按动作同步。"
         )
-        self.sync_note.setVisible(self._single or (not d2 and not sync))
+        self.sync_note.setVisible(self._single or not d2)
         self.manual.setEnabled(sync)
         self.manual_row.setVisible(sync)
         self.detector_column.setVisible(detect)

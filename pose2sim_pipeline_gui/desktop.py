@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import json
 from pathlib import Path
 from datetime import datetime
 import sys
@@ -266,6 +267,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.quick_detached = col(None, box(None, btn("收回实时监控", self.open_quick, "cam"), None), None)
         self.quick_area = col(self.quick_detached, gap=0)
         self.workspace_views = QStackedWidget()
+        self.workspace_views.setObjectName("workspace")
         self.workspace_views.addWidget(col(bar, (sheet, 1), footer, gap=1, margins=(0, 0, 14, 3)))
         self.workspace_views.addWidget(col(
             box(btn("返回", self.leave_quick, "prev", kind="flat"), None,
@@ -319,7 +321,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.title.setText(self.headings[i])
         self.actions.setVisible(i == Page.ANALYSIS)
         self.result_actions.setVisible(i == Page.RESULTS)
-        self.edit_top.setVisible(i == Page.ANALYSIS)
+        self.edit_top.setVisible(i == Page.ANALYSIS or (i == Page.RESULTS and bool(self.trial and videos(self.trial))))
         self.video_tabs.setVisible(i == Page.VIDEO)
         self.devices_btn.setEnabled(not self.batch)
         self.mobile.tick()
@@ -414,14 +416,28 @@ class LabWindow(TrialFlow, QMainWindow):
         pending_cal = bool(selected and self.recordings_ready and self.needs_calibration())
         required_cal = pending_cal and not mot and not self.workspace.status().has_calibration_source
         timing = bool(selected and self.capture_record and not mot)
-        self.compute_btn.setText("核对标定" if required_cal else "原片对时" if timing else "开始分析")
+        self.compute_btn.setText("核对标定" if required_cal else "开始分析")
         self.full_run.setVisible(bool(selected and (mot or has_trc or (trial / "pose").is_dir())))
         self.recompute_help.setVisible(not self.full_run.isHidden())
-        self.time_btn.setText("原片对时" if self.capture_record else "统一帧率")
-        self.time_btn.setVisible(bool(selected and not self.batch and len(paths) > 1
-                                      and (not self.capture_record or required_cal or mot)
-                                      and not (self.trial / "source/analysis_time.json").exists()
-                                      and not (self.trial / "source/pose_editor.json").exists()))
+        multiple = bool(selected and not self.batch and len(paths) > 1)
+        may_sync = (multiple and self.recordings_ready and
+                    ((trial / "source/analysis_time.json").exists() or
+                     not (trial / "source/pose_editor.json").exists()))
+        self.time_btn.setVisible(bool(may_sync))
+        self.time_btn.setEnabled(bool(may_sync and not self.busy))
+        self.video.timing.setVisible(bool(may_sync))
+        self.video.timing_state.setVisible(multiple)
+        if multiple:
+            summary = (
+                "沿用已匹配帧" if self.setup._associated else
+                "已按原片时间同步" if self.setup._synchronized else
+                "分析时自动核对时间" if self.capture_record else
+                "已选硬件同步" if self.setup.skip.isChecked() else
+                "识别后手动选人同步" if self.setup.manual.isChecked() else
+                "识别后自动同步动作"
+            )
+            self.video.timing_state.setText(summary)
+            self.video.timing_state.setToolTip(summary)
         self.original_btn.setVisible(not required_cal and not timing)
         self.to_video.setVisible(not pending_cal)
         self.required(self.to_video, selected and not pending_cal, "请先完成校准")
@@ -453,7 +469,9 @@ class LabWindow(TrialFlow, QMainWindow):
 
         if not self.busy and self.trial and videos(self.trial):
             if self.capture_record:
-                self.align_originals()
+                if confirm(self, "先同步各机位录像", "本次拍摄还没有共同时间轴。完成视频同步后，可逐帧校对并保留原片帧号。",
+                           "视频同步"):
+                    self.align_originals()
                 return
             self.studio.pause_playback()
             self.studio.stop_stream()
@@ -863,6 +881,19 @@ class LabWindow(TrialFlow, QMainWindow):
         self.estimate_force.setEnabled(bool(files))
         self.optional_force.refresh(self.trial)
         self.reports.refresh(self.trial)
+        self.edit_top.setText("关键点校对")
+        self.edit_top.setProperty("has_review", False)
+        proof = self.trial / "kinematics/motionlab_quality.json"
+        if proof.exists():
+            from .analysis_quality import _hashes
+            try:
+                report = json.loads(proof.read_text(encoding="utf-8"))
+                review = report.get("review") or {}
+                if review.get("intervals") and report["files"] == _hashes(self.trial):
+                    self.edit_top.setProperty("has_review", True)
+                    self.edit_top.setText("关键点校对 · 有提示")
+            except (AttributeError, OSError, KeyError, TypeError, ValueError):
+                pass  # Older reports can still be inspected in the editor.
         self.studio.trial = self.trial
         self.studio.cache.clear()
         self.studio.reload()
@@ -878,6 +909,7 @@ class LabWindow(TrialFlow, QMainWindow):
 
     def video_page(self):
         self.video = VideoPage()
+        self.video.timing.clicked.connect(self.align_originals)
         self.video.switch.connect(self.switch_member)
         self.video.note_changed.connect(self.update_note)
         self.video.save_requested.connect(self.save_recordings)
@@ -1079,11 +1111,14 @@ class LabWindow(TrialFlow, QMainWindow):
         signal.connect(lambda *_: setattr(self, "project_panel", None))
         present_inline(self.pages, panel)
 
-    def align_originals(self):
-        from .analysis_flow import TimingPanel
-        if not self.allow_trial_switch():
+    def align_originals(self, *, review_issue=""):
+        from .analysis_flow import TimingPanel, TimingRecordPanel
+        if self.busy or not self.recordings_ready or self.batch:
             return
-        panel = TimingPanel(self, self.need(), self.capture_record)
+        if (self.trial / "source/analysis_time.json").is_file():
+            panel = TimingRecordPanel(self, self.need())
+        else:
+            panel = TimingPanel(self, self.need(), self.capture_record, review_issue=review_issue)
         self.present_project_panel(panel, panel.finished)
 
     def offline_page(self):
@@ -1100,7 +1135,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.compute_btn = btn("开始分析", self.analyze, "play", True)
         self.config_btn = btn("检查配置", self.diff)
         self.history_btn = btn("历史结果", self.history)
-        self.time_btn = btn("原片对时", self.align_originals)
+        self.time_btn = btn("视频同步", self.align_originals)
         return col(
             (scroll(col(self.setup.params, line(), self.analysis_status,
                         box(self.full_run, self.recompute_help, 12, self.estimate_force,
@@ -1181,7 +1216,7 @@ class LabWindow(TrialFlow, QMainWindow):
             panel.buttons[1].click()
         self.present_project_panel(panel, panel.closed)
 
-    def analyze(self, existing=False, calibration_only=False):
+    def analyze(self, existing=False, calibration_only=False, *, timing_checked=False):
         from .pose_editor import is_revision
 
         w = self.need()
@@ -1197,8 +1232,12 @@ class LabWindow(TrialFlow, QMainWindow):
                 self.go(Page.CALIBRATION)
                 self.calibrate()
                 return
-            if getattr(self, "capture_record", None):
-                self.align_originals()
+            if (not timing_checked and len(videos(w.project_dir)) >= 2
+                    and not (w.project_dir / "source/analysis_time.json").exists()):
+                from .analysis_flow import before_analysis
+                if self.estimate_force.isChecked():
+                    self.optional_force.settings()
+                before_analysis(self, w, self.capture_record, existing)
                 return
         existing = existing or status.is_batch
         if existing and not status.has_config:
@@ -1285,6 +1324,8 @@ class LabWindow(TrialFlow, QMainWindow):
                 self.force.run(after_motion=True)
             elif not calibration_only:
                 self.section(3)
+                if self.edit_top.property("has_review"):
+                    self.message("分析完成。可在「关键点校对」查看待复核片段。")
 
         self.run_task(work, done, cancel=run.cancel)
 

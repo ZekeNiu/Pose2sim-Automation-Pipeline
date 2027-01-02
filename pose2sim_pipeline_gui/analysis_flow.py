@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 
 from PySide6.QtCore import QObject, Signal, Slot
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QDialog, QVBoxLayout, QPlainTextEdit
 
 from .inline_panel import present_inline
 from .realtime_alignment import AlignmentDialog
@@ -60,9 +60,26 @@ class SyncBridge(QObject):
 
 
 class TimingPanel(AlignmentDialog):
-    def __init__(self, host, workspace, record):
-        super().__init__(host, workspace, analysis=True, record=record)
+    def __init__(self, host, workspace, record, *, review_issue=""):
+        super().__init__(host, workspace, analysis=True, record=record, review_issue=review_issue)
         self.host = host
+
+    def auto_action(self):
+        self._motion(False)
+
+    def manual_action(self):
+        self._motion(True)
+
+    def _motion(self, manual):
+        from .lab_trial_view import Page
+        if self.host.workspace is not self.workspace:
+            self.reject()
+            return
+        self.accept()
+        self.host.setup.skip.setChecked(False)
+        self.host.setup.manual.setChecked(manual)
+        self.host.go(Page.ANALYSIS)
+        self.host.message("完成识别后，可逐路选择同步动作。" if manual else "完成识别后将按动作自动同步。")
 
     def prepare(self, selection):
         from .analysis_time import prepare_trial
@@ -70,7 +87,10 @@ class TimingPanel(AlignmentDialog):
         if self.workspace is not self.host.workspace:
             self.reject()
             return
+        if hasattr(self.host, "allow_trial_switch") and not self.host.allow_trial_switch():
+            return
         stop = threading.Event()
+        reuse = not self.separate.isChecked()
         self.accept()
         host, workspace = self.host, self.workspace
 
@@ -78,12 +98,162 @@ class TimingPanel(AlignmentDialog):
             if w:
                 host.choose_name(w.name)
                 host.go(Page.ANALYSIS)
-                host.message("已打开对时副本。")
+                host.message("已打开同步试次。" if self.record else "已统一帧率，分析时将按动作同步。")
 
         def work(log):
             try:
-                return prepare_trial(workspace, selection, log, stop.is_set)
+                return prepare_trial(workspace, selection, log, stop.is_set, reuse=reuse)
             except InterruptedError:
                 return None
 
         host.run_task(work, done, cancel=stop.set)
+
+
+class TimingRecordPanel(QDialog):
+    """Show the exact mapping that produced this trial, not a fresh estimate."""
+
+    def __init__(self, host, workspace):
+        from .analysis_time import MAP, _json
+        from .lab_ui import box, btn, label
+
+        super().__init__(host)
+        self.host, self.workspace = host, workspace
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.addWidget(box(btn("返回", self.reject, "prev", kind="flat"), label("视频同步", "heading"), None))
+        data = self.timeline = _json(workspace.project_dir / MAP)
+        names = {"event_offset": "共同事件", "mapped_sensor": "设备时间", "playback": "统一帧率"}
+        method = data["method"]
+        layout.addWidget(label(names[method], "heading"))
+        report = QPlainTextEdit()
+        report.setReadOnly(True)
+        report.setAccessibleName("分析时间轴")
+        lines = [
+            f"原试次　{data['source']}",
+            f"工作视频　{data['fps']} 帧/秒　　共同画面　{data['complete']} / {data['frames']} 帧",
+            f"配对帧时间差 P95　{data['spread_p95_ms']:.2f} ms",
+        ]
+        if method == "playback":
+            lines.append("这里只统一了帧率。各机位的起点仍按分析页选择的方式同步。")
+        elif method == "event_offset":
+            evidence = data["alignment"]
+            lines += ["", evidence.get("source") or "原片选帧", f"参照机位　{evidence['reference']}"]
+            for camera in evidence["results"]:
+                delta = camera["models"][0]["offset_ms"]
+                error = max(abs(e["offset_ms"]) for e in camera["checks"])
+                lines.append(f"{camera['camera']}　调整 {delta:+.2f} ms　　留出事件最大偏差 {error:.2f} ms")
+            lines += ["", "事件帧号　" + "　/　".join(t["name"] for t in evidence["cameras"])]
+            for event in evidence["events"]:
+                mode = "校时" if event["role"] == "fit" else "复核"
+                lines.append(f"{mode}　" + "　/　".join(str(f) for f in event["frames"]))
+        elif "worst_clock_bound_ms" in data:
+            lines.append(f"计入时钟不确定度后的最大时差　{data['worst_clock_bound_ms']:.2f} ms")
+        report.setPlainText("\n".join(lines))
+        layout.addWidget(report, 1)
+        self.issue = label("", "status", True)
+        layout.addWidget(box((self.issue, 1), btn("打开原试次", self.open_source)))
+
+    def open_source(self):
+        from .analysis_time import capture_record
+        from .lab_trial_view import Page
+        from .workspace import ProjectWorkspace
+        from . import paths
+
+        data = self.timeline
+        try:
+            if self.host.workspace is not self.workspace or not paths.project_dir(data["source"]).is_dir():
+                raise ValueError("未找到原试次，请从项目列表核对。")
+            source = ProjectWorkspace(data["source"])
+            if source.name == self.workspace.name:
+                raise ValueError("原试次信息有误，请从项目列表核对。")
+            record = capture_record(source.project_dir)
+            if data.get("capture") and (not record or record["capture"] != data["capture"]
+                                        or record["trial_id"] != data["trial"]):
+                raise ValueError("原试次的录像已更换，请核对项目。")
+            if not self.host.allow_trial_switch():
+                return
+            self.accept()
+            self.host.choose_name(source.name)
+            self.host.go(Page.VIDEO)
+        except (ValueError, KeyError, OSError, TypeError) as exc:
+            self.issue.setText(str(exc))
+
+
+def before_analysis(host, workspace, record, existing):
+    """Check clocks in a worker. Starting analysis is the trigger for rendering.
+
+    Reuse the exact existing trial when possible. A changed frame range or
+    linked force-video choice must be reviewed on the new grid before use.
+    """
+    from .analysis_time import (
+        _clock_axes, capture_record, check_clock_bounds, prepare_trial, regular_rate, sample_grid,
+    )
+    from .lab_projects import videos
+    from .project_calibration_data import _spec
+    from .realtime_alignment import load_capture
+    from .timing_estimator import automatic_events
+
+    cancel = threading.Event()
+    force = host.estimate_force.isChecked()
+    specified = bool(host.setup.frame_start.text().strip() or host.setup.frame_end.text().strip())
+    hardware = not record and host.setup.skip.isChecked()
+
+    def work(log):
+        try:
+            log("正在核对视频同步…")
+            if capture_record(workspace.project_dir) != record:
+                raise ValueError("机位或采集记录已改变，请重新打开项目。")
+            candidate = None
+            if record:
+                tracks = load_capture(workspace, record)
+                try:
+                    if any(t.evidence.get("timeSource") == "host_receive" for t in tracks):
+                        log("正在寻找共同事件…")
+                        candidate = automatic_events(workspace, record, tracks, cancel.is_set)
+                        if candidate is None:
+                            return "未找到足够的共同事件，请手动选帧。"
+                    axes, method = _clock_axes(tracks, candidate)
+                    grid = sample_grid(axes, min(round(1000*(len(t.pts)-1)/t.pts[-1]) for t in tracks))
+                    if method == "mapped_sensor":
+                        check_clock_bounds(tracks, grid)
+                except InterruptedError:
+                    raise
+                except (ValueError, OSError, KeyError, TypeError, ArithmeticError, IndexError, RuntimeError) as exc:
+                    return f"自动同步需要复核。{exc}"
+            else:
+                files = videos(workspace.project_dir)
+                # The normal analysis validation owns missing/undecodable
+                # inputs. Do not create a derived project for bad media.
+                try:
+                    regular = regular_rate(files)
+                    rates = [_spec(file)[1] for file in files]
+                except (OSError, ValueError):
+                    return workspace
+                if max(rates) - min(rates) <= .01 and regular:
+                    return workspace
+                if hardware:
+                    raise ValueError("已选择硬件同步，但机位帧率不同或不稳定。请在「视频同步」核对录像。")
+            return prepare_trial(workspace, None, log, cancel.is_set, automatic=candidate)
+        except InterruptedError:
+            return None
+
+    def done(target):
+        if cancel.is_set() or not target or workspace is not host.workspace:
+            host.message("已停止视频同步，原片和已保存的结果均保留。")
+            return
+        if isinstance(target, str):
+            host.align_originals(review_issue=target)
+            return
+        if target is not workspace:
+            host.choose_name(target.name, keep_fields=True)
+            if not host.workspace or host.workspace.name != target.name:
+                return
+            if force or specified:
+                host.message("已同步。请按新的工作视频核对分析帧范围和估力设置，再开始分析。")
+                return
+        try:
+            host.analyze(existing=existing, timing_checked=True)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            host.alert(str(exc))
+
+    host.run_task(work, done, cancel=cancel.set)

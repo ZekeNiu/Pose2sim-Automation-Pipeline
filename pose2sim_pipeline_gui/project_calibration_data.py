@@ -245,10 +245,12 @@ def profiles(sizes):
     return {k: {"size": list(v), "mode": "project"} for k, v in sizes.items()}
 
 
-def import_parameters(path, sizes, *, intrinsics_only=False, resize=False):
+def import_parameters(path, sizes, *, intrinsics_only=False, resize=False, geometry=None):
     if path.suffix.lower() not in {".toml", ".json"}:
         raise ValueError("请选择 Pose2Sim 相机参数或实时标定文件")
     raw, old, digest = read_parameters(path)
+    from .capture_geometry import check_import
+    check_import(old, geometry, only_lens=intrinsics_only, resize=resize)
     original = {k: c.size for k, c in raw.items()}
     if set(raw) != set(sizes):
         raise ValueError("机位名与项目不一致，请先核实相机与录像的对应关系")
@@ -263,7 +265,8 @@ def import_parameters(path, sizes, *, intrinsics_only=False, resize=False):
     cameras = match_parameters(raw, {}, profiles(sizes), resize=resize)
     provenance = {"file": path.name, "sha256": digest, "source_sizes": original, "resized": original != sizes}
     if old:
-        provenance.update(source_version=old["version"], source_method=old["source"])
+        provenance.update(source_version=old["version"], source_method=old["source"],
+                          source_profiles=old["profiles"])
     if intrinsics_only:
         return cameras, provenance
     return candidate(

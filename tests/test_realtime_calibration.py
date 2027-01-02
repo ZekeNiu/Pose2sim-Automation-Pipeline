@@ -387,6 +387,7 @@ def test_dialog_static_pair_independent_clicks_after_ready():
     dlg.setAttribute(Qt.WA_DontShowOnScreen)
     dlg.show()
     dlg._use_lens(cams, profiles(snap), {})
+    dlg.measured.setChecked(True)
 
     def finish():
         deadline = time.monotonic() + 4.0

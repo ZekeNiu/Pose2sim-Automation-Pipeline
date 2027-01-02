@@ -165,7 +165,7 @@ class SyncPanel(QDialog):
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(12)
         layout.addWidget(box(label("选择同步动作", "heading"), None, (self.camera, 2), (self.person, 1)))
-        layout.addWidget(note("在各机位找到同一次快速上下运动。点击人物框选人，点击关节切换同步点。"))
+        layout.addWidget(note(request.get("reason") or "在各机位找到同一次快速上下运动。点击人物框选人，点击关节切换同步点。"))
         layout.addWidget(box((view, 1), side, gap=16), 1)
         layout.addWidget(line())
         layout.addWidget(box((self.status, 1), self.cancel, self.next))

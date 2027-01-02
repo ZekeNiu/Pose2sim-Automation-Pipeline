@@ -72,6 +72,14 @@ def test_mixed_orientation_and_display_controls_are_independent(dashboard):
         assert abs(target.width() / target.height() - f.image.shape[1] / f.image.shape[0]) < .001
         assert target.left() >= -0.001 and target.top() >= -0.001
     m.panel.overlay.setChecked(True)
+    camera_button = m.tiles["cam02"].image.edit_readouts
+    assert camera_button.isVisible()
+    camera_button.click()
+    assert m.panel.picker.target == "cam02"
+    m.panel.picker.basket[0].click()
+    m.panel.picker.accept_button.click()
+    assert m.panel.overlay_keys("cam02") == ["right_knee_deg"]
+    assert m.panel.overlay_keys("cam01") == ["left_knee_deg", "right_knee_deg"]
     m.position_plot("right")
     m.panel.plot.setChecked(False)
     m.arrange()
@@ -80,6 +88,10 @@ def test_mixed_orientation_and_display_controls_are_independent(dashboard):
     m.panel.plot.setChecked(True)
     m.arrange()
     assert m.panel.overlay.isChecked() and m.body.orientation() == Qt.Horizontal
+    m.panel.add(.1, dict(space="3d", metrics={}), "cam01")
+    assert not m.tiles["cam02"].image.edit_readouts.isVisible()
+    m.panel.add(.2, dict(space="2d", metrics={}), "cam01")
+    assert m.tiles["cam02"].image.edit_readouts.isVisible()
 
 
 def test_quick_page_works_without_project_and_docks_one_session(dashboard):

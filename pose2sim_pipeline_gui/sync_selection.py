@@ -138,6 +138,68 @@ def ask(request):
         raise ValueError("无法接收同步选择，已停止分析。") from exc
 
 
+class UncertainMotion(ValueError):
+    """No uniquely supported displacement in the requested search interval."""
+
+
+def motion_lag(x, y, lag_range):
+    """Correlate only finite pairs at each lag, keeping the engine's offset sign.
+
+    scipy's cross-correlation at lag k sums x[i] * y[i-k]. The analysis
+    frame of sample j in y is j-offset, so offset = -k. Use the same pairs
+    for all six moments and never let an undefined coefficient win a peak.
+    """
+    import numpy as np
+    from scipy.signal import correlate, correlation_lags, find_peaks
+
+    def values(row):
+        v = np.asarray(row, float).reshape(-1)
+        mask = np.isfinite(v)
+        if mask.sum() < 8 or np.ptp(v[mask]) <= 1e-9:
+            raise UncertainMotion("同步关节没有足够的共同运动，请改选可见关节和动作时刻。")
+        # Centring before summing protects near-stationary signals.
+        v = np.where(mask, v - v[mask].mean(), 0.)
+        return v / np.max(np.abs(v)), mask.astype(float)
+
+    a, u = values(x)
+    b, v = values(y)
+    lo, hi = (-lag_range, lag_range) if isinstance(lag_range, int) else lag_range
+    lags = correlation_lags(len(a), len(b))
+    n = np.rint(correlate(u, v))
+    enough = n >= max(8, min(len(a), len(b)) / 3)
+    n = np.maximum(1, n)
+    sx, sy = correlate(a, v), correlate(u, b)
+    vx = correlate(a*a, v) - sx*sx / n
+    vy = correlate(u, b*b) - sy*sy / n
+    support = enough & (lo <= lags) & (lags < hi)
+    ok = support & (vx > 1e-9*n) & (vy > 1e-9*n)
+    corr = np.full(len(n), np.nan)
+    num = correlate(a, b) - sx*sy / n
+    corr[ok] = np.clip(num[ok] / np.sqrt(vx[ok] * vy[ok]), -1, 1)
+    if not ok.any() or np.nanmax(corr) < 0.30:
+        raise UncertainMotion("各机位缺少一致的动作，请选择同一次清晰的上下运动。")
+    peak = int(np.nanargmax(corr))
+    # A second distinct maximum may align to another repetition.
+    maxima = find_peaks(np.where(ok, corr, -np.inf))[0]
+    if np.any((abs(maxima-peak) > 2) & (corr[maxima] >= corr[peak] - 0.02)):
+        raise UncertainMotion("发现多次相似动作，请指定同一次动作并缩小搜索范围。")
+    # At either search limit a higher peak may lie just outside the window.
+    # Bound the search by sample support, not by nonzero variance. Stationary
+    # stretches can leave just one well-defined, interior correlation.
+    bounds = np.flatnonzero(support)
+    if peak in (bounds[0], bounds[-1]):
+        raise UncertainMotion("同步偏移达到搜索边界，请重新选择同一次动作，扩大搜索范围。")
+    return -int(lags[peak]), float(corr[peak]), lags, corr
+
+
+def check_joint_support(spans):
+    """A common grid must also meet the per-pair minimum overlap."""
+    overlap = min(end for _, end in spans) - max(start for start, _ in spans)
+    shortest = min(end - start for start, end in spans)
+    if overlap < max(8, shortest / 3):
+        raise UncertainMotion("各机位对齐后的共同动作过短，请逐路选择同一人、同一时刻和可见的关节。")
+
+
 @contextmanager
 def manual_selection(configs):
     """Install the chosen landmarks *before* 0.10.51 computes its column indices.
@@ -146,19 +208,24 @@ def manual_selection(configs):
     Each selection is tied to one trial in the isolated CLI process.
     """
     active = [c for c in configs if c.get("synchronization", {}).get("synchronization_gui", True)]
-    if not active:
-        yield
-        return
     import Pose2Sim.synchronization as engine
 
     selections = {}
     saved = []
-    for config in active:
-        params = config.setdefault("synchronization", {})
+    original_sync = engine.synchronize_cams_all
+    plots = True
+    spans = []
+    common_search = False
+
+    def select(config, reason=""):
         req = request_for(config)
+        req["reason"] = reason
         reply = ask(req)
         validate_response(req, reply)
         selections[Path(req["project_dir"])] = req, reply
+        params = config.setdefault("synchronization", {})
+        saved.append((params, params.copy()))
+        params.update(keypoints_to_consider=reply["selected"], approx_time_maxspeed="auto", synchronization_gui=True)
 
     def choose(videos, cameras, json_files, search, pose_dir, folders, keys, selected, radius, fps):
         req, reply = selections[Path(pose_dir).resolve().parent]
@@ -171,22 +238,55 @@ def manual_selection(configs):
     original = engine.select_person
     original_lag = engine.time_lagged_cross_corr
 
-    def checked_lag(*args, **kwargs):
-        result = original_lag(*args, **kwargs)
-        # 0.10.51 uses a zero offset and no figure when all correlations
-        # are undefined. A constant or missing signal cannot establish sync.
-        if result[2] is None or not math.isfinite(result[1]):
-            raise ValueError("同步关节没有足够的共同运动，请改选可见关节和动作时刻。")
-        return result
+    def checked_lag(camx, camy, lag_range, show=True, ref_cam_name="0", cam_name="1"):
+        offset, peak, lags, corr = motion_lag(camx, camy, lag_range)
+        if common_search:
+            if not spans:
+                spans.append((0, len(camx)))
+            spans.append((-offset, len(camy) - offset))
+            check_joint_support(spans)
+        fig = None
+        if show or plots:
+            from matplotlib import pyplot as plt
+            fig, (signals, scores) = plt.subplots(2, 1, num="MotionLab sync", clear=True)
+            signals.plot(camx, label=ref_cam_name)
+            signals.plot(camy, label=cam_name)
+            signals.legend()
+            scores.plot(-lags, corr)
+            scores.axvline(offset, color="red", label=f"{offset} frames, r={peak:.3f}")
+            scores.set(xlabel="Offset (frames)", ylabel="Pearson r")
+            scores.legend()
+            fig.tight_layout()
+            if show:
+                plt.show()
+        return offset, peak, fig
+
+    def run(config_dict):
+        nonlocal plots, common_search
+        params = config_dict.get("synchronization", {})
+        plots = params.get("save_sync_plots", True)
+        spans.clear()
+        # Different user-selected search centres already contain a relative
+        # shift. The raw correlation lag alone is not a global frame number.
+        common_search = (not params.get("synchronization_gui", True)
+                         and params.get("approx_time_maxspeed", "auto") == "auto")
+        try:
+            return original_sync(config_dict)
+        except UncertainMotion as exc:
+            # 0.10.51 computes offsets for all cameras before publishing the
+            # aligned JSON files. Retry once, in this trial, with explicit ROI.
+            if params.get("synchronization_gui", True) or os.environ.get("MOTIONLAB_SYNC_UI") != "1":
+                raise
+            select(config_dict, str(exc))
+            common_search = False
+            return original_sync(config_dict)
 
     try:
         for config in active:
-            _, reply = selections[Path(config["project"]["project_dir"]).resolve()]
-            params = config["synchronization"]
-            saved.append((params, params.copy()))
-            params.update(keypoints_to_consider=reply["selected"], approx_time_maxspeed="auto")
+            select(config)
         engine.select_person = choose
         engine.time_lagged_cross_corr = checked_lag
+        engine.synchronize_cams_all = run
         yield
         for root, (req, reply) in selections.items():
             folder = root / "pose-sync"
@@ -196,6 +296,7 @@ def manual_selection(configs):
     finally:
         engine.select_person = original
         engine.time_lagged_cross_corr = original_lag
+        engine.synchronize_cams_all = original_sync
         for params, before in saved:
             params.clear()
             params.update(before)

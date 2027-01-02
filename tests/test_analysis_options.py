@@ -197,7 +197,7 @@ def test_sync_rows_follow_timing_source_and_manual_search(editor):
     assert editor.sync_column.isVisible() and editor.manual.isChecked()
     editor.set_analysis_context([], needs_timing=True)
     assert not editor.uses_motion_sync() and not editor.sync_column.isVisible()
-    assert "原片对时" in editor.sync_state.text()
+    assert "视频同步" in editor.sync_state.text()
     editor.set_analysis_context([], synchronized=True)
     assert editor.read().skip_synchronization and not editor.uses_motion_sync()
     assert not editor.sync_buttons.isVisible() and "无需" in editor.sync_state.text()

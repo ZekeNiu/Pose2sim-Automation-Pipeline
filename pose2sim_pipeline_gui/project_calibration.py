@@ -583,7 +583,9 @@ class ProjectCalibrationPanel(QWidget):
 
         def read():
             stamp = _stamp(path)
-            data = import_parameters(path, self.sizes, intrinsics_only=only_lens, resize=resize)
+            from .capture_geometry import capture_geometry
+            data = import_parameters(path, self.sizes, intrinsics_only=only_lens, resize=resize,
+                                     geometry=capture_geometry(self.project_dir))
             return stamp, data
 
         def ready(result):
@@ -606,6 +608,8 @@ class ProjectCalibrationPanel(QWidget):
         lines = []
         if "file" in quality:
             lines.append("参数文件　" + quality["file"])
+            if not quality.get("source_profiles"):
+                lines.append("文件未记录拍摄设备，请逐路核对镜头、视场、对焦和相机位置。")
             if quality["resized"]:
                 lines.append("依据完整视场等比换算内参。请逐路核实画幅。")
         elif meta["source"] == "project-board":

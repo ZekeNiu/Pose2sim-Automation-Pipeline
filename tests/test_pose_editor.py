@@ -95,6 +95,56 @@ def test_low_confidence_jump_and_missing(trial):
         s.change((0, 1, 0, 2), (100.0, 1.0, 1.0))
 
 
+def test_timeline_black_frames_and_undetected_people_are_separate(trial):
+    from pose2sim_pipeline_gui.analysis_time import MAP
+    from pose2sim_pipeline_gui.trial_recordings import _digest
+    path = trial / MAP
+    path.parent.mkdir(exist_ok=True)
+    document = dict(indices=[[0, -1, 8, 10, 12]], working={"cam01.mp4": _digest(trial / "videos/cam01.mp4")})
+    path.write_text(json.dumps(document), encoding="utf-8")
+    for n in (1, 3, 4):
+        f = trial / f"pose/cam01_json/cam01_{n:06}.json"
+        f.write_text(json.dumps({"people": [{"pose_keypoints_2d": [float("nan")] * 78}]}))
+    s = ed.Session(trial, trial, mode="raw")
+    assert s.source_frame(0, 2) == 8
+    assert not s.available(0, 1, 0)
+    with pytest.raises(ValueError):
+        s.change((0, 1, 0, 0), (40, 50, 1))
+    review = s.inspect(0)
+    assert review.intervals("未检出人物") == [((0, 3, 0, 0), 4, "未检出人物")]
+    assert review.intervals("无原片") == [((0, 1, 0, 0), 1, "无原片")]
+    assert all(key[1] not in (1, 3, 4) for key in review.problems)
+    s.change((0, 3, 0, 0), (40, 50, 1))
+    saved = s.save("检查")
+    revised = ed.Session(saved.project_dir, saved.project_dir)
+    assert revised.source_frame(0, 3) == 10
+    assert revised.points(0, 3, 0)[0].tolist() == [40, 50, 1]
+    document["indices"][0][4] = 9
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="对应不完整"):
+        ed.Session(trial, trial)
+
+
+def test_spatial_alerts_need_unique_track_and_do_not_modify_input(tmp_path):
+    from pose2sim_pipeline_gui.analysis_quality import length_alerts
+    folder = tmp_path / "pose-3d"
+    folder.mkdir()
+    trc = folder / "sample.trc"
+    trc.write_text("test\nDataRate\tUnits\tNumMarkers\n30\tm\t2\nFrame#\tTime\tLElbow\t\t\tLWrist\t\t\n"
+                   "\t\tX1\tY1\tZ1\tX2\tY2\tZ2\n" +
+                   "".join(f"{i}\t{i / 30}\t1\t1\t1\t{1.6 if i == 4 else 1.3}\t1\t1\n" for i in range(11)))
+    assert list(length_alerts(tmp_path)) == [(4, "LWrist")]
+    shutil.copy(trc, folder / "other.trc")
+    assert not list(length_alerts(tmp_path))
+
+
+def test_partial_nonfinite_keypoint_is_not_a_missing_person(trial):
+    source = trial / "pose/cam01_json/cam01_000000.json"
+    source.write_text(json.dumps({"people":[{"pose_keypoints_2d":[float("nan"), 1, .9]}]}))
+    with pytest.raises(ValueError, match="无效"):
+        ed.Session(trial, trial)
+
+
 def test_changed_source_does_not_publish(trial):
     s = ed.Session(trial, trial)
     orig = trial / "pose/cam01_json/cam01_000001.json"

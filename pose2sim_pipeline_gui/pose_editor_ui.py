@@ -387,7 +387,8 @@ class Editor(QDialog):
         self.status = label("", "status", True)
         self.result_label = label("", "heading")
         self.detail = note("")
-        self.rule = combo(["全部提示", "低置信度", "跳变", "机位分歧", "缺失", "已修改"])
+        self.rule = combo(["全部提示", "低置信度", "跳变", "机位分歧", "缺失", "疑似左右互换",
+                           "三维体段长度", "无原片", "未检出人物", "人物未匹配", "已修改"])
         self.problems = Problems(self)
         self.items = QListView()
         self.items.setModel(self.problems)
@@ -546,6 +547,8 @@ class Editor(QDialog):
 
     def _frame(self, camera, number):
         clip = self.session.clips[camera]
+        if self.session.source_frame(camera, number) == -1:
+            return QImage()
         n = number + clip.offset
         if camera in self.cache and self.cache[camera][0] == n:
             return self.cache[camera][1]
@@ -569,7 +572,9 @@ class Editor(QDialog):
         cam, n, person, kp = self.current()
         self.view.image = self._frame(cam, n)
         clip = self.session.clips[cam]
-        self.view.description = f"{self.camera_titles[cam]}    原片帧 {n + clip.offset}"
+        source = self.session.source_frame(cam, n)
+        original = "" if source is None else (" · 无原片" if source == -1 else f" · 原片第 {source + 1} 帧")
+        self.view.description = f"{self.camera_titles[cam]}    工作帧 {n + clip.offset}{original}"
         self.clock.setText(
             f"{(n + clip.offset) / clip.fps:.3f} s" if clip.fps > 0 and not self.view.image.isNull() else ""
         )
@@ -607,7 +612,9 @@ class Editor(QDialog):
             desc = "人工标注" if c > 0 else "人工标记缺失"
         else:
             desc = f"置信度  {c:.2f}" if c > 0 else "未检测"
-        if not available:
+        if self.session.source_frame(cam, n) == -1:
+            desc = "此时刻没有对应原片，无法补点"
+        elif not available:
             desc = "没有可核对的原片帧或人物"
         self.coords.setText((f"X  {x:.1f}     Y  {y:.1f}      " if c and available else "") + desc)
         self.place_btn.setEnabled(available)
@@ -631,7 +638,10 @@ class Editor(QDialog):
         self.update_status()
 
     def update_status(self):
-        if self.view.placing:
+        cam, n, _, _ = self.current()
+        if self.session.source_frame(cam, n) == -1:
+            text = "请查看相邻帧或核对视频同步。"
+        elif self.view.placing:
             text = f"单击画面放置「{self.names[self.view.active]}」，Esc 取消"
         elif self.session.edits:
             text = f"已修改 {len(self.session.edits)} 个点"
@@ -721,19 +731,22 @@ class Editor(QDialog):
     def fill(self):
         choice = self.rule.currentText()
         show_edits = choice == "已修改"
-        records = self.session.edits if show_edits else self.review.problems
         items = []
-        for key in sorted(records, key=lambda k: (k[1], k[0], k[2], k[3])):
+        if show_edits:
+            rows = [(key, key[1], "已修改") for key in sorted(self.session.edits, key=lambda k: (k[1], k[0]))]
+        else:
+            rows = self.review.intervals(choice)
+        for key, end, reason in rows:
             cam, n, person, kp = key
-            tags = ("已修改",) if show_edits else records[key]
-            if show_edits and person != self.person.currentIndex():
+            if person != self.person.currentIndex():
                 continue
-            if not show_edits and choice != "全部提示" and choice not in tags:
-                continue
-            title = f"{cam + 1:02}    帧 {n}    {self.names[kp]}    {' · '.join(tags)}"
+            span = f"{n}–{end}" if n != end else str(n)
+            part = "" if not show_edits and key in self.review.gaps else self.names[kp] + " · "
+            view = "3D" if reason == "三维体段长度" else f"{cam + 1:02}"
+            title = f"{view}    帧 {span}    {part}{reason}"
             items.append((title, key))
         self.problems.replace(items)
-        self.result_label.setText(("修改" if show_edits else "可疑点") + f"  {len(items)}")
+        self.result_label.setText(("修改" if show_edits else "待复核片段") + f"  {len(items)}")
         if not self.stale:
             self.detail.setText(" · ".join(t for t in (self.session.notice, self.review.note) if t))
 
@@ -1007,6 +1020,8 @@ def open_editor(host, mode=None):
                 host.message(f"{dialog.saved_action} {new_project.name}。在分析页可从校对结果继续三维分析。")
                 return
             job = PipelineRunner()
+            if hasattr(host, "sync_bridge"):
+                host.sync_bridge.attach(job)
             host.section(0)
             host.console.show()
 

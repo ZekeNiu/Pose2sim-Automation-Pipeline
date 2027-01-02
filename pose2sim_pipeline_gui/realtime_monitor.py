@@ -290,7 +290,8 @@ class Monitor(QDialog):
         self.layout().setContentsMargins(margin, margin, margin, margin)
         self.sheet.layout().setContentsMargins(*((2, 0, 2, 0) if embedded else (20, 16, 20, 16)))
         self.sheet.layout().setSpacing(7 if embedded else 10)
-        self.sheet.setStyleSheet("QFrame#sheet {border:none;}" if embedded else "")
+        self.sheet.setProperty("embedded", embedded)
+        self.sheet.update()
         self.show()
         if not embedded:
             self.raise_()
@@ -638,10 +639,11 @@ class Monitor(QDialog):
         dlg = CalibrationDialog(
             self,
             s.project.project_dir if s.project else None,
-            lambda: s.snapshot(analyzed=True),
+            s.snapshot,
             self.apply_calibration,
         )
-        dlg.set_context(lambda: dict(mode=s.settings["mode"], names=list(s.views), busy=s.busy,
+        dlg.motion_snapshot = lambda: s.snapshot(analyzed=True)
+        dlg.set_context(lambda: dict(mode=s.settings["mode"], names=list(s.views), busy=s.busy, recording=s.recording,
                                      local=any(v.camera is not None for v in s.views.values()),
                                      bones=self.bones.isChecked()))
         dlg.monoRequested.connect(self.single_view)
@@ -664,6 +666,8 @@ class Monitor(QDialog):
                 s.measure.root / f"calibration_{time.time_ns()}.json",
                 clean(dict(meta, effective_s=time.perf_counter() - s.measure.origin, enabled=bool(cameras))),
             )
+        if s.recording and s.geometry_log:
+            s.geometry_log.changed()
         s.cameras, s.calibration = cameras, meta
         s.new_epoch()
         self.origin_display()
@@ -811,7 +815,7 @@ class Monitor(QDialog):
         menu.addSeparator()
         menu.addAction("同步测试", self.mobile.target)
         if not s.busy and (s.saved or s.project):
-            menu.addAction("原片对时", lambda: self.run(self.check_times))
+            menu.addAction("视频同步", lambda: self.run(self.check_times))
         if not s.busy and any(v.camera for v in s.views.values()):
             menu.addAction("电脑机位时间偏移", lambda: self.run(self.alignment))
         menu.addSeparator()
@@ -1060,6 +1064,8 @@ class Monitor(QDialog):
     def moved(self, key):
         s = self.session
         s.views[key].moved += 1
+        if s.recording and s.geometry_log:
+            s.geometry_log.observe(s.snapshot())
         s.new_epoch()
         self.origin_display()
         s.notice = key + " 已移动，请重新核对外参"
@@ -1082,7 +1088,9 @@ class Monitor(QDialog):
         menu.setToolTip("机位设置")
         menu.setAccessibleName("机位设置")
         menu.setFixedWidth(38)
-        tile = col(box((text, 1), menu), (image, 1), gap=1)
+        edit_readouts = self.panel.camera_button(image)
+        tile = col(box((text, 1), edit_readouts, menu, gap=3), (image, 1), gap=1)
+        image.update_editor()
         tile.image, tile.text, tile.menu = image, text, menu
         return tile
 

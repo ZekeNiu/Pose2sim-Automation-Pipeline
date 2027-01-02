@@ -168,7 +168,7 @@ def test_guided_calibration_and_holdout_publish_separate_trial(isolated):
         panel.run.click()
         panel.start.click()
         wait(lambda: host.chosen is not None)
-        assert host.status == "已打开对时副本。"
+        assert host.status == "已打开同步试次。"
         saved = analysis_time.verify_timeline(host.chosen.project_dir)
         assert saved["method"] == "event_offset"
         assert [r["role"] for r in saved["alignment"]["events"]] == ["fit", "held"]
@@ -236,7 +236,10 @@ def test_sensor_shortcut_and_previous_revision_are_distinct(take, videos, tmp_pa
     present_inline(host, panel)
     try:
         wait(lambda: not panel.timer.isActive())
-        assert panel.sensor_ok and panel.picker.sensor.isVisible(), panel.issue.text()
+        assert panel.sensor_ok and panel.stack.currentWidget() is panel.overview, panel.issue.text()
+        assert panel.start.isEnabled() and panel.use_sensor
+        panel._new()
+        assert panel.picker.sensor.isVisible()
         panel.picker.manual.click()
         panel.fit.setPlainText("2 2")
         panel.held.setPlainText("7 7")

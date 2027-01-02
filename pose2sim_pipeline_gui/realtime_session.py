@@ -86,6 +86,7 @@ class Session:
         self.reference = ""
         self.timeline = Timeline()
         self.engine = self.measure = None
+        self.geometry_log = None
         self.cameras, self.calibration = {}, {}
         self.epoch, self.latest, self.last_result = 0, {}, None
         self.start_time = time.perf_counter()
@@ -268,6 +269,7 @@ class Session:
                 image=f.image,
                 meta=f.meta,
                 time_s=f.stamp,
+                received_s=f.received,
                 segment=f.segment,
                 points2d=xy,
                 frame=f.index,
@@ -346,6 +348,10 @@ class Session:
                 trial=trial_recordings.read_sheet(self.output.project_dir).trial_id, issues=issues,
             )))
         if self.raw:
+            from .capture_geometry import GeometryLog
+            self.geometry_log = GeometryLog(self.output.project_dir, self.take,
+                                            trial_recordings.read_sheet(self.output.project_dir).trial_id,
+                                            self.snapshot(), names=self.views)
             if self.phones:
                 self.ctl.start(self.output)
             else:
@@ -419,6 +425,13 @@ class Session:
             self._finalize("运动数据", self.measure.finish)
             self.measure = None
         self.recording = False
+        if self.geometry_log:
+            try:
+                self.geometry_log.observe(self.snapshot())
+                self.geometry_log.finish()
+            except (ValueError, TypeError, OSError) as exc:
+                self.error = f"录像已停止，成像状态记录不完整。{exc}"
+            self.geometry_log = None
         self.deadline = 0
         self.notice = f"已结束 · {self.output.name}"
         self.host.schedule_sync()
@@ -495,6 +508,8 @@ class Session:
                 self.latest.pop(name, None)
                 if self.last_result and name in self._primary_views(self.last_result):
                     self.last_result = None
+        if getattr(self, "geometry_log", None) and self.recording:
+            self.geometry_log.observe(self.snapshot())
         if not enabled or not self.views:
             if self.engine:
                 self.stop_model()

@@ -6,6 +6,7 @@ from fractions import Fraction
 import json
 import math
 from pathlib import Path
+import shutil
 import tempfile
 
 import numpy as np
@@ -124,7 +125,7 @@ def _clock_axes(tracks, report):
         method = "event_offset"
     else:
         if any(t.evidence.get("timeSource") != "sensor_realtime" for t in tracks):
-            raise ValueError("包含电脑收帧时间，请在「原片对时」中核对共同事件并保存。")
+            raise ValueError("包含电脑收帧时间，请在「视频同步」中核对共同事件并保存。")
         origin = spans[0]["start_ns"]
         axes = [np.asarray([(c["host_ns"] - origin) / 1e6 if c else np.nan for c in t.clock]) for t in tracks]
         method = "mapped_sensor"
@@ -204,7 +205,9 @@ def _transcode(source, dest, track, indices, fps, size, stopped):
         pos = count = 0
         for frame in src.decode(video=0):
             if stopped():
-                raise InterruptedError("已取消对时。")
+                raise InterruptedError("已取消同步。")
+            if count % 240 == 0 and shutil.disk_usage(dest.parent).free < 32 * 1024**2:
+                raise ValueError("工作区剩余空间不足，请腾出空间后重试。原片已保留。")
             if frame.pts is None or count >= len(track.pts):
                 raise ValueError("解码帧与原片时间记录数量不符。")
             if count == 0:
@@ -236,7 +239,40 @@ def _transcode(source, dest, track, indices, fps, size, stopped):
             raise ValueError("工作视频帧率或帧数异常。")
 
 
-def prepare_trial(w, report_path, log, stopped=lambda: False, *, target_name=None):
+def _reuse(workspace, expected, sizes, stopped):
+    """Reuse intact sibling work videos only. Never modify a previous trial."""
+    from .analysis_inputs import video_sizes
+    from .project_folders import hidden
+    from .workspace import ProjectWorkspace
+
+    prefix = workspace.project_dir.name[:52] + "_同步_"
+    for folder in sorted(workspace.project_dir.parent.iterdir(), reverse=True):
+        if not folder.name.startswith(prefix):
+            continue
+        if stopped():
+            raise InterruptedError("已取消同步。")
+        try:
+            target = ProjectWorkspace(folder.relative_to(paths.PROJECTS_DIR).as_posix())
+            root = target.project_dir
+            if (not (root / MAP).is_file() or (root / "source/pose_editor.json").exists()
+                    or hidden(target.name) or target.status().calibration_pending):
+                continue
+            prior = _json(root / MAP)
+            if any(prior.get(k) != v for k, v in expected.items() if k != "working"):
+                continue
+            # A user may have replaced or added a calibration since the copy.
+            current = {p.name: _digest(p) for p in (root / "calibration").glob("*.toml")}
+            if current != expected["applied_calibration"]:
+                continue
+            if verify_timeline(root) and video_sizes(videos(root)) == sizes:
+                return target
+        except (ValueError, KeyError, AttributeError, TypeError, OSError):
+            continue  # Missing, moved or changed projects remain untouched.
+    return None
+
+
+def prepare_trial(w, report_path, log, stopped=lambda: False, *, target_name=None,
+                  automatic=None, reuse=True):
     from .realtime_alignment import load_capture
     from .analysis_inputs import check_calibration, video_sizes
     from .lab_projects import copy_calibration, latest_calibration, signature
@@ -247,7 +283,11 @@ def prepare_trial(w, report_path, log, stopped=lambda: False, *, target_name=Non
     record = capture_record(root)
     if not record and (root / "source/captures").exists():
         raise ValueError("找不到与本次机位完全一致的原片时间记录，请先核对机位。")
-    report = None
+    if stopped():
+        raise InterruptedError("已取消同步。")
+    report = automatic
+    if automatic and (not record or report_path):
+        raise ValueError("请重新核对本次同步的原片与选帧依据。")
     if report_path:
         if report_path not in revisions(root, record):
             raise ValueError("所选对时记录不属于当前拍摄。")
@@ -268,8 +308,38 @@ def prepare_trial(w, report_path, log, stopped=lambda: False, *, target_name=Non
     data.update(version=1, method=method, source=w.name, trial=(record or {}).get("trial_id"),
                 capture=(record or {}).get("capture"), alignment=report, tracks=[t.evidence for t in tracks], working={})
     sizes = video_sizes(videos(root))
+    from .trial_group import calibration_changed
+    cal = latest_calibration(root, for_reuse=True)
+    if cal and (w.status().calibration_pending or calibration_changed(root)):
+        cal = None
+    if cal:
+        from .capture_geometry import IncompatibleGeometry
+        try:
+            check_calibration(root, videos(root))
+        except IncompatibleGeometry as exc:
+            log(f"只处理视频同步，未沿用原标定。{exc}")
+            cal = None
+    data.update(source_inputs=before, applied_calibration={cal.name: _digest(cal)} if cal else {})
+    if record:
+        from .capture_geometry import capture_geometry
+        data["capture_geometry"] = capture_geometry(root, record)
+    if not target_name and reuse:
+        prior = _reuse(w, data, sizes, stopped)
+        if prior:
+            if before != signature(root) or (record and capture_record(root) != record):
+                raise ValueError("同步期间项目资料已更改，请重新核对。")
+            for t in tracks:
+                if _digest(original[t.evidence["camera"]]) != t.evidence["files"]["video.mp4"]:
+                    raise ValueError("同步期间原片已改变，请重新核对。")
+            log("已找到相同的时间映射和完整工作视频，沿用已有试次。")
+            return prior
+    # Re-encoding can grow larger than the inputs. Check a lower allocation
+    # estimate first, then guard actual free space throughout encoding.
+    if shutil.disk_usage(root).free < 32 * 1024**2 + sum(f.stat().st_size for f in original.values()):
+        raise ValueError("工作区空间不足以生成同步视频，请腾出空间后重试。原片已保留。")
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    target = fresh(target_name or f"{w.name}_对时_{stamp}")
+    name = root.with_name(f"{root.name[:52]}_同步_{stamp}").relative_to(paths.PROJECTS_DIR).as_posix()
+    target = fresh(target_name or name)
     temp = paths.workspace_path(paths.WORKSPACE_ROOT / ".lab" / "timing")
     temp.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=temp) as folder:
@@ -286,13 +356,9 @@ def prepare_trial(w, report_path, log, stopped=lambda: False, *, target_name=Non
             if _digest(src) != t.evidence["files"]["video.mp4"]:
                 raise ValueError("生成期间原片已改变。")
             data["working"][dest.name] = _digest(dest)
-        cal = latest_calibration(root, for_reuse=True)
-        if cal and not w.status().calibration_pending:
-            from .trial_group import calibration_changed
-            if not calibration_changed(root):
-                check_calibration(root, videos(root))
-                (stage / "calibration").mkdir()
-                copy_calibration(cal, stage)
+        if cal:
+            (stage / "calibration").mkdir()
+            copy_calibration(cal, stage)
         if (root / "Config.toml").exists():
             cfg = load_config(root / "Config.toml")
             cfg.setdefault("project", {}).update(frame_rate=fps, frame_range="auto",
@@ -301,9 +367,9 @@ def prepare_trial(w, report_path, log, stopped=lambda: False, *, target_name=Non
         (stage / "source").mkdir(exist_ok=True)
         (stage / MAP).write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
         if stopped():
-            raise InterruptedError("已取消对时。")
+            raise InterruptedError("已取消同步。")
         if before != signature(root) or (record and capture_record(root) != record):
-            raise ValueError("对时期间项目资料已更改，请重新核对。")
+            raise ValueError("同步期间项目资料已更改，请重新核对。")
         _publish_project(stage, target.project_dir)
     if method == "playback":
         log("已统一各路帧率，请继续按动作同步。")
@@ -318,5 +384,5 @@ def verify_timeline(project):
         return None
     record = _json(path)
     if not record.get("working") or record["working"] != {v.name: _digest(v) for v in videos(project)}:
-        raise ValueError("对时副本的录像已改变，请从原试次重新对时。")
+        raise ValueError("同步试次的录像已改变，请从原试次重新同步。")
     return record

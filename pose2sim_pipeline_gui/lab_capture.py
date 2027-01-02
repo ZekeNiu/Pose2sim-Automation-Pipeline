@@ -956,7 +956,7 @@ class CapturePage(QWidget):
             dialog = AlignmentDialog(dlg,self.host.need())
             dialog.setAttribute(Qt.WA_DeleteOnClose)
             present_inline(dlg, dialog)
-        alignment = btn("原片对时",compare)
+        alignment = btn("视频同步",compare)
         alignment.setEnabled(check_btn.isEnabled() and not rec.get("historical"))
         layout.addWidget(box(btn("查看时间文件", lambda: self.host.open_path(folder)),check_btn,alignment,None,
                              btn("关闭", dlg.close)))

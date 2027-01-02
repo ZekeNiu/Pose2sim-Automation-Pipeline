@@ -18,7 +18,7 @@ def _hashes(trial):
             for p in sorted((trial / "kinematics").glob("*.mot"))}
 
 
-def _segments(path):
+def _lengths(path):
     metrics = {}
     count = 0
     for row in read_trc(path):
@@ -29,10 +29,58 @@ def _segments(path):
                 if side+a in points and side+b in points:
                     length = np.linalg.norm(np.subtract(points[side+a], points[side+b]))
                     if length > 0:
-                        metrics.setdefault(side+a+"-"+b, []).append(length)
-    return {key: {"frames": count, "finite": len(v), "median_m": float(np.median(v)),
-                  "relative_span": float(np.ptp(np.percentile(v, [5, 95])) / np.median(v))}
-            for key, v in metrics.items()}
+                        metrics.setdefault(side+a+"-"+b, {})[row.index] = length
+    return count, metrics
+
+
+def _segments(path):
+    count, metrics = _lengths(path)
+    result = {}
+    for key, rows in metrics.items():
+        lo, mid, hi = np.percentile(list(rows.values()), [5, 50, 95])
+        result[key] = dict(frames=count, finite=len(rows), median_m=float(mid),
+                           relative_span=float((hi-lo)/mid))
+    return result
+
+
+def length_alerts(trial):
+    """Screen an unambiguous single-person trajectory. Never assign blame to one camera."""
+    files = [p for p in (trial / "pose-3d").glob("*.trc")
+             if not any(s in p.stem for s in ("_filt_", "_LSTM", "_scaling"))]
+    if len(files) != 1:
+        return
+    _, metrics = _lengths(files[0])
+    for key, samples in metrics.items():
+        if len(samples) < 10:
+            continue
+        median = np.median(list(samples.values()))
+        for number, length in samples.items():
+            if abs(length - median) > .25 * median:
+                yield number, key[0] + key.partition("-")[2]
+
+
+def _pose_review(trial):
+    """Inspect the same observations and at the same thresholds as the editor."""
+    from .pose_editor import Session, has_poses
+    if not has_poses(trial):
+        return None
+    project = trial if (trial / "Config.toml").exists() else trial.parent
+    session = Session(project, trial)
+    try:
+        counts = {}
+        # Skip empty padding slots used in multi-person records.
+        people = {i for records in session.records for rows in records.values()
+                  for i, points in enumerate(rows) if len(points) and np.any(points[:, 2] > 0)}
+        for index, person in enumerate(sorted(people or {0})):
+            report = session.inspect(person)
+            for _, _, tag in report.intervals():
+                if index and tag in ("无原片", "未检出人物"):
+                    continue
+                counts[tag] = counts.get(tag, 0) + 1
+        # Raw camera frame numbers are not necessarily synchronous.
+        return dict(layer=session.layer, counts=counts, intervals=sum(counts.values()))
+    finally:
+        session.close()
 
 
 def audit_trial(trial):
@@ -67,6 +115,11 @@ def audit_trial(trial):
     report = dict(version=1, files=_hashes(trial), motion=motions, segments=trajectories,
                   joint_residual_px={k: float(v) for k, v in points},
                   interpolated_ranges=log_ranges)
+    try:
+        report["review"] = _pose_review(trial)
+    except (ValueError, OSError, ImportError, KeyError, TypeError, RuntimeError, IndexError) as exc:
+        print(f"关键点筛查未完成，仍可手动复核。{exc}", flush=True)
+        report["review"] = {"unavailable": True}
     (folder / "motionlab_quality.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
 
@@ -88,6 +141,12 @@ def diagnostics(trial):
     if report["files"] != _hashes(trial):
         yield ("逆运动学", "记录对应", "运动文件已变动", 3, "重新分析后再比较。")
         return
+    review = report.get("review")
+    if review and review.get("unavailable"):
+        yield ("关键点", "自动检查", "检查未完成", 2, "打开「关键点校对」复查。")
+    elif review and review.get("intervals"):
+        details = "、".join(f"{tag} {num} 段" for tag, num in review["counts"].items())
+        yield ("关键点", "建议复核", details, 2, "在「关键点校对」选择片段定位。无原片时请先检查视频同步。")
     timing = trial / "source/analysis_time.json"
     if timing.exists():
         data = json.loads(timing.read_text(encoding="utf-8"))

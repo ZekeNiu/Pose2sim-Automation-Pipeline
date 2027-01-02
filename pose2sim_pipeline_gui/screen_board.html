@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>MotionLab · 电子标定板</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eaeae7;color:#252522;font:16px system-ui,sans-serif;line-height:1.6}
+main{margin:6vh auto;padding:30px;max-width:min(600px,94vw);background:white;border:1px solid #ddddd8;border-radius:20px;box-shadow:0 5px 18px #20201508}
+h1{font-size:26px;margin:6px 0 14px}small,p{color:#62625d}strong{letter-spacing:-.3px}button{background:#262623;border:1px solid transparent;color:white;border-radius:9px;padding:12px 18px;font:inherit;cursor:pointer}
+div{display:flex;gap:12px;flex-wrap:wrap}.alt{background:white;border-color:#d6d6d1;color:#272723}
+section{position:fixed;inset:0;background:white;display:grid;place-items:center;touch-action:none;overflow:hidden}
+section[hidden],img[hidden]{display:none}img{image-rendering:pixelated;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+output{font:600 clamp(32px,9vw,100px) system-ui;letter-spacing:.03em}input{width:100%;accent-color:#262623}
+</style>
+<main>
+<strong>MotionLab</strong><h1>电子标定板</h1>
+<b>@NAME@　@COLS@ × @ROWS@ 格</b>
+<p>锁定屏幕方向和亮度。显示图案后量取黑白格的总宽与总高，不含白边。改变显示大小后请重新测量。</p>
+<label>显示大小　<span id="amount">100%</span><input id="size" type="range" min="50" max="100" step="5" value="100"></label>
+<p id="state">轻点图案返回。拍摄时请保持屏幕常亮。</p>
+<div><button id="open">显示标定板</button><button class="alt" id="event">同步标记</button></div>
+<p>同步标记模式下，轻点屏幕切换黑白并显示序号。各机位拍到同一次变化后，可按序号核对画面。点右下角返回。</p>
+</main>
+<section id="stage" hidden><img draggable="false" alt="标定图案" src="data:image/png;base64,@IMAGE@"><output hidden></output>
+<button id="close" class="alt" style="position:absolute;right:4vw;bottom:6vh">返回</button></section>
+<script>
+const $=s=>document.querySelector(s),stage=$('#stage'),img=$('img'),count=$('output');
+let mark=0,events=false,view;
+$('#size').oninput=()=>$('#amount').textContent=$('#size').value+'%';
+function geometry(){return [innerWidth,innerHeight,devicePixelRatio,window.visualViewport?.scale||1].join('/')}
+function exit(text){
+ stage.hidden=true;
+ $('#state').textContent=text||'轻点图案返回。拍摄时请保持屏幕常亮。';
+}
+function verify(){if(!stage.hidden && !events && view!==geometry())exit('屏幕大小已改变，请重新显示并核对实测尺寸。')}
+function show(isEvent){
+ events=isEvent;mark=0;
+ if(!events && (window.visualViewport?.scale||1)!==1){exit('请恢复页面缩放后重试。');return}
+ view=geometry();
+ const r=devicePixelRatio||1, cell=2*Math.floor(Math.min(innerWidth/(@COLS@+1),innerHeight/(@ROWS@+1))*r*$('#size').value/200);
+ img.style.width=cell*(@COLS@+1)/r+'px';img.style.height=cell*(@ROWS@+1)/r+'px';
+ stage.style.background='white';stage.style.color='#242421';
+ img.hidden=isEvent;count.hidden=!isEvent;$('#close').hidden=!isEvent;count.textContent='00';
+ stage.hidden=false;
+}
+$('#open').onclick=()=>show(false);$('#event').onclick=()=>show(true);
+stage.onclick=e=>{
+ if(!events||e.target===$('#close')){exit();return}
+ mark++;stage.style.background=mark%2?'#171714':'white';stage.style.color=mark%2?'white':'#242421';
+ count.textContent=String(mark).padStart(2,'0');
+};
+window.addEventListener('resize',verify);window.visualViewport?.addEventListener('resize',verify);
+window.addEventListener('keydown',e=>{if(e.key==='Escape')exit()});
+</script></html>

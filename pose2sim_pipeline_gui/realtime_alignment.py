@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 from statistics import median
+import threading
 import time
 from uuid import uuid4
 
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (
 from . import __version__, paths, trial_recordings
 from .capture_media import ClockHistory, _records
 from .capture_store import CaptureStore, _identifier, _manifest
-from .lab_ui import box, btn, col, combo, edit, label, line, note
+from .lab_ui import box, btn, check, col, combo, edit, label, line, note
 
 
 @dataclass
@@ -746,14 +747,17 @@ def _by_time(track, ms):
 class AlignmentDialog(QDialog):
     """Review and analysis share one in-place task, including its back action."""
 
-    def __init__(self, parent, workspace, *, analysis=False, record=None):
+    def __init__(self, parent, workspace, *, analysis=False, record=None, review_issue=""):
         super().__init__(parent)
         self.workspace, self.analysis = workspace, analysis
         self.record, self.tracks = None, []
         self.requested_capture = record and record["capture"]
         self.can_fit = self.sensor_ok = self.use_sensor = False
         self.revision = None
-        self.setWindowTitle("原片对时")
+        self.setWindowTitle("视频同步")
+        self.abort = threading.Event()
+        self.auto_events = None
+        self.auto_issue = review_issue
         self.resize(828, 610)
         self.exit = btn("返回", self.reject, "prev", kind="flat")
         self.issue = label("", "status", True)
@@ -761,16 +765,25 @@ class AlignmentDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 10, 16, 10)
         layout.setSpacing(7)
-        self.start = btn("生成对时副本", self._copy, primary=True)
+        self.start = btn("使用同步结果", self._copy, primary=True)
+        self.separate = check("另存新试次")
+        self.separate.setToolTip("默认复用时间映射与参数一致的工作视频。勾选后另存一份。")
         self.start.setVisible(analysis)
+        self.separate.setVisible(analysis)
         if analysis and record is None:
-            self.setWindowTitle("统一帧率")
+            self.start.setText("统一帧率")
             layout.addWidget(box(self.exit, label(self.windowTitle(), "heading"), None))
             layout.addStretch()
-            layout.addWidget(label("按各路播放时间统一帧率，截取共同长度。", "heading", True))
-            layout.addWidget(note("将另建试次，保留原片。新试次仍需按动作同步。"))
+            layout.addWidget(label("按动作同步", "heading"))
+            layout.addWidget(note("开始分析后，软件先识别人体，再按各机位的共同动作同步。动作重复时，可手动指定人物、关节和动作时刻。"))
+            layout.addWidget(box(btn("自动同步动作", self.auto_action, primary=True),
+                                 btn("手动选择同步动作", self.manual_action), None))
+            layout.addWidget(line())
+            layout.addWidget(label("帧率不同或帧间隔不稳定", "heading"))
+            layout.addWidget(note("按播放时间统一帧率，截取共同长度。保留原片，按需生成工作视频。之后仍需同步动作。"))
+            self.start.setProperty("primary", False)
+            layout.addWidget(box(self.start, self.separate, None))
             layout.addStretch()
-            layout.addWidget(box(None, self.start))
             return
 
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Original timing")
@@ -782,6 +795,7 @@ class AlignmentDialog(QDialog):
         self.previous.setAccessibleName("已保存的对时修订")
         self.previous.activated.connect(self._restore)
         self.stage = label("", "muted")
+        self.stage.setMinimumWidth(self.stage.fontMetrics().horizontalAdvance("3 / 3") + 8)
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.stack.setMinimumSize(430, 312)
@@ -835,7 +849,7 @@ class AlignmentDialog(QDialog):
         self.overview = col(
             box((self.recap, 1), btn("完整报告", lambda: self._page(self.details), kind="flat")),
             (self.brief, 1), self.edit_bar, self.outcome, line(),
-            box(btn("重新选帧", self._new), None, self.save, self.start, gap=6))
+            box(btn("重新选帧", self._new), None, self.separate, self.save, self.start, gap=6))
         self.details = col((self.report, 1), box(btn("返回结果", lambda: self._page(self.overview)), None))
         for page in (self.picker, self.editor, self.overview, self.details):
             self.stack.addWidget(page)
@@ -847,6 +861,7 @@ class AlignmentDialog(QDialog):
         if getattr(self, "_released", False):
             return
         self._released = True
+        self.abort.set()
         self.timer.stop()
         self.picker.stop()
         self.picker.poll.stop()
@@ -875,7 +890,17 @@ class AlignmentDialog(QDialog):
                 ready = True
             except ValueError:
                 pass  # Manual events may still provide an independent basis.
-        return records[0], tracks, ready
+        events, issue = None, self.auto_issue
+        if self.analysis and not ready and not issue and any(
+                t.evidence.get("timeSource") == "host_receive" for t in tracks):
+            from .timing_estimator import automatic_events
+            try:
+                events = automatic_events(self.workspace, records[0], tracks, self.abort.is_set)
+                if not events:
+                    issue = "未找到足够的共同事件，请手动选帧。"
+            except (ValueError, OSError, KeyError, TypeError, ArithmeticError, IndexError, RuntimeError) as exc:
+                issue = f"自动同步需要复核。{exc}"
+        return records[0], tracks, ready, events, issue
 
     def _start(self, work, hint):
         self.issue.clear()
@@ -894,12 +919,22 @@ class AlignmentDialog(QDialog):
         try:
             value = self.job.result()
             if not self.record:
-                self.record, self.tracks, self.sensor_ok = value
+                self.record, self.tracks, self.sensor_ok, self.auto_events, self.auto_issue = value
                 self.can_fit = bool(windows(self.tracks))
                 self.devices.setText("顺序　" + "　/　".join(
                     f"{t.name}（{len(t.pts)} 帧）" for t in self.tracks))
                 self._refresh()
-                self._new()
+                if self.sensor_ok:
+                    self.sensor_report()
+                elif self.auto_events:
+                    for role, field in (("fit", self.fit), ("held", self.held)):
+                        field.setPlainText("\n".join("  ".join(map(str, e["frames"]))
+                                                    for e in self.auto_events["events"] if e["role"] == role))
+                    self.source.setText(self.auto_events["source"])
+                    self.results()
+                else:
+                    self._new()
+                    self.issue.setText(self.auto_issue)
             else:
                 self.revision = value
                 self._refresh()
@@ -908,7 +943,7 @@ class AlignmentDialog(QDialog):
                     self.prepare(self.revision)
                 else:
                     self.issue.setText("已保存新修订。" + (
-                        "" if self.analysis else "可在分析页的「原片对时」中选用。"))
+                        "" if self.analysis else "可在「视频同步」中选用。"))
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError, RuntimeError) as exc:
             if self.tracks:
                 self._page(self.overview)
@@ -1070,17 +1105,18 @@ class AlignmentDialog(QDialog):
         text.extend(("", f"各机位每帧间隔中位数　{group} ms"))
         if not sensor and len(events)-count < 3:
             text.append("要检查整段录像的时间变化，可再选开头、中间和结尾的不同动作。")
-        self.brief.setPlainText(f"相对参照机位　{result['reference']}\n\n" + "\n".join(text))
+        source = f"{result['source']}\n" if result["source"] and not sensor else ""
+        self.brief.setPlainText(f"{source}参照机位　{result['reference']}\n\n" + "\n".join(text))
         try:
             _clock_axes(self.tracks, None if sensor else result)
             self.start.setEnabled(True)
-            self.outcome.setText("另建分析试次，保留原片。使用传感器时间，实际曝光时差未知。" if sensor else
-                                 "按固定偏移另建分析试次。保留原片和历史结果，实际曝光时差未知。" if self.analysis else
-                                 "可将核对结果保存为新修订，在分析页生成对时副本。")
+            self.outcome.setText("按设备时间生成或复用工作视频，保留原片。" if sensor else
+                                 "按固定时差生成或复用工作视频，保留原片。" if self.analysis else
+                                 "保存修订后，可在视频页选择同步结果。")
         except ValueError as exc:
             self.start.setEnabled(False)
             self.outcome.setText(str(exc) if self.can_fit else
-                                 "缺少连续的共同时间记录，可保存核对结果，无法生成对时副本。")
+                                 "缺少连续的共同时间记录，可保存核对结果，无法生成同步视频。")
 
     def _save(self, *, prepare=False):
         if result := self._show_report():

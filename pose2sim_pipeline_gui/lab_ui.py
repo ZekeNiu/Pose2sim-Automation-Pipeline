@@ -26,8 +26,9 @@ from PySide6.QtWidgets import (
 QSS = """
 QWidget {color:#252522;font:14px "Microsoft YaHei UI";selection-background-color:#363632;selection-color:white;}
 QWidget#shell, QWidget#rail, QWidget#bar {background:#eaeae7;}
-QFrame#sheet {background:white;border:1px solid #dcdcd7;border-radius:16px;}
+QFrame#sheet {background:transparent;border:none;}
 QWidget#paper,QScrollArea,QStackedWidget {background:white;border:none;}
+QStackedWidget#workspace {background:#eaeae7;border:none;}
 QLabel {background:transparent;}
 QLabel#brand {font:600 23px "Segoe UI Variable Display";letter-spacing:-0.8px;}
 QLabel#title {font-size:24px;font-weight:650;letter-spacing:-0.5px;}
@@ -87,7 +88,7 @@ QMenu {background:white;padding:6px;border-radius:8px;border:1px solid #d6d7d1;}
 QMenu::item {padding:7px 26px 7px 24px;border-radius:5px;color:#242420;}
 QMenu::item:selected {background:#edeee9;}
 QMenu::separator {height:1px;margin:5px;background:#e3e3df;}
-QToolTip {color:white;background:#292926;border:0;padding:6px;}
+QToolTip {color:#252522;background:#fafaf8;border:1px solid #d6d7d1;padding:6px;}
 QSplitter::handle {background:#e8e8e4;}
 """
 
@@ -144,6 +145,8 @@ def style(app):
         (QPalette.Base, "#ffffff"),
         (QPalette.Text, "#232320"),
         (QPalette.WindowText, "#232320"),
+        (QPalette.ToolTipBase, "#fafaf8"),
+        (QPalette.ToolTipText, "#232320"),
         (QPalette.Button, "#f6f6f4"),
         (QPalette.ButtonText, "#232320"),
         (QPalette.Link, "#484843"),
@@ -154,8 +157,28 @@ def style(app):
     app.setStyleSheet(QSS)
 
 
+class _Sheet(QFrame):
+    """Paint only the paper edge. A live video tree must never be blurred or cached."""
+    def paintEvent(self, event):
+        if self.property("embedded"):
+            return
+        from PySide6.QtCore import QRectF
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        paper = QRectF(self.rect()).adjusted(3.5, 1.5, -3.5, -5.5)
+        for spread, alpha in ((3, 4), (2, 5), (1, 7)):
+            painter.setBrush(QColor(35, 35, 30, alpha))
+            painter.drawRoundedRect(paper.translated(0, 1.5).adjusted(-spread, -spread, spread, spread),
+                                    16 + spread, 16 + spread)
+        painter.setPen(QColor("#dcdcd7"))
+        painter.setBrush(Qt.white)
+        painter.drawRoundedRect(paper, 16, 16)
+        painter.end()
+
+
 def box(*items, vertical=False, gap=10, margins=(0, 0, 0, 0), name=""):
-    widget = QFrame() if name in ("tabs", "sheet") else QWidget()
+    widget = _Sheet() if name == "sheet" else QFrame() if name == "tabs" else QWidget()
     widget.setObjectName(name)
     layout = (QVBoxLayout if vertical else QHBoxLayout)(widget)
     layout.setContentsMargins(*margins)

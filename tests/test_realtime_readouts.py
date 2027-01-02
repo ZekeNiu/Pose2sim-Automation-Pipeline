@@ -258,7 +258,7 @@ def test_per_view_overlay_and_independent_switches(ui):
     other.deleteLater()
 
 
-def test_source_observation_lag_and_interval_stats_only_in_details(ui, monkeypatch):
+def test_source_observation_lag_and_interval_detail(ui, monkeypatch):
     p, w = ui.panel, ui.image
     tips = []
     monkeypatch.setattr(
@@ -339,3 +339,131 @@ def test_curve_hover_does_not_bridge_missing_or_mutate_review_cursor(ui):
     assert p.custom_window == pytest.approx((0.25, 0.75))
     graph.reset_range()
     assert graph.bounds() == (0.0, 1.0)
+
+
+def test_overlay_close_add_follow_and_restart_preserve_main_selection(ui):
+    p, image = ui.panel, ui.image
+    left, right = p.keys
+    p.add(1, result(45), "cam01")
+    observation(image, frame())
+    initial = p.graph.labels.copy()
+    rect = image.boxes[left]
+    QTest.mouseClick(image, Qt.LeftButton, pos=QPoint(round(rect.right() - 10), round(rect.center().y())))
+    image.grab()
+    assert not image.click.isActive() and p.picker is None
+    assert list(image.boxes) == [right]
+    assert p.overlay_keys("cam02") == p.keys == [left, right]
+    assert p.readings[0][1].isVisible()
+    p.choose(target="cam01")
+    assert p.picker.windowTitle() == "机位 1 读数"
+    p.picker.items["left_elbow_deg"][0].setCheckState(Qt.Checked)
+    p.picker.accept_button.click()
+    assert p.overlay_keys("cam01") == [right, "left_elbow_deg"]
+    assert p.keys == [left, right] and p.graph.labels == initial
+    p.choose(target="cam01")
+    p.picker.basket[0].click()
+    p.picker.basket[0].click()
+    p.picker.accept_button.click()
+    assert p.overlay_keys("cam01") == []
+    restore = MetricPanel()
+    restore.configure(ui.prefs)
+    assert restore.overlay_keys("cam01") == []
+    restore.deleteLater()
+    p.choose(target="cam01")
+    p.picker.link_button.click()
+    assert "cam01" not in p.overrides and p.overlay_keys("cam01") == [left, right]
+    p.remove_metric(left)
+    assert p.overlay_keys("cam01") == [right]
+
+
+def test_custom_chart_uses_same_units_and_keeps_readings_and_overlay(ui):
+    p = ui.panel
+    p.use_readings()
+    original = list(p.keys)
+    p.chart_button.click()
+    picker = p.picker
+    picker.items["left_elbow_deg_s"][0].setCheckState(Qt.Checked)
+    assert "不同单位" in picker.hint.text()
+    assert picker.keys == original
+    for _ in original:
+        picker.basket[0].click()
+    picker.items["left_elbow_deg_s"][0].setCheckState(Qt.Checked)
+    picker.accept_button.click()
+    p.add(1.0, {"space": "2d", "metrics": {"left_elbow_deg_s": 10}}, "cam01")
+    p.refresh()
+    assert p.graph.samples == [(1.0, 10)]
+    assert p.keys == p.overlay_keys("cam01") == original
+    assert p.chart_legend.isVisible()
+    p.remove_metric(original[1])
+    assert p.chart_keys() == ["left_elbow_deg_s"]
+    p.chart_button.click()
+    p.picker.link_button.click()
+    assert p.chart_keys() == [original[0]] and not p.chart_legend.isVisible()
+
+
+def test_measured_range_freezes_until_reset_or_new_reference(ui):
+    p = ui.panel
+    key = p.keys[0]
+    p.add(0.0, result(150), "cam01")
+    p.measure.click()
+    for t, value in ((0.1, 0.0), (0.2, 15.0), (0.3, 5.0)):
+        p.add(t, result(value), "cam01")
+    p.measure.click()
+    p.add(0.4, result(95), "cam01")
+    p.refresh()
+    assert not p.measuring and p.measured[key].amplitude == 15.0
+    assert "0.0° 至 15.0°" in p.extents[0].text()
+    assert "15.00°" in p.details(key)
+    assert p.readings[0][1].text() == "95.00°"
+    p.measure.click()
+    assert not p.measured and "150.0°" in p.extents[0].text()
+    p.measure.click()
+    p.set_reference("cam02")
+    assert not p.measuring and not p.measured
+
+
+def test_ranges_reset_on_missing_frames_and_dont_rewrite_the_source(ui):
+    p = ui.panel
+    key = p.keys[0]
+    for t, value in ((0, 145), (.1, None), (.2, 12), (.3, 40)):
+        p.add(t, result(value), "cam01")
+    p.refresh()
+    assert p.stats[key].amplitude == 28
+    assert "3 / 4" in p.details(key)
+    p.add(.9, result(90), "cam01")
+    p.refresh()
+    assert p.stats[key].count == 1 and p.stats[key].amplitude is None
+    assert [v for _, v in p.graph.samples] == [145, None, 12, 40, None, 90]
+    p.add(1, result(34), "cam01")
+    p.refresh()
+    assert p.stats[key].amplitude == 56
+
+
+def test_heading_range_and_plot_unwrap_within_continuous_runs_only(ui):
+    p = ui.panel
+    key = "pelvis_yaw_deg"
+    p.keys = [key]
+    for i, value in enumerate((179, -179)):
+        p.add(i / 10, {"space": "3d", "metrics": {key: value}}, "cam01")
+    p.refresh()
+    assert p.graph.samples == [(0, 179), (.1, 181)]
+    assert p.stats[key].amplitude == 2
+    assert p.stats[key].mean == 180
+    assert p.primary[key] == p.rows[-1][1][key] == -179
+    assert "2.00°" in p.details(key)
+    p.add(1, {"space": "3d", "metrics": {key: -176}}, "cam01")
+    p.refresh()
+    assert p.stats[key].amplitude is None and p.graph.samples[-1][1] == -176
+
+
+def test_knee_and_elbow_bending_magnitude_has_no_signed_axial_information():
+    from pose2sim_pipeline_gui.live_geometry import _angles
+
+    # Two opposite deflections, an arbitrary translated origin and identical bend magnitudes.
+    for sign in (-1, 1):
+        shift = np.array([127, -32, 85])
+        values = [shift + x for x in ([0, 1, 0], [0, 0, 0], [sign, -1, 0])]
+        joints = dict(zip(("LHip", "LKnee", "LAnkle", "RShoulder", "RElbow", "RWrist"), 2 * values))
+        angles = dict(_angles(joints))
+        assert angles["left_knee_deg"] == pytest.approx(45)
+        assert angles["right_elbow_deg"] == pytest.approx(45)

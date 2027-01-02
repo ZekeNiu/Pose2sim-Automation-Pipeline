@@ -218,7 +218,7 @@ HELP = {
     "timing": (
         "动作同步为何不可用",
         "按当前试次的时间来源处理",
-        "原片对时依据逐帧时间或共同事件建立时间轴。已有时间轴时，重复平移动作会改变已核对的帧对应。普通导入视频仅统一帧率后，仍可使用动作同步。",
+        "视频同步依据逐帧时间或共同事件建立时间轴。已有时间轴时，重复平移动作会改变已核对的帧对应。普通导入视频仅统一帧率后，仍可使用动作同步。",
     ),
     "review": (
         "沿用校对点",
@@ -255,6 +255,10 @@ def option_help(editor, key):
 
     def show():
         menu = QMenu(button)
+        menu.setWindowFlag(Qt.FramelessWindowHint, True)
+        menu.setWindowFlag(Qt.NoDropShadowWindowHint, True)
+        menu.setAttribute(Qt.WA_TranslucentBackground)
+        menu.setStyleSheet("QMenu::item:selected {background:transparent;} QMenu::indicator {width:0;}")
         menu.setAttribute(Qt.WA_DeleteOnClose)
         recommendation = editor.recommendation(key)
         notes = default

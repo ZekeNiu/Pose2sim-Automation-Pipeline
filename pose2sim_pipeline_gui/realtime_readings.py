@@ -19,6 +19,7 @@ class Readings(QWidget):
         self.pictures = {}
         self.fields = []
         self.cards = []
+        self.extents = []
         self.cards_layout = QBoxLayout(QBoxLayout.LeftToRight)
         self.cards_layout.setSpacing(10)
         self.choose = btn("选择指标", panel.choose, "add")
@@ -27,7 +28,9 @@ class Readings(QWidget):
         layout.setSpacing(10)
         layout.setContentsMargins(10, 0, 4, 8)
         layout.setAlignment(Qt.AlignTop)
-        layout.addWidget(box(self.heading, None, self.choose))
+        header = box(self.heading, None, self.choose)
+        header.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        layout.addWidget(header)
         layout.addLayout(self.cards_layout)
         self.column = False
         for i in range(3):
@@ -49,11 +52,16 @@ class Readings(QWidget):
             secondary = label("", "status")
             secondary.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
             secondary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            extent = label("", "status")
+            extent.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            extent.setStyleSheet("font-size:13px;color:#54554f;")
+            self.extents.append(extent)
             inner = QVBoxLayout(card)
-            inner.setContentsMargins(14, 7, 10, 10)
-            inner.setSpacing(3)
+            inner.setContentsMargins(12, 6, 8, 8)
+            inner.setSpacing(2)
             inner.addWidget(box((select, 1), remove, gap=2))
-            inner.addWidget(box((value, 1), (secondary, 1), gap=6))
+            inner.addWidget(box((value, 5), (secondary, 4), gap=4))
+            inner.addWidget(extent)
             self.cards_layout.addWidget(card, 1)
             self.cards.append(card)
             self.fields.append((select, [value, secondary], remove))
@@ -88,26 +96,32 @@ class Readings(QWidget):
         changed = signature != self.signature
         self.signature = signature
         if changed:
-            side_by_side = self.width() >= len(p.keys) * (239 if compare else 191) + 20
+            side_by_side = self.width() >= len(p.keys) * (264 if compare else 235) + 14
             self.cards_layout.setDirection(QBoxLayout.LeftToRight if side_by_side else QBoxLayout.TopToBottom)
             self.heading.setText("指标" if not compare else f"指标　主机位 {int(p.reference[3:])}")
             for i, card in enumerate(self.cards):
                 card.setVisible(i < len(p.keys))
-        for key, (select, numbers, remove) in zip(p.keys, self.fields):
+        for key, (select, numbers, remove), extent in zip(p.keys, self.fields, self.extents):
             name, unit = p.definitions[key]
             if changed:
                 color = metric_style(key).color
                 select.setStyleSheet(
-                    f"color:{color};text-align:left;padding:2px 0;font-size:15px;font-weight:600"
+                    f"QPushButton{{color:{color};text-align:left;padding:2px 0;font-size:15px;font-weight:600;}}"
+                    "QPushButton#flat:hover{background:transparent;}"
                 )
                 select.setText(name)
-                select.setToolTip(f"{name}（{unit}）\n点击设为主曲线并查看详情")
+                select.setToolTip(f"{name}（{unit}）\n点击查看详情")
                 select.setAccessibleName(name)
                 remove.setAccessibleName(f"移除{name}")
                 remove.setToolTip(remove.accessibleName())
                 numbers[0].setStyleSheet("font-size:25px;font-weight:600")
                 numbers[1].setStyleSheet("font-size:15px")
                 numbers[1].setVisible(compare)
+                extent.setVisible(unit == "°")
+            if unit == "°":
+                caption = p.range_caption(key)
+                if extent.text() != caption:
+                    extent.setText(caption)
             value = _formatted(p.primary.get(key), unit, 2 if unit.startswith("m") else 1)
             if numbers[0].text() != value:
                 numbers[0].setText(value)

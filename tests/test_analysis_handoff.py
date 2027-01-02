@@ -57,6 +57,23 @@ def test_no_calibration_no_run_and_no_silent_promotion(isolated):
         analysis_inputs.check_calibration(w.project_dir, clock.videos(w.project_dir))
 
 
+def test_camera_move_prevents_full_calibration_but_not_work_video(isolated, monkeypatch):
+    from pose2sim_pipeline_gui import capture_geometry
+    w = ProjectWorkspace("变化")
+    w.create()
+    w.write_config(PipelineSettings(w.name))
+    for cam, fps in enumerate((60, 30), 1):
+        movie(w.project_dir / f"videos/cam0{cam}.mp4", fps)
+    cal = analysis_inputs.publish_calibration(w.project_dir, *scene())
+    monkeypatch.setattr(capture_geometry, "capture_geometry",
+                        lambda *_: {"state":"closed", "events":[{"kind":"geometry"}]})
+    with pytest.raises(ValueError, match="机位"):
+        analysis_inputs.check_calibration(w.project_dir, clock.videos(w.project_dir))
+    result = clock.prepare_trial(w, None, print)
+    assert cal.is_file() and not list((result.project_dir / "calibration").glob("*.toml"))
+    assert clock.verify_timeline(result.project_dir)["complete"] == 30
+
+
 def test_retiming_keeps_independent_project_and_rechecks_content(isolated):
     pytest.importorskip("av")
     w = ProjectWorkspace("测试")

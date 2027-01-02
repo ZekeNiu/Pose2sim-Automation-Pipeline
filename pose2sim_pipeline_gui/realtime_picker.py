@@ -180,9 +180,16 @@ class MetricPicker(QDialog):
 
     pickJoint = Signal()
 
-    def __init__(self, parent, definitions, selected, *, live, space="", quality=None):
+    def __init__(self, parent, definitions, selected, *, live, space="", quality=None, target=None):
         super().__init__(parent)
-        self.setWindowTitle("选择指标")
+        self.target = target
+        self.follow = False
+        title = "选择指标"
+        if target == "chart":
+            title = "选择曲线"
+        elif target:
+            title = f"机位 {int(target[3:])} 读数" if target.startswith("cam") and target[3:].isdigit() else "画面读数"
+        self.setWindowTitle(title)
         self.setMinimumSize(330, 330)
         self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
         area = self.screen().availableGeometry()
@@ -200,8 +207,9 @@ class MetricPicker(QDialog):
         self.scope.currentIndexChanged.connect(self.filter)
         self.more_info = btn("区别", self.explain, kind="flat")
         self.more_info.setAccessibleName("了解二维和三维指标的区别")
-        self.guide = label("二维角度来自画面投影，换个拍摄方向数值可能改变。单机估计和多机重建计算空间夹角，"
-                           "不能直接区分内旋、外旋。活动范围取一段时间内的最大角度减最小角度。"
+        self.guide = label("二维角度取决于拍摄方向，单机估计和多机重建使用空间夹角。膝、肘伸直时接近 0°，"
+                           "只能看出弯曲幅度，不能区分屈曲与过伸，也不能据此判断内外旋。"
+                           "角度变化取最新连续有效段的最大值减最小值。水平朝向在跨越 ±180° 时按连续角度统计。"
                            "多机标定有尺度后才能报告米制位移，速度还要有可靠的时间记录。", "status", True)
         self.guide.hide()
         self.search = edit(hint="搜索指标或单位")
@@ -210,9 +218,9 @@ class MetricPicker(QDialog):
         self.part = combo([("全部部位", "")] + [(name, k) for k, name in _PARTS.items()])
         self.side = combo([("全部侧别", "")] + [(name, k) for k, name in _SIDE.items()])
         self.kind = combo([("全部类型", "")] + [(name, name) for name in _QUANTITIES])
-        for control, title in ((self.part, "身体部位"), (self.side, "侧别"), (self.kind, "指标类型")):
+        for control, caption in ((self.part, "身体部位"), (self.side, "侧别"), (self.kind, "指标类型")):
             control.setMinimumContentsLength(4)
-            control.setAccessibleName(title)
+            control.setAccessibleName(caption)
         self.options = MetricList()
         self.options.setItemDelegate(_MetricRow(self.options))
         self.options.setMouseTracking(True)
@@ -245,7 +253,11 @@ class MetricPicker(QDialog):
         body = QVBoxLayout(self)
         body.setContentsMargins(14, 10, 12, 10)
         body.setSpacing(7)
-        body.addWidget(box(label("选择指标", "heading"), None, self.scope, self.more_info, gap=3))
+        body.addWidget(box(label(title, "heading"), None, self.scope, self.more_info, gap=3))
+        if target:
+            self.link_button = btn("恢复跟随指标", self._follow, kind="flat")
+            body.addWidget(box(label("同单位曲线" if target == "chart" else "仅调整本机位", "status"),
+                               None, self.link_button))
         body.addWidget(self.guide)
         body.addWidget(box((self.search, 1), self.pick_button))
         body.addWidget(box(self.kind, self.part, self.side, self.clear_button, gap=4))
@@ -273,6 +285,8 @@ class MetricPicker(QDialog):
             self.options.addItem(item)
             previous = CSV_METRICS.get(key, ("", ""))[0]
             terms = f"{name} {unit} {kind} {key} {_PARTS[part]} {_SIDE[side]} {suffix} {previous}"
+            if unit == "°" and part in ("knee", "elbow") and side in ("left", "right"):
+                terms += " 弯曲 屈曲 屈伸 活动范围"
             self.items[key] = (item, (part, side, kind), terms.casefold() + " " + _search_form(terms))
         self.options.itemChanged.connect(self._changed)
         self.search.textChanged.connect(self.filter)
@@ -280,6 +294,10 @@ class MetricPicker(QDialog):
             control.currentIndexChanged.connect(self.filter)
         self.filter()
         self._selected()
+
+    def _follow(self):
+        self.follow = True
+        self.accept()
 
     def explain(self):
         self.guide.setVisible(self.guide.isHidden())
@@ -322,12 +340,19 @@ class MetricPicker(QDialog):
         self.clear_button.setEnabled(bool(words or any(filters)))
         if self.hint.text():
             self.hint.clear()
-            self.count.setText(f"已选 {len(self.keys)} / 3" if self.keys else "至少选择一项")
+            self.count.setText(self._count_text())
         self.options.scrollToTop()
 
     def _changed(self, item):
         key = item.data(Qt.UserRole)
         if item.checkState() == Qt.Checked and key not in self.keys:
+            if (self.target == "chart" and self.keys and
+                    self.definitions[key][1] != self.definitions[self.keys[0]][1]):
+                with QSignalBlocker(self.options):
+                    item.setCheckState(Qt.Unchecked)
+                self.hint.setText("请先移除不同单位的曲线")
+                self.count.clear()
+                return
             if len(self.keys) >= 3:
                 with QSignalBlocker(self.options):
                     item.setCheckState(Qt.Unchecked)
@@ -343,10 +368,15 @@ class MetricPicker(QDialog):
         if i < len(self.keys):
             self.items[self.keys[i]][0].setCheckState(Qt.Unchecked)
 
+    def _count_text(self):
+        if not self.keys:
+            return "隐藏此机位读数" if self.target and self.target != "chart" else "至少选择一项"
+        return f"已选 {len(self.keys)} / 3"
+
     def _selected(self):
         self.hint.setText("")
-        self.count.setText(f"已选 {len(self.keys)} / 3" if self.keys else "至少选择一项")
-        self.accept_button.setEnabled(bool(self.keys))
+        self.count.setText(self._count_text())
+        self.accept_button.setEnabled(bool(self.keys or self.target and self.target != "chart"))
         for i, chip in enumerate(self.basket):
             if i < len(self.keys):
                 name, unit = self.definitions[self.keys[i]]
