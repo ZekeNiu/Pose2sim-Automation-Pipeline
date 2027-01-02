@@ -504,6 +504,7 @@ class CapturePage(QWidget):
         self.record = None
         self.plan = ()
         self.project = ""
+        self.organizer_project = None
         self.refresh_at = self.handled = 0
         self.last_published = ()
         self.refresh_pending = None
@@ -533,11 +534,22 @@ class CapturePage(QWidget):
         self.resolve = btn("核实停录", self.resolve_stops)
         self.global_bar = box((self.banner, 1), self.resolve, self.stop)
         self.global_bar.hide()
-        layout = QVBoxLayout(self)
+        self.surface = QVBoxLayout(self)
+        self.surface.setContentsMargins(0, 0, 0, 0)
+        self.organizer = QWidget()
+        self.surface.addWidget(self.organizer)
+        self.detached = box(
+            None, label("画面已在独立窗口显示", "heading"),
+            btn("移回现场采集", self.show_live, "cam"), None,
+        )
+        self.surface.addWidget(self.detached)
+        self.detached.hide()
+        layout = QVBoxLayout(self.organizer)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        self.live = btn("实时监看",lambda: host.open_monitor(project=True),"cam",kind="flat")
-        layout.addWidget(box(self.preview,self.live,self.test,self.legacy,None,self.network,self.add,gap=4))
+        self.live = btn("返回现场采集", lambda: self.run(self.return_live), "prev", kind="flat")
+        self.preview.setText("核对画面")
+        layout.addWidget(box(self.live,self.preview,self.test,self.legacy,None,self.network,self.add,gap=4))
         layout.addWidget(self.alert)
         layout.addWidget(self.empty)
         layout.addWidget(scroll(body), 1)
@@ -577,10 +589,44 @@ class CapturePage(QWidget):
             self.control.link.open()
         self.refresh_at = 0
         self.tick()
+        if not self.control:
+            return
+        monitor = self.host.monitor
+        if monitor and not monitor.embedded and monitor.isVisible():
+            self.show_detached()
+        elif (self.control.active or self.organizer_project == self.project) and not (
+                monitor and monitor.session.busy):
+            self.show_organizer()
+        else:
+            self.show_live()
+
+    def show_live(self):
+        self.organizer_project = None
+        self.host.open_monitor(project=True, embedded=True)
+
+    def return_live(self):
+        if self.plan and not self.locked():
+            self.remember()
+        self.show_live()
+
+    def show_detached(self):
+        self.organizer.hide()
+        self.detached.show()
+
+    def show_organizer(self):
+        self.organizer_project = self.project
+        monitor = self.host.monitor
+        if monitor and monitor.embedded:
+            monitor.suspend_page()
+        self.detached.hide()
+        self.organizer.show()
+        self.tick()
 
     def hideEvent(self, e):
         super().hideEvent(e)
         monitor = getattr(self.host,"monitor",None)
+        if monitor and monitor.embedded:
+            monitor.suspend_page()
         if monitor and (monitor.isVisible() or monitor.session.busy):
             monitor.sync_preview(monitor.isVisible())
         elif self.control:
@@ -590,6 +636,8 @@ class CapturePage(QWidget):
         return bool(self.control.active or self.record or self.host.has_recordings or self.host.batch or self.host.video.protected)
 
     def set_project(self):
+        if self.project != self.host.current_project:
+            self.organizer_project = None
         self.project = self.host.current_project
         self.plan = self.host.video.sheet.plan
         self.last_published = tuple((r.camera, r.digest) for r in self.host.video.sheet.recordings)
@@ -930,6 +978,9 @@ class CapturePage(QWidget):
         def loaded(member):
             self.host.choose_name(member.name)
             self.host.confirmed_calibration = (member.name, fingerprint) if reuse else None
+            # This action originates in the assignment view. Restore it before
+            # showEvent selects the default monitor for a newly opened project.
+            self.organizer_project = member.name
             self.host.video_mode(2)
             self.host.message("已新建　" + member.name)
 
@@ -1015,7 +1066,7 @@ class CapturePage(QWidget):
     def update_page(self):
         ctl = self.control
         a = ctl.active
-        visible = self.isVisible()
+        visible = self.organizer.isVisible()
         active = a if a and self.host.workspace and ctl.current(self.host.workspace) else {}
         if active:
             active["project"] = self.project
@@ -1077,8 +1128,8 @@ class CapturePage(QWidget):
         show_secondary = False
         self.main.setEnabled(True)
         if managed:
-            self.main.setText("结束采集" if monitor.session.recording else "返回监看")
-            self.summary.setText("正在使用实时监看。")
+            self.main.setText("结束采集" if monitor.session.recording else "返回实时监控")
+            self.summary.setText("正在使用实时监控。")
         elif a and not active:
             self.summary.setText(f"「{a['project']}」有未完成的采集。")
             self.main.setText("返回采集项目")

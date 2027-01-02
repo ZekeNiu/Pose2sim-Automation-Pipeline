@@ -28,7 +28,7 @@ from .lab_ui import box, btn, col, combo, edit, label, note
 class Track:
     name: str
     pts: list[float]  # raw PTS, relative milliseconds
-    clock: list[dict]  # independent device clock segment, mapped host nanoseconds
+    clock: list[dict]  # mapped sensor timestamps OR explicitly labelled host receipt times
     evidence: dict
 
     @property
@@ -64,7 +64,7 @@ def load_track(folder, slot, title):
     samples, sensors = [], []
     for row in _records(frame_file):
         if row.get("kind") == "sample":
-            samples.append((row["pts_us"], row.get("encoder_us")))
+            samples.append((row["pts_us"], row.get("encoder_us"), row.get("host_ns")))
         elif row.get("kind") == "sensor" and type(row.get("sensor_ns")) is int:
             sensors.append(row["sensor_ns"])
     sensors.sort()
@@ -75,6 +75,9 @@ def load_track(folder, slot, title):
     if not 0 < scale < math.inf:
         raise ValueError(f"{title} 没有可用的原片时间基。")
     comparable = slot["meta"].get("timeSource") == "sensor_realtime"
+    host_receipt = (
+        slot["meta"].get("timeSource") == "host_receive" and slot["meta"].get("clock") == "perf_counter_ns"
+    )
     playback, mapped = [], []
     last_sensor = -1
     for i, row in enumerate(_records(pts_file)):
@@ -84,12 +87,18 @@ def load_track(folder, slot, title):
         if i == 0:
             start = tick
         ms = (tick - start) * scale
-        us, encoder = samples[i]
+        us, encoder, host_ns = samples[i]
         if (playback and ms <= playback[-1]) or abs(ms - (us - samples[0][0]) / 1000) > scale + 0.001:
             raise ValueError(f"{title} 的原片时间与编码帧不一致。")
         playback.append(ms)
         timing = {}
-        if comparable and type(encoder) is int and encoder > 0:
+        if host_receipt and type(host_ns) is int and host_ns > 0:
+            # Host receipt is the time *after* acquisition and decoding. Preserve
+            # the original time base. There is no estimate of exposure uncertainty.
+            if row.get("host_ns") != host_ns or row.get("timeSource") != "host_receive":
+                raise ValueError(f"{title} 主机收帧记录与原片时间表不符，请恢复核收记录。")
+            timing = dict(host_ns=host_ns, segment="host_receive", uncertainty_ns=None)
+        elif comparable and type(encoder) is int and encoder > 0:
             ns = encoder * 1000
             j = bisect_left(sensors, ns - 999)
             if j > last_sensor and bisect_right(sensors, ns + 999) == j + 1:
@@ -125,6 +134,8 @@ def load_capture(workspace, record):
         if slot["state"] != "published":
             continue
         title = f"{number:02d} · {record['plan'][number - 1]}"
+        if slot["meta"].get("timeSource") == "host_receive" and device not in record["data"].get("local", {}):
+            raise ValueError(f"{title} 未登记为本次电脑录像，无法确认主机收帧时间来源。")
         matches = [r for r in sheet.recordings if r.camera == number and r.digest == slot["files"][0]["sha256"]]
         if (
             len(matches) != 1
@@ -243,6 +254,7 @@ def compare(tracks, fit, held, resolution_ms=None, source=""):
         events.append(dict(frames=list(frames), role=role, ms=ms, window=idx))
     results = []
     for k, t in enumerate(tracks[1:], 1):
+        uses_receipt = any(track.evidence.get("timeSource") == "host_receive" for track in (ref, t))
         models = []
         for i in range(len(spans)):
             models.append(
@@ -262,10 +274,13 @@ def compare(tracks, fit, held, resolution_ms=None, source=""):
                 continue
             rt, ot = ref.clock[r], t.clock[other]
             tick = rt["host_ns"]
-            check.update(
-                clock_ms=(ot["host_ns"] - tick) / 1e6,
-                uncertainty_ms=(ot["uncertainty_ns"] + rt["uncertainty_ns"]) / 1e6,
-            )
+            if uses_receipt:
+                check.update(receipt_ms=(ot["host_ns"] - tick) / 1e6, uncertainty_ms=None)
+            else:
+                check.update(
+                    clock_ms=(ot["host_ns"] - tick) / 1e6,
+                    uncertainty_ms=(ot["uncertainty_ns"] + rt["uncertainty_ns"]) / 1e6,
+                )
             closest = nearest(t, spans[i]["ranges"][k], tick)
             if closest is not None:
                 check.update(
@@ -280,7 +295,15 @@ def compare(tracks, fit, held, resolution_ms=None, source=""):
                 check["affine_ms"] = (
                     model["reference_ms"] + (x - model["origin_ms"]) * (1 + model["drift_ppm"] * 1e-6) - y
                 )
-        results.append(dict(camera=t.name, models=models, checks=checks, baseline=baseline(ref, t, k, spans)))
+        results.append(
+            dict(
+                camera=t.name,
+                models=models,
+                checks=checks,
+                baseline=baseline(ref, t, k, spans),
+                uses_receipt=uses_receipt,
+            )
+        )
     return dict(
         version=1,
         software=__version__,
@@ -302,6 +325,12 @@ def summary(data):
         "原片帧间隔中位数（ms）  " + "  /  ".join(f"{t['step_ms']:.2f}" for t in data["cameras"]),
     ]
     intervals = data["windows"]
+    if any(t.get("timeSource") == "host_receive" for t in data["cameras"]):
+        receivers = "、".join(t["name"] for t in data["cameras"] if t.get("timeSource") == "host_receive")
+        lines.append(f"{receivers} 使用主机收帧时间。采集与解码延迟、实际曝光时刻及其误差未知。")
+    steps = [t["step_ms"] for t in data["cameras"]]
+    if max(steps) > 1.05 * min(steps):
+        lines.append("各路帧间隔不同，同序帧的时间差会随帧号变化。请用共同事件核对。")
     if intervals:
         zero = intervals[0]["start_ns"]
         lines.append("共同时间记录（以第一次重叠为零点，尚不能证明同步）")
@@ -309,16 +338,19 @@ def summary(data):
             start, end = (span["start_ns"] - zero) / 1e9, (span["end_ns"] - zero) / 1e9
             lines.append(f"  第 {n} 段　{start:.3f} 至 {end:.3f} 秒")
     else:
-        lines.append("缺少连续可比的传感器时钟，只能核对以各自首帧为零的播放时间。")
+        lines.append("缺少连续可比的时间记录，只能核对以各自首帧为零的播放时间。")
     if not any(r["checks"] for r in data["results"]):
         lines.append("尚无独立留出事件。填写首、中、末段的共同事件后再判断对齐效果。")
     for result in data["results"]:
         lines.append("\n" + result["camera"] + "　相对参照机位")
+        uses_receipt = result.get("uses_receipt", False)
+        timing_key = "receipt_ms" if uses_receipt else "clock_ms"
+        timing_label = "含收帧" if uses_receipt else "网络"
         if base := result.get("baseline"):
             a, b = base["same_ms"]
             c, d = base["nearest_ms"]
             lines.append(
-                f"网络时钟估计的绝对时差（中位数 / P95，共 {base['count']} 帧）"
+                f"{'含主机收帧的记录' if uses_receipt else '网络时钟估计的'}绝对时差（中位数 / P95，共 {base['count']} 帧）"
                 f"　同序 {a:.2f} / {b:.2f} ms　最近邻 {c:.2f} / {d:.2f} ms"
             )
             lines.append("最近邻按同一时钟选帧，时差变小不能证明真实动作更同步。")
@@ -338,7 +370,7 @@ def summary(data):
                 f"{name} {c[k]:+.2f}"
                 for name, k in (
                     ("起点", "start_ms"),
-                    ("网络", "clock_ms"),
+                    (timing_label, timing_key),
                     ("固定", "offset_ms"),
                     ("线性", "affine_ms"),
                 )
@@ -352,17 +384,19 @@ def summary(data):
                 )
             if "clock_ms" in c:
                 lines.append(f"  两机校时不确定度估计之和 {c['uncertainty_ms']:.2f} ms")
+            elif "receipt_ms" in c:
+                lines.append("  含主机收帧延迟，无法估计曝光时差。")
         for name, field in (("固定", "offset_ms"), ("线性", "affine_ms")):
             same = [c for c in checks if field in c]
             if same:
-                values = [float(np.median([abs(c[k]) for c in same])) for k in ("start_ms", "clock_ms", field)]
+                values = [float(np.median([abs(c[k]) for c in same])) for k in ("start_ms", timing_key, field)]
                 lines.append(
                     f"同组 {len(same)} 次留出事件的绝对残差中位数　"
-                    f"起点 {values[0]:.2f}　网络 {values[1]:.2f}　{name} {values[2]:.2f} ms"
+                    f"起点 {values[0]:.2f}　{timing_label} {values[1]:.2f}　{name} {values[2]:.2f} ms"
                 )
-        if len({c["third"] for c in checks if "clock_ms" in c}) < 3:
+        if len({c["third"] for c in checks if timing_key in c}) < 3:
             lines.append("首、中、末段的独立时间证据不完整，无法核对整段漂移。")
-    lines.append("\n网络时钟按四个时间戳估计。缺失项没有可用依据。帧级核对不能证明同时曝光。")
+    lines.append("\n缺失项没有可用依据。帧级核对不能证明同时曝光。")
     return "\n".join(lines)
 
 

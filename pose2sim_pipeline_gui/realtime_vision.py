@@ -325,7 +325,21 @@ class Vision:
         self.tracking.tracks.clear()
         self.tracking.missed.clear()
         self.tracking.serial = 0
-        self.per_view, self.kinematics = {}, Kinematics()
+        self.per_view = {}
+        self._reset_primary()
+
+    def reset_views(self, names):
+        """A dropped/reconnected camera invalidates only measurements using that camera."""
+        for key in names:
+            self.tracking.tracks.pop(key, None)
+            self.tracking.missed.pop(key, None)
+            self.per_view.pop(key, None)
+        if self.primary_views.intersection(names):
+            self._reset_primary()
+
+    def _reset_primary(self):
+        self.primary_views = set()
+        self.kinematics = Kinematics()
         self.context = self.stamp = None
         self.previous = {}
         self.smoothing = _SpatialFilter(6.0)
@@ -393,6 +407,7 @@ class Vision:
             metrics2d[name] = calculator.update(
                 pose, times[name], "2d", views[name].get("track"), trusted=name in trusted_time
             )
+            views[name].update(segment_changed=calculator.segment_changed, time_trusted=name in trusted_time)
         reason, spatial, used = "", {}, []
         if self.mode == "auto":
             spatial, reason, used = self._geometry(
@@ -411,6 +426,33 @@ class Vision:
                     self.mono = None
                     reason = self.mono_error = str(exc)
                     self.log(reason)
+        # The scheduler can deliver B between two A frames. A missing *request*
+        # for A says nothing about A's tracked subject, clock or previous sample.
+        # A submitted frame with no valid pose still goes through the normal
+        # missing-observation path and ends that target's history.
+        if not spatial and reference not in images:
+            quality.update(
+                segment_changed=False,
+                time_trusted=None,
+                metric_scale=False,
+                vertical=False,
+                latency_ms=1000 * (time.perf_counter() - start),
+            )
+            return dict(
+                points2d=points,
+                scores=scores,
+                points3d={},
+                raw3d={},
+                metrics={},
+                metrics2d=metrics2d,
+                quality=quality,
+                space="2d",
+                backend=self.backend,
+                status="机位二维",
+                com=None,
+                time_s=None,
+                primary_updated=False,
+            )
         space = "2d" if not spatial else "mono" if self.mode == "mono" else "3d"
         if space == "2d":
             used = [reference] if reference in images else []
@@ -434,7 +476,7 @@ class Vision:
             bool(scale),
             bool(vertical),
             geometry,
-            tuple(sorted((k, views[k].get("track")) for k in used)),
+            tuple(sorted((k, views[k].get("track"), k in trusted_time) for k in used)),
         )
         changed = context != self.context or t is None or self.stamp is None or not 1e-6 < t - self.stamp <= 0.25
         if changed:
@@ -448,6 +490,8 @@ class Vision:
                 context = ("2d", reference, views.get(reference, {}).get("track"))
                 self.kinematics = Kinematics()
                 t = times.get(reference)
+                used = [reference] if reference in images else []
+        self.primary_views = set(used)
         self.context, self.stamp = context, t
         self.previous = spatial.copy()
         raw3d = spatial.copy()
@@ -508,6 +552,7 @@ class Vision:
             status=status,
             com=com,
             time_s=t,
+            primary_updated=t is not None,
         )
 
     def close(self):

@@ -77,6 +77,9 @@ def init(w, count=2):
     w.placement.continue_button.click()
     w.devices_btn.click()
     assert page.isVisible() and w.cameras.currentIndex() == 2
+    assert w.monitor.embedded and w.monitor.assign.isVisible()
+    w.monitor.assign.click()
+    assert page.organizer.isVisible()
     for d in net.ids:
         net.receive(d, "idle")
     if os.getenv("MOTIONLAB_QA_SCREEN"):
@@ -139,16 +142,38 @@ def test_preview_page_and_recording_are_independent(dashboard):
     page.tick()
     assert not ctl.active
     w.go(desktop.Page.VIDEO)
+    assert page.organizer.isVisible() and page.main.isVisible()
     original = w.workspace
     page.main.click()
     settle(w)
     assert w.workspace.name != original.name and page.isVisible()
+    assert page.organizer.isVisible() and page.main.isVisible()
     assert page.assignments[1] == net.ids[0]
     assert not page.record
     page.main.click()
     assert ctl.active and ctl.active["id"] != session
     page.secondary.click()
     assert not ctl.active
+
+
+def test_assignments_return_to_embedded_monitor_in_planned_order(dashboard):
+    w = dashboard
+    page, ctl, net = init(w)
+    a, b = net.ids[:2]
+    page.assign(1, b)
+    page.assign(2, a)
+    page.live.click()
+    monitor = w.monitor
+    assert monitor.embedded and monitor.isVisible() and not page.organizer.isVisible()
+    assert monitor.desired == {1: b, 2: a}
+    monitor.discover()
+    assert [v.device for v in monitor.session.views.values()] == [b, a]
+    assert monitor.session.project is w.workspace
+    assert not ctl.active
+    w.change_trial()
+    monitor.assign.click()
+    assert page.assignments == {1: b, 2: a}
+    assert page.organizer.isVisible() and page.main.isVisible()
 
 
 def test_four_devices_late_stop_failed_start_and_early_finish(dashboard):
@@ -526,6 +551,7 @@ def test_two_complete_actions_and_reopen_in_reverse_order(dashboard, tmp_path, v
             page.main.click()
             settle(w)
             assert page.isVisible() and not page.record
+            assert page.organizer.isVisible() and page.main.isVisible()
             page.main.click()
             capture = ctl.active["id"]
             for d in net.ids[:2]:

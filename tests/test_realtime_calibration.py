@@ -185,6 +185,73 @@ def test_physical_board_detection(kind):
         assert np.linalg.norm(cam.center - cams[key].center) < 0.08
 
 
+def test_isolated_chess_pythonw_and_original_pixels(monkeypatch):
+    import sys
+    from pathlib import Path
+
+    other = Path(sys.executable).with_name("pythonw.exe")
+    if other.is_file():
+        monkeypatch.setattr(sys, "executable", str(other))
+    cam = camera((-.22, 0., 1.), .32)
+    image = board_image(cam, "chess")
+    threads = cv2.getNumThreads()
+    runtime = os.environ.get("OPENCV_OPENCL_RUNTIME")
+    observation = detect(image, Target(kind="chess"))
+    assert observation.uv.shape == (28, 2)
+    assert np.linalg.norm(observation.uv - project(cam, observation.xyz), axis=1).max() < 1.5
+    assert cv2.getNumThreads() == threads and os.environ.get("OPENCV_OPENCL_RUNTIME") == runtime
+
+
+def test_chess_detector_interruption_preserves_previous_placements(monkeypatch):
+    import subprocess
+    from PySide6.QtWidgets import QApplication
+    from pose2sim_pipeline_gui import realtime_calibration_fit as fit
+    from pose2sim_pipeline_gui.realtime_calibration import CalibrationDialog
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    cams = rig()
+    snap = snapshot(cams)
+    for key, c in cams.items():
+        snap[key]["image"] = board_image(c, "chess")
+    dlg = CalibrationDialog(None, None, lambda: snap, lambda *_: None)
+    dlg.kind.setCurrentIndex(dlg.kind.findData("chess"))
+
+    def capture():
+        dlg._capture()
+        until = time.monotonic() + 9
+        while dlg.pending and time.monotonic() < until:
+            app.processEvents()
+            time.sleep(.01)
+        assert not dlg.pending and dlg.pages.isEnabled()
+
+    capture()
+    assert len(dlg.placements) == 1, dlg.message.text()
+    previous = dlg.placements[0]
+    run = subprocess.run
+    attempts = iter(("timeout", "crash", "crash", "ok"))
+
+    def simulate(command, **kwargs):
+        assert kwargs["env"]["OPENCV_OPENCL_RUNTIME"] == "disabled"
+        assert 0 < kwargs["timeout"] <= 3
+        attempt = next(attempts)
+        if attempt == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if attempt == "crash":
+            raise subprocess.CalledProcessError(-2005270523, command)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(fit.subprocess, "run", simulate)
+    capture()
+    assert "超时" in dlg.message.text() and "中断" in dlg.message.text()
+    assert [len(items) for items in dlg.samples.values()] == [1, 1]
+    capture()
+    assert len(dlg.placements) == 1 and dlg.placements[0] is previous
+    assert [len(items) for items in dlg.samples.values()] == [1, 2]
+    assert "cam01" in dlg.message.text()
+    dlg.close()
+
+
 def test_multiple_board_positions_intrinsics_and_holdout():
     cams = rig()
     xyz = np.array([[i * 0.035, -j * 0.035, 0.0] for i in range(1, 8) for j in range(1, 5)])

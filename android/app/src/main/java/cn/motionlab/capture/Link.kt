@@ -24,7 +24,12 @@ internal class Link(private val context: Context,
                     private val canTransfer: () -> Boolean,
                     private val onConnected: (Endpoint?, String) -> Unit,
                     private val onCommand: (JSONObject) -> Unit,
-                    private val onProgress: (String) -> Unit) : Closeable {
+                    private val onProgress: (String) -> Unit,
+                    private val usb: Endpoint? = null) : Closeable {
+    val usbTest get() = usb != null
+    val requestedNetwork get() = join != null
+    @Volatile var returning = false
+        private set
     @Volatile private var running = true
     @Volatile private var join: WifiJoin? = null
     @Volatile private var control: Wire? = null
@@ -33,6 +38,9 @@ internal class Link(private val context: Context,
     @Volatile private var videoWriting = 0L
     @Volatile var forceJpeg = false
         private set
+    @Volatile var jpegReason = ""
+        private set
+    @Volatile private var needKey = true
     @Volatile var sync = true
     @Volatile var congestedUntil = 0L
         private set
@@ -65,11 +73,16 @@ internal class Link(private val context: Context,
     }
 
     private fun connect(socket: Socket, host: String, port: Int) {
+        if (usb != null) {
+            socket.connect(usbAddress(usb), 3000)
+            return
+        }
         wifi(host)?.bindSocket(socket)
         directConnect(socket, host, port)
     }
 
     fun run(peer: Endpoint) {
+        if (usb != null) require(peer == usb && peer.paired && peer.wifi == null)
         if (peer.wifi != null) {
             val request = WifiJoin(context, { available ->
                 if (!available) closeChannels()
@@ -105,7 +118,10 @@ internal class Link(private val context: Context,
                         if (!running) return@use
                         synchronized(identity) {
                             if (!running) return@use
-                            if (identity.load() != welcome) identity.save(welcome)
+                            if (usb != null) {
+                                if (welcome != usb || identity.load() != usb)
+                                    throw PeerError("电脑配对已改变，USB 测试已停止")
+                            } else if (identity.load() != welcome) identity.save(welcome)
                         }
                         endpoint = welcome
                         heartbeat = SystemClock.elapsedRealtime()
@@ -114,7 +130,7 @@ internal class Link(private val context: Context,
                         forceJpeg = false
                         sync = true
                         update = true
-                        onConnected(welcome, "已连接  ${welcome.host}")
+                        onConnected(welcome, if (usbTest) "USB 测试已连接" else "已连接  ${welcome.host}")
                         while (running) {
                             val obj = wire.read()
                             val t1 = SystemClock.elapsedRealtimeNanos()
@@ -127,7 +143,7 @@ internal class Link(private val context: Context,
                                     if (!enabled) clearPreview()
                                 }
                                 "syncPreview" -> {
-                                    if (obj.optBoolean("jpeg")) forceJpeg = true
+                                    if (obj.optBoolean("jpeg")) useJpeg("电脑解码异常，已切换为 JPEG")
                                     sync = true
                                 }
                                 "retry" -> retry(obj.optString("capture"), welcome.pin)
@@ -140,11 +156,13 @@ internal class Link(private val context: Context,
                     close()
                     break
                 } catch (_: SSLException) {
-                    if (running) onConnected(null, "无法验证电脑身份，正在查找已配对的电脑")
+                    if (running) onConnected(null, if (usbTest) "USB 测试无法确认电脑身份，请检查原配对"
+                        else "无法验证电脑身份，正在查找已配对的电脑")
                     discover = true
                 } catch (_: Exception) {
                     if (running && join?.available != false)
-                        onConnected(null, if (endpoint.paired) "连接中断，正在重连" else "无法连接，请检查局域网和电脑防火墙")
+                        onConnected(null, if (usbTest) "USB 测试连接中断，请检查数据线和端口转发"
+                            else if (endpoint.paired) "连接中断，正在重连" else "无法连接，请检查局域网和电脑防火墙")
                     discover = true
                 } finally {
                     current = null
@@ -155,7 +173,7 @@ internal class Link(private val context: Context,
                     runCatching { upload?.close() }
                 }
                 if (running) {
-                    if (discover && join?.available != false)
+                    if (!usbTest && discover && join?.available != false)
                         endpoint = endpoint.discover { wifi()?.bindSocket(it) } ?: endpoint
                     Thread.sleep(1_200)
                 }
@@ -218,18 +236,21 @@ internal class Link(private val context: Context,
                     Wire(owner, ::connect).use { wire ->
                         video = wire
                         wire.login(owner, identity.device, model, os, false, session)
-                        packets.clear()
+                        discardQueue()
+                        needKey = true
                         sync = true
                         while (running && enabled && current == owner && control?.mediaSession == session) {
                             val packet = packets.poll(150, TimeUnit.MILLISECONDS) ?: continue
                             val now = SystemClock.elapsedRealtime()
                             if (now - packet.created > 110) {
+                                packet.stats?.networkSkipped?.incrementAndGet()
                                 congested(now)
                                 continue
                             }
                             videoWriting = now
                             packet.meta.put("previewSentNs", SystemClock.elapsedRealtimeNanos())
                             wire.sendFrame(packet)
+                            packet.stats?.sent?.mark()
                             videoSent++
                             videoWriting = 0L
                             if (SystemClock.elapsedRealtime() - now > 85)
@@ -257,6 +278,7 @@ internal class Link(private val context: Context,
                         recordings.owned(dir, owner.pin) && recordings.complete(dir)
                 } ?: continue
                 try {
+                    returning = true
                     onProgress("正在核对原片")
                     recordings.manifest(pending)
                     if (!running || current != owner || !canTransfer()) continue
@@ -279,6 +301,7 @@ internal class Link(private val context: Context,
                     })
                 } finally {
                     upload = null
+                    returning = false
                 }
             }
         }
@@ -292,27 +315,57 @@ internal class Link(private val context: Context,
     fun changed() { update = true }
     val wantsPreview get() = running && enabled && current != null
     val binary get() = wantsPreview && control?.mediaSession != null
-    fun useJpeg() { forceJpeg = true }
+    fun useJpeg(reason: String) { jpegReason = reason; forceJpeg = true }
+    private fun discardQueue() {
+        while (true) {
+            val frame = packets.poll() ?: break
+            frame.stats?.networkSkipped?.incrementAndGet()
+            videoSkips++
+        }
+    }
+
     fun clearPreview() {
         preview.set(null)
-        packets.clear()
+        discardQueue()
+        needKey = true
         sync = true
     }
 
+    fun newCamera() {
+        clearPreview()
+        forceJpeg = false
+        jpegReason = ""
+        congestedUntil = 0
+    }
+
     private fun congested(now: Long) {
-        videoSkips += packets.size + 1
-        packets.clear()
+        videoSkips++
+        discardQueue()
+        needKey = true
         congestedUntil = now + 2500
         sync = true
     }
 
     fun offer(packet: MonitorFrame) {
-        if (!binary || video == null) return
-        if (packet.meta.optBoolean("key") && packets.isNotEmpty()) {
-            videoSkips += packets.size
-            packets.clear()
+        val key = packet.meta.optBoolean("key")
+        packet.stats?.let {
+            it.encoded.incrementAndGet()
+            it.codec = packet.meta.optString("codec")
+            it.reason = packet.meta.optString("fallback")
         }
-        if (!packets.offer(packet)) congested(SystemClock.elapsedRealtime())
+        if (!binary || video == null || (needKey && !key)) {
+            packet.stats?.networkSkipped?.incrementAndGet()
+            videoSkips++
+            return
+        }
+        if (key) {
+            if (packets.isNotEmpty()) discardQueue()
+            needKey = false
+        }
+        if (!packets.offer(packet)) {
+            packet.stats?.networkSkipped?.incrementAndGet()
+            congested(SystemClock.elapsedRealtime())
+        }
     }
     fun frame(data: ByteArray) { if (enabled && data.size < 250_000) preview.set(data) }
 

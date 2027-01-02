@@ -3,11 +3,14 @@
 import json
 import time
 
+import numpy as np
 from PySide6.QtWidgets import QApplication
 import pytest
 
 from pose2sim_pipeline_gui import realtime_alignment as align
-from test_capture_store import CAPTURE, LEFT, RIGHT, export, take, videos
+from pose2sim_pipeline_gui.capture_store import CaptureStore, _folder
+from pose2sim_pipeline_gui.realtime_capture import Frame, LocalClip, finish_clip, new_measurement
+from test_capture_store import CAPTURE, LEFT, RIGHT, digest, export, take, videos
 from test_project_folders import isolated
 
 
@@ -59,6 +62,80 @@ def test_clock_gap_and_new_segment_never_share_a_correction():
     with pytest.raises(ValueError, match="时钟"):
         align.compare(series, [[101, 102]], [])
     assert align.parse_events("1，2\n3 4\n") == [[1, 2], [3, 4]]
+
+
+def test_mixed_verified_receipt_and_sensor_clock_fit_without_exposure_claim(isolated, videos, tmp_path):
+    """Real mux and publication. Clock mapping and the 8 ms receipt delay are synthetic."""
+    w = new_measurement(["电脑", "手机"])
+    store = CaptureStore()
+    store.begin(w, CAPTURE, {LEFT: 1, RIGHT: 2}, local={LEFT: 1}, phones={RIGHT: "手机"})
+    base = 5_000_000_000
+    image = np.zeros((96, 128, 3), np.uint8)
+    clip = LocalClip(_folder(CAPTURE, LEFT), CAPTURE, LEFT, image, 60)
+    for i in range(10):
+        ns = base + round(i * 1e9 / 60) + 8_000_000
+        clip.write(
+            Frame(LEFT, 32 + i, ns / 1e9, ns / 1e9, "local", image, {"timeSource": "host_receive", "host_ns": ns})
+        )
+    finish_clip(clip, store)
+    src = tmp_path / "phone"
+    manifest = export(src, RIGHT, videos[RIGHT])
+    offset = 1_000_000_000
+    sensors = [base + offset + round(i * 1e9 / 60) for i in range(10)]
+    rows = []
+    for i, stamp in enumerate(sensors):
+        rows.append(dict(kind="sensor", frame=i, sensor_ns=stamp))
+        rows.append(dict(kind="sample", pts_us=round(i * 1e6 / 60), encoder_us=stamp // 1000))
+    (src / "frames.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (src / "meta.json").write_text(
+        json.dumps(
+            dict(
+                capture=CAPTURE,
+                device=RIGHT,
+                frames=10,
+                timeSource="sensor_realtime",
+                firstNs=sensors[0],
+                lastNs=sensors[-1],
+            )
+        )
+    )
+    for entry in manifest:
+        body = (src / entry["name"]).read_bytes()
+        entry.update(size=len(body), sha256=digest(body))
+    (src / "manifest.json").write_text(json.dumps(dict(files=manifest, capture=CAPTURE, device=RIGHT)))
+    for i, role in enumerate(("start", "stop")):
+        store.event(
+            CAPTURE,
+            RIGHT,
+            host_ns=base + i * 200_000_000,
+            kind=role,
+            segment="first",
+            clock=dict(offset=offset, uncertainty=500_000),
+        )
+    store.import_files(CAPTURE, RIGHT, src)
+    record = store.list_for(w)[0]
+    local_file = store.evidence(w, CAPTURE) / LEFT / "raw_pts.jsonl"
+    original = local_file.read_bytes()
+    local, phone = align.load_capture(w, record)
+    assert local.clock[0]["host_ns"] == base + 8_000_000
+    assert local.clock[0]["uncertainty_ns"] is None
+    assert phone.clock[0]["host_ns"] == base
+    for pair, sign in (([local, phone], -1), ([phone, local], 1)):
+        report = align.compare(pair, [[2, 2], [8, 8]], [[1, 1], [5, 5], [10, 10]], 1.0, "合成时间")
+        checks = report["results"][0]["checks"]
+        assert [row["third"] for row in checks] == [0, 1, 2]
+        assert all(row["receipt_ms"] == sign * 8 and "clock_ms" not in row for row in checks)
+        assert all(row["uncertainty_ms"] is None and abs(row["affine_ms"]) < 0.02 for row in checks)
+        assert "使用主机收帧时间" in align.summary(report)
+        assert "无法估计曝光时差" in align.summary(report)
+    revision = align.save_revision(w, record, align.compare([local, phone], [[2, 2]], [[9, 9]]))
+    assert json.loads(revision.read_bytes())["results"][0]["uses_receipt"]
+    assert local_file.read_bytes() == original
+    rows = [json.loads(line) for line in original.splitlines()]
+    rows[0]["host_ns"] += 1
+    local_file.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="收帧记录"):
+        align.load_capture(w, record)
 
 
 def test_published_take_dialog_revisions_and_original_protection(take, videos, tmp_path):

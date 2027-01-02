@@ -33,7 +33,7 @@ class View:
         d = self.device
         if self.camera is not None:
             f = self.camera.latest
-            self.issue = self.camera.error
+            self.issue = self.camera.error or (self.camera.recovery_note if self.camera.recovering else "")
             if f is None or (self.frame and f.key == self.frame.key):
                 return False
         else:
@@ -153,11 +153,26 @@ class Session:
         self.reference = self.reference or "cam01"
         self.new_epoch()
         if camera:
+            camera.session_busy = lambda: self.busy or bool(self.ctl.active)
             camera.start()
 
     def attach(self, *args, **kw):
         camera = CameraSource(*args, **kw)
         self.add(camera.device, camera.title, camera)
+
+    def reconnect(self, key):
+        if self.busy or self.ctl.active:
+            raise ValueError("请先结束本次采集，再重新连接相机。")
+        view = self.views.get(key)
+        if not view or not view.camera:
+            raise ValueError("请重新选择本机相机。")
+        view.camera.reconnect()
+        self.timeline.drop(key)
+        self.sync_options.pop(key, None)
+        self.latest.pop(key, None)
+        if self.last_result and key in self._primary_views(self.last_result):
+            self.last_result = None
+        view.issue = self.notice = "正在核对并重新连接相机…"
 
     def remove(self, name):
         if self.busy or self.ctl.active:
@@ -237,7 +252,14 @@ class Session:
             if view.camera:
                 if raw and (problem := view.camera.spec_problem()):
                     raise ValueError(f"机位 {i}　{problem}")
-                if view.issue or not view.frame or time.perf_counter() - view.frame.received > 1.0:
+                if (
+                    view.issue
+                    or view.camera.recovering
+                    or view.camera.error
+                    or not view.frame
+                    or view.frame.segment != view.camera.segment
+                    or time.perf_counter() - view.frame.received > 1.0
+                ):
                     raise ValueError(f"请检查机位 {i} 的实时画面。")
                 self.local[view.device] = i
             else:
@@ -378,10 +400,15 @@ class Session:
 
     def observe(self, enabled):
         now = time.perf_counter()
-        generation = self.timeline.generation
         for name, v in self.views.items():
+            generation = self.timeline.generation
+            previous = v.frame
+            old_issue = v.issue
             if v.accept(self.ctl, now):
                 f = v.frame
+                if v.camera and v.camera.recovery_note and (not previous or f.segment != previous.segment):
+                    self.sync_options.pop(name, None)
+                    self.notice = name + " · " + v.camera.recovery_note
                 if v.camera and name in self.sync_options:
                     f = Frame(
                         f.device,
@@ -395,13 +422,19 @@ class Session:
                     v.frame = f
                 self.timeline.add(name, f)
             if v.issue:
-                if self.timeline.buffers.pop(name, None):
-                    self.timeline.used.pop(name, None)
-                    self.timeline.generation += 1
-        if generation != self.timeline.generation:
-            self.latest = {}
-            self.last_result = None
-            self.epoch += 1
+                self.timeline.drop(name)
+                if v.camera:
+                    self.sync_options.pop(name, None)
+                    if v.camera.error and old_issue != v.issue and not self.busy:
+                        self.notice = name + " · " + v.camera.error
+                    if self.measure and old_issue != v.issue:
+                        self.measure.interruptions.append(
+                            dict(time_s=now - self.measure.origin, camera=name, reason=v.issue)
+                        )
+            if generation != self.timeline.generation:
+                self.latest.pop(name, None)
+                if self.last_result and name in self._primary_views(self.last_result):
+                    self.last_result = None
         if not enabled or not self.views:
             if self.engine:
                 self.stop_model()
@@ -411,16 +444,54 @@ class Session:
         response = self.engine.poll()
         finished = None
         if response:
-            frames, token, result = response
-            if token == self.epoch:
-                if result.get("space") == "3d" and any("manual_offset_s" in f.meta for f in frames.values()):
+            frames, (epoch, revisions), result = response
+            stale = {k for k in frames if revisions.get(k) != self.timeline.revisions.get(k)}
+            used = self._primary_views(result)
+            if epoch == self.epoch:
+                # A pending detector may finish after a different camera reopens.
+                # Retain the valid primary sample, excluding only obsolete images.
+                for key in stale:
+                    frames.pop(key)
+                    for field in ("points2d", "scores", "metrics2d"):
+                        result.get(field, {}).pop(key, None)
+                    result.get("quality", {}).get("views", {}).pop(key, None)
+                if stale.intersection(used):
+                    # The solver used an obsolete observation. The independent
+                    # projections of the other cameras still have valid evidence.
+                    result.update(
+                        primary_updated=False,
+                        time_s=None,
+                        space="2d",
+                        metrics={},
+                        raw3d={},
+                        points3d={},
+                        com=None,
+                        status="机位二维",
+                    )
+                    result["quality"].update(
+                        group=[],
+                        points={},
+                        segment_changed=False,
+                        metric_scale=False,
+                        vertical=False,
+                        time_trusted=None,
+                        skew_ms=None,
+                        reprojection_px=None,
+                        reasons=["机位时间段已改变"],
+                    )
+                    result["quality"].pop("com", None)
+                if result.get("space") == "3d" and any(
+                    "manual_offset_s" in frames[k].meta for k in used if k in frames
+                ):
                     result["status"] += " · 人工核对主机收帧时间"
                 for key, f in frames.items():
                     self.latest[key] = f, result["points2d"].get(key, {})
-                self.last_result = result
-                if self.measure:
+                if result.get("primary_updated", True):
+                    self.last_result = result
+                if self.measure and frames:
                     self.measure.add(result, frames, self.reference, self.calibration.get("version"))
-                finished = frames, result
+                if frames:
+                    finished = frames, result
         if not self.engine.ready or self.engine.pending:
             return finished
         eligible = {}
@@ -454,10 +525,17 @@ class Session:
                 {k: eligible[k] for k in matched},
                 self.reference,
                 bool(self.calibration.get("scale")),
-                self.epoch,
+                (self.epoch, self.timeline.revisions.copy()),
                 bool(self.calibration.get("vertical")),
             )
         return finished
+
+    def _primary_views(self, result):
+        if not result.get("primary_updated", True):
+            return ()
+        if result.get("space") == "3d":
+            return result["quality"]["group"]
+        return (self.reference,)
 
     def release(self):
         if self.busy:

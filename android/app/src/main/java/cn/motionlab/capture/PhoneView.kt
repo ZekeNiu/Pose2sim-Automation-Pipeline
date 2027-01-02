@@ -30,7 +30,8 @@ internal data class PhoneStatus(
     val focus: FocusState? = null,
     val resumedPreview: Boolean = false,
     val previewFailed: Boolean = false,
-    val joinNetwork: String? = null
+    val joinNetwork: String? = null,
+    val usbTest: Boolean = false
 )
 
 /** The preview and scrollable details share the space above a fixed primary action. */
@@ -214,7 +215,7 @@ internal class PhoneView(context: Context) : LinearLayout(context) {
                 (if (config.optBoolean("audio")) "   ·   录音" else "") else ""
         val lowSpace = ui.active && ui.freeBytes in 0 until 1_000_000_000L
         val changed = "$state / $lost / ${ui.active} / ${ui.scanning} / ${ui.identifying} / ${ui.paused} / $joining"
-        name.show("设备  " + ui.identity.substringAfterLast(" · "))
+        name.show((if (ui.usbTest) "USB 测试  " else "设备  ") + ui.identity.substringAfterLast(" · "))
         val adjust = if (ui.dimmed) "恢复" else "调暗"
         menu.show(if (running) adjust else "•••")
         menu.contentDescription = if (running) "${adjust}亮度" else "更多操作"

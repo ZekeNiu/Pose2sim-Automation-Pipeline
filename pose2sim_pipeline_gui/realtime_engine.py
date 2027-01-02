@@ -19,18 +19,27 @@ class Timeline:
         self.used = {}
         self.tolerance = tolerance
         self.generation = 0
+        self.revisions = {}
         self.skipped = 0
+
+    def drop(self, name):
+        if self.buffers.pop(name, None):
+            self.used.pop(name, None)
+            self.generation += 1
+            self.revisions[name] = self.generation
 
     def add(self, name, frame):
         buf = self.buffers.setdefault(name, deque(maxlen=6))
         if buf and buf[-1].key == frame.key:
             return False
         if buf and (
-            frame.segment != buf[-1].segment or frame.stamp <= buf[-1].stamp or frame.index <= buf[-1].index
+            frame.segment != buf[-1].segment
+            or frame.meta.get("timeSource") != buf[-1].meta.get("timeSource")
+            or frame.stamp <= buf[-1].stamp
+            or frame.index <= buf[-1].index
         ):
-            buf.clear()
-            self.used.pop(name, None)
-            self.generation += 1
+            self.drop(name)
+            buf = self.buffers[name] = deque(maxlen=6)
         if len(buf) == buf.maxlen and buf[0].index > self.used.get(name, -1):
             self.skipped += 1
         buf.append(frame)
@@ -48,35 +57,57 @@ class Timeline:
             k: [
                 f
                 for f in fresh[k]
-                if f.margin <= self.tolerance and ("manual_offset_s" in f.meta or -0.005 <= now - f.stamp <= 0.20)
+                if 0 <= f.margin <= self.tolerance
+                and math.isfinite(f.stamp)
+                and ("manual_offset_s" in f.meta or -0.005 <= now - f.stamp <= 0.20)
             ]
             for k in latest
             if k in calibrated
         }
-        # Select a mutually compatible set, preferring larger, newer groups.
-        best, rank = {}, (1, -1.0, -math.inf)
-        for name, seq in choices.items():
-            for anchor in reversed(seq):
-                group = {name: anchor}
-                for k, options in choices.items():
-                    if k == name or not options:
-                        continue
-                    for f in sorted(options, key=lambda f: abs(f.stamp - anchor.stamp) + f.margin):
-                        if all(
-                            abs(f.stamp - g.stamp) + f.margin + g.margin <= self.tolerance for g in group.values()
-                        ):
-                            group[k] = f
-                            break
-                if len(group) < 2:
-                    continue
-                ticks = [f.stamp for f in group.values()]
-                score = (len(group), min(ticks), -(max(ticks) - min(ticks)))
-                if score > rank:
-                    best, rank = group, score
+        best = self._match(choices, reference)
         latest.update(best)
         for k, frame in latest.items():
             self.used[k] = frame.index
         return latest, set(best)
+
+    def _match(self, choices, reference):
+        """Maximize camera count, newest common time, then minimize group skew.
+
+        For a pair i, j we require |t_i - t_j| + m_i + m_j <= tolerance.
+        Normal uncertainty intervals therefore fit in one window of that width.
+        At most one interval can be wider; it then bounds every *other* interval.
+        Enumerate candidate bounds, never the Cartesian product of the buffers.
+        """
+        if len(choices) < 2:
+            return {}
+        limit = round(self.tolerance * 1e9)
+        windows, observations = [], []
+        for name, seq in choices.items():
+            for frame in seq:
+                t, margin = round(frame.stamp * 1e9), round(frame.margin * 1e9)
+                lo, hi = t - margin, t + margin
+                if hi - lo > limit:
+                    windows.append((hi - limit, lo + limit, name, (t, frame)))
+                else:
+                    windows.append((lo, lo + limit, None, None))
+                    observations.append((name, lo, hi, t, frame))
+        best, rank = {}, (1,)
+        for left, right, fixed, anchor in windows:
+            by_camera = {fixed: [anchor]} if fixed is not None else {}
+            for name, lo, hi, t, frame in observations:
+                if name != fixed and left <= lo and hi <= right:
+                    by_camera.setdefault(name, []).append((t, frame))
+            if len(by_camera) < max(2, rank[0]):
+                continue
+            # Each camera's list is in acquisition order. Use the earliest
+            # admissible member at or after the newest possible common start.
+            start = min(seq[-1][0] for seq in by_camera.values())
+            group = {k: next(pair for pair in seq if pair[0] >= start) for k, seq in by_camera.items()}
+            end = max(pair[0] for pair in group.values())
+            score = (len(group), start, start - end, reference in group)
+            if score > rank:
+                best, rank = {k: pair[1] for k, pair in group.items()}, score
+        return best
 
 
 def _worker(pipe, options):
@@ -89,7 +120,7 @@ def _worker(pipe, options):
         from .realtime_vision import Vision
 
         model = Vision(**options, log=lambda *_: None)
-        epoch = None
+        epoch, revisions = None, {}
         try:
             pipe.send(("ready", None))
             while True:
@@ -97,9 +128,12 @@ def _worker(pipe, options):
                 if task is None:
                     return
                 frames, params, token = task
-                if epoch is not None and epoch != token:
+                session, current = token
+                if epoch is not None and epoch != session:
                     model.reset()
-                epoch = token
+                elif revisions != current:
+                    model.reset_views({k for k in current if current[k] != revisions.get(k)})
+                epoch, revisions = session, current
                 inputs = {}
                 for key, (name, shape) in frames.items():
                     if key not in held or held[key].name != name:

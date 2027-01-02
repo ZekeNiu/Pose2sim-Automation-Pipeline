@@ -36,6 +36,11 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- Only an authorized system caller (including the Android shell) may request
+             this temporary test. The application never requests DUMP for itself. -->
+        <activity android:name=".UsbTestActivity" android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:noHistory="true" android:excludeFromRecents="true"/>
         <service android:name=".CaptureService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone"/>

@@ -46,7 +46,8 @@ internal class Recorder(
     private val onState: (JSONObject) -> Unit,
     private val previewWanted: () -> Boolean,
     private val bitmapWanted: () -> Boolean,
-    private val onPreview: (Bitmap?, ByteArray, Int, Int, FocusFrame, JSONObject, PreviewEvidence) -> Unit,
+    private val onPreview: (PreviewSample, Boolean) -> Unit,
+    private val onBitmap: (Bitmap, FocusFrame, PreviewStats) -> Unit,
     private val onFile: (String, File, File) -> Unit,
     private val onFocus: (FocusState) -> Unit,
     private val sourceLink: () -> Link?
@@ -60,6 +61,8 @@ internal class Recorder(
     private val previewWorker = HandlerThread("motionlab-preview").apply { start() }
     private val executor = Executor { command -> handler.post(command) }
     private var active: Take? = null
+    @Volatile var previewStats: PreviewStats? = null
+        private set
     private var heldPoint: FocusTarget? = null
     private var closing = false
     @Volatile private var deviceOrientation = 0
@@ -192,6 +195,7 @@ internal class Recorder(
         private var applied = false
         private val optics = CameraEvidence(profile.lens, profile.characteristics)
         private val serial = sessions.incrementAndGet()
+        private val stats = PreviewStats(serial)
         private val evidence = PreviewEvidence(serial, profile.lens, profile.realtime, requested)
         private val share = requested.optString("previewCodec") == "source" && !previewOnly
         private var sequence = 0L
@@ -356,6 +360,7 @@ internal class Recorder(
 
         @SuppressLint("MissingPermission")
         fun open() = safely {
+            previewStats = stats
             if (!previewOnly) publish("preparing")
             manager.openCamera(profile.lens, executor, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
@@ -390,11 +395,9 @@ internal class Recorder(
             val size = profile.preview
             if (size != null) {
                 try {
-                    val stream = CameraPreview(size, Handler(previewWorker.looper),
+                    val stream = CameraPreview(size, profile.fps, Handler(previewWorker.looper),
                         { FocusFrame(serial, rotation()) }, previewWanted, bitmapWanted, evidence,
-                        { image, bytes, w, h, view, meta ->
-                            onPreview(image, bytes, w, h, view, meta.put("protect", protect), evidence)
-                        })
+                        stats, onPreview, onBitmap) { protect }
                     preview = stream
                     outputs.add(OutputConfiguration(stream.surface))
                 } catch (_: RuntimeException) {
@@ -669,6 +672,7 @@ internal class Recorder(
                 session: CameraCaptureSession, request: Q, result: TotalCaptureResult
             ) = safely {
                 val first = lastResult == null
+                stats.sensor.mark()
                 val wasLocked = exposureLocked
                 val wasWhiteLocked = whiteLocked
                 lastResult = result
@@ -734,15 +738,14 @@ internal class Recorder(
 
         // Optional non-blocking copy, only after any local write. Monitor problems must
         // never change the recording codec's bitrate, keyframe timing or format.
-        private fun shareSample(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo, key: Boolean) {
-            val link = sourceLink()?.takeIf { it.binary && !it.forceJpeg } ?: return
-            val serialNo = sequence++
+        private fun shareSample(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo,
+                                key: Boolean, link: Link): ByteArray? {
             if (info.size !in 1..1_040_000 || profile.size.width.toLong()*profile.size.height > 4096L*2160 ||
                 SystemClock.elapsedRealtime() < link.congestedUntil) {
-                link.useJpeg()
-                return
+                link.useJpeg("原片码流超出当前监看容量")
+                return null
             }
-            val stream = format ?: return
+            val stream = format ?: return null
             val prefix = if (key) listOf("csd-0", "csd-1", "csd-2").mapNotNull {
                 stream.getByteBuffer(it)?.duplicate()
             } else emptyList()
@@ -751,11 +754,7 @@ internal class Recorder(
             val encoded = checkNotNull(codec.getOutputBuffer(index)).duplicate()
             encoded.limit(info.offset + info.size).position(info.offset)
             bytes.put(encoded)
-            val meta = evidence.encoded(info.presentationTimeUs, clip?.rotation ?: rotation())
-                .put("width", profile.size.width).put("height", profile.size.height)
-                .put("codec", profile.codec).put("key", key).put("sequence", serialNo)
-                .put("source", true).put("previewEncodedNs", SystemClock.elapsedRealtimeNanos())
-            link.offer(MonitorFrame(meta, bytes.array()))
+            return bytes.array()
         }
 
         private var repeatingId = -1
@@ -775,6 +774,9 @@ internal class Recorder(
                 val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                 val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                 val sample = info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                val link = if (share) sourceLink()?.takeIf { it.binary && !it.forceJpeg } else null
+                var copy: ByteArray? = null
+                val us = info.presentationTimeUs
                 try {
                     if (sample) {
                         lastOutputMs = SystemClock.elapsedRealtime()
@@ -787,12 +789,20 @@ internal class Recorder(
                             file.writeVideo(data.slice(), info.presentationTimeUs, key)
                             if (file.confirmed && state == "starting") publish("recording")
                         }
-                        if (share) runCatching { shareSample(codec, index, info, key) }
-                            .onFailure { sourceLink()?.useJpeg() }
+                        if (link != null) copy = runCatching { shareSample(codec, index, info, key, link) }
+                            .onFailure { link.useJpeg("无法复用原片编码") }.getOrNull()
                     }
                 } finally {
                     codec.releaseOutputBuffer(index, false)
                 }
+                // Do not retain a MediaCodec buffer during metadata association or queue management.
+                if (link != null && copy != null) runCatching {
+                    val meta = evidence.encoded(us, clip?.rotation ?: rotation())
+                        .put("width", profile.size.width).put("height", profile.size.height)
+                        .put("codec", profile.codec).put("key", key).put("sequence", sequence++)
+                        .put("source", true).put("previewEncodedNs", SystemClock.elapsedRealtimeNanos())
+                    link.offer(MonitorFrame(meta, copy, stats = stats))
+                }.onFailure { link.useJpeg("无法复用原片编码") }
                 if (eos) finish()
                 else if (sample && state == "preparing") probe(info.presentationTimeUs, key)
             }
@@ -955,6 +965,7 @@ internal class Recorder(
             if (active !== this) return
             cancelFocusTimer()
             active = null
+            previewStats = null
             runCatching { session?.close() }
             runCatching { camera?.close() }
             runCatching { codec?.stop() }

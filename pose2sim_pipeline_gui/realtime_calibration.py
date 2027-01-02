@@ -657,9 +657,11 @@ class CalibrationDialog(QDialog):
                 + "　".join(f"{k} · {len(self.samples.get(k, []))} 幅" for k in images)
             )
             if failures:
-                self.message.setText("部分机位只计入内参。未识别到板面　" + failures[0])
+                self.message.setText("本次仅将成功机位计入内参。 " + "　".join(failures))
 
         self._solve(detect_all, receive)
+        if target.kind == "chess":
+            self.message.setText("正在逐路识别棋盘格，之前的板位已保留。可继续监看或停录。")
 
     def _lens(self):
         if not self.samples or self.samples.keys() != self.capture_profiles.keys():

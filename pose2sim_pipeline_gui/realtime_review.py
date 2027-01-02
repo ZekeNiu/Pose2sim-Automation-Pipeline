@@ -15,7 +15,7 @@ import threading
 import time
 
 import numpy as np
-from PySide6.QtCore import Qt, QEvent, QTimer
+from PySide6.QtCore import Qt, QEvent, QTimer, QSignalBlocker
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QDialog, QFileDialog, QSlider, QSplitter, QVBoxLayout
 
@@ -26,7 +26,8 @@ from .lab_ui import box, btn, check, col, combo, label
 from .realtime_capture import Frame
 from .realtime_records import Measurement
 from .realtime_views import MetricPanel, Picture, Skeleton, source_text
-from .realtime_vision import METRICS, Vision
+from .realtime_metrics import CSV_METRICS
+from .realtime_vision import Vision
 
 
 def _size(item, name):
@@ -242,6 +243,7 @@ def export_skeleton(measurement, name, target, cancel=None, raw=False):
     """VFR MP4. Preserve recorded intervals, reject clock resets and unverified overlays."""
     import av
 
+    measurement = measurement.for_camera(name)
     video = VerifiedVideo(measurement, name, cancel) if raw else None
     try:
         if video and video.phone:
@@ -293,6 +295,7 @@ def export_skeleton(measurement, name, target, cancel=None, raw=False):
 
 def recalculate(measurement, name, target, cancel=None):
     """Independent pass over every original frame. Compare only time-matched projected angles."""
+    measurement = measurement.for_camera(name)
     with closing(VerifiedVideo(measurement, name, cancel)) as video:
         refs = {}
         for i in range(len(measurement.data)):
@@ -304,7 +307,7 @@ def recalculate(measurement, name, target, cancel=None):
         if not any(v is not None for v in refs.values()):
             raise ValueError("没有能与实时记录唯一配对的原片帧。")
         fields = [
-            k for k in METRICS if k.endswith("_deg") and k.startswith(("left_", "right_")) and "_index_" not in k
+            k for k in CSV_METRICS if k.endswith("_deg") and k.startswith(("left_", "right_")) and "_index_" not in k
         ]
         with _new_export(target) as stage, closing(Vision("2d", "balanced")) as engine:
             compared = count = 0
@@ -324,7 +327,7 @@ def recalculate(measurement, name, target, cancel=None):
                         "实时模型",
                         "投影对应",
                         *[
-                            f"{METRICS[key][0]}（°）{label}"
+                            f"{CSV_METRICS[key][0]}（°）{label}"
                             for key in fields
                             for label in ("实时", "重算", "重算减实时")
                         ],
@@ -373,7 +376,7 @@ def recalculate(measurement, name, target, cancel=None):
 
 def export_csv(measurement, target):
     with _new_export(target) as stage:
-        measurement.export(stage, METRICS)
+        measurement.export(stage, CSV_METRICS)
     return "已导出运动指标"
 
 
@@ -396,10 +399,12 @@ class ReviewDialog(QDialog):
         self.title = label("运动记录", "heading")
         self.source = combo([])
         self.source.setMinimumWidth(118)
+        self.projection = check("该机位二维")
+        self.projection.setToolTip("按所选机位的真实帧时间回看和导出二维指标。取消后查看当时的主读数。")
+        self.projection.hide()
         self.raw = check("查看原片")
         self.overlay = check("骨架", True)
         self.show3d = check("三维", True)
-        self.description = label("", "muted", True)
         self.picture, self.original = Picture(), Picture()
         self.original.waiting = "正在核对原片和帧时间…"
         self.skeleton = Skeleton()
@@ -431,13 +436,13 @@ class ReviewDialog(QDialog):
         self.slider.valueChanged.connect(self.seek)
         self.slider.sliderPressed.connect(self.pause)
         self.source.currentIndexChanged.connect(self._source_changed)
-        self.raw.toggled.connect(self._source_changed)
+        self.projection.toggled.connect(self._source_changed)
+        self.raw.toggled.connect(self._redraw)
         self.overlay.toggled.connect(self._redraw)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 15, 20, 15)
         layout.setSpacing(8)
-        layout.addWidget(box(self.title, None, self.source, self.raw, self.overlay, self.show3d))
-        layout.addWidget(self.description)
+        layout.addWidget(box(self.title, None, self.source, self.projection, self.raw, self.overlay, self.show3d))
         layout.addWidget(self.images, 1)
         layout.addWidget(
             box(
@@ -461,16 +466,37 @@ class ReviewDialog(QDialog):
     def _controls(self, on):
         for widget in (self.play, self.slider, self.csv, self.render, self.source):
             widget.setEnabled(on)
+        self.projection.setEnabled(
+            on and self.measurement is not None and self.measurement.events > self.measurement.auxiliary
+        )
         self.comparison.setEnabled(bool(on and self.measurement and self.measurement.meta.get("raw")))
 
     def _ready(self):
-        m = self.measurement = self.loading.result()
-        for name in m.meta["sources"]:
-            self.source.addItem(name, name)
+        m = self.loading.result()
+        position = self.measurement.times[self.index] if self.index >= 0 else m.times[0]
+        self.measurement = m
+        first_open = not self.source.count()
+        if first_open:
+            for number, name in enumerate(m.meta["sources"], 1):
+                if name in m.views:
+                    self.source.addItem(f"机位 {number}", name)
+            self.projection.setVisible(bool(m.auxiliary))
         if not self.source.count():
             raise ValueError("缺少机位信息。")
-        self.title.setText(f"运动回看  ·  {m.meta['capture'][:8]}  ·  {len(m.data)} 帧")
-        self.slider.setRange(0, len(m.data) - 1)
+        with QSignalBlocker(self.projection), QSignalBlocker(self.source):
+            self.projection.setChecked(m.camera is not None)
+            if m.camera is not None:
+                self.source.setCurrentIndex(self.source.findData(m.camera))
+            elif first_open:
+                self.source.setCurrentIndex(max(0, self.source.findData(m.data[0][3])))
+        self.title.setText("运动回看")
+        self.title.setToolTip(f"采集编号 {m.meta['capture']}\n共 {len(m.data)} 帧")
+        self.index = -1
+        self.metrics.clear()
+        self.skeleton.center = None
+        with QSignalBlocker(self.slider):
+            self.slider.setRange(0, len(m.data) - 1)
+            self.slider.setValue(m.nearest(position))
         self._controls(True)
         self.raw.setEnabled(bool(m.meta.get("raw")))
         self.raw.setToolTip("核对时间与原片后联看" if m.meta.get("raw") else "本次仅保存运动数据")
@@ -480,7 +506,8 @@ class ReviewDialog(QDialog):
             else f"采集于 {m.meta.get('started', '')[:19].replace('T', ' ')}"
         )
         self.show3d.setChecked(any(s != "2d" for _, s, _, _ in m.data))
-        self.seek(0)
+        self.csv.setText("导出机位二维" if m.camera else "导出指标")
+        self.seek(self.slider.value())
 
     def _poll(self):
         if self.loading is not None:
@@ -488,8 +515,13 @@ class ReviewDialog(QDialog):
                 try:
                     self._ready()
                 except Exception as exc:
-                    self._controls(False)
+                    self._controls(self.measurement is not None and self.index >= 0)
                     self.status.setText(f"记录未能打开，请核对资料是否完整。{exc}")
+                    if self.measurement is not None:
+                        with QSignalBlocker(self.projection), QSignalBlocker(self.source):
+                            self.projection.setChecked(self.measurement.camera is not None)
+                            if self.measurement.camera:
+                                self.source.setCurrentIndex(self.source.findData(self.measurement.camera))
                 self.loading = None
             return
         if self.export and self.export.done():
@@ -502,8 +534,8 @@ class ReviewDialog(QDialog):
             self._controls(True)
         if self.decode and self.decode.done():
             try:
-                idx, name, image, aligned = self.decode.result()
-                if self.raw.isChecked() and idx == self.index and name == self.source.currentData():
+                item, name, image, aligned = self.decode.result()
+                if self.raw.isChecked() and item is self.item and name == self.source.currentData():
                     self._draw(image, aligned)
                 elif self.raw.isChecked():
                     self.decode = None
@@ -525,6 +557,12 @@ class ReviewDialog(QDialog):
         if self.index < 0:
             return
         self.pause()
+        camera = self.source.currentData() if self.projection.isChecked() else None
+        if camera != self.measurement.camera:
+            self._controls(False)
+            self.status.setText("正在读取所选时间线…")
+            self.loading = self.pool.submit(Measurement, self.session, camera=camera)
+            return
         self._redraw()
 
     def _redraw(self, *_):
@@ -536,15 +574,15 @@ class ReviewDialog(QDialog):
 
     def _request(self):
         if self.raw.isChecked() and self.decode is None:
-            self.decode = self.pool.submit(self._frame, self.index, self.source.currentData(), self.item)
+            self.decode = self.pool.submit(self._frame, self.source.currentData(), self.item)
 
-    def _frame(self, idx, name, item):
+    def _frame(self, name, item):
         if self.video and self.video.name != name:
             self.video.close()
             self.video = None
         if self.video is None:
             self.video = VerifiedVideo(self.measurement, name, self.cancel)
-        return idx, name, *self.video.at(item)
+        return item, name, *self.video.at(item)
 
     def _draw(self, image=None, aligned=False):
         item = self.item
@@ -557,8 +595,8 @@ class ReviewDialog(QDialog):
         self.raw_panel.setVisible(raw and not aligned)
         self.image_panel.setVisible(not raw or aligned or self.overlay.isChecked())
         self.original.waiting = "无对应原片帧" if raw else ""
-        self.video_title.setText(f"{name}  ·  " + ("同帧原片" if aligned else "二维投影"))
-        self.raw_title.setText("同帧原片 · 预览视场待核对" if image is not None else "原片")
+        self.video_title.setText("同帧原片" if aligned else "画面骨架")
+        self.raw_title.setText("原片（视场待核对）" if image is not None else "原片")
         self.picture.show_frame(None)
         self.original.show_frame(None)
         if raw and not aligned and image is not None:
@@ -573,6 +611,8 @@ class ReviewDialog(QDialog):
             self.picture.show_frame(
                 frame, pts if self.overlay.isChecked() else {}, result.get("scores", {}).get(name)
             )
+        elif name not in item["frames"] and self.projection.isVisible() and not self.projection.isChecked():
+            self.picture.waiting = "本次主读数没有该机位的帧。勾选「该机位二维」可查看该路记录。"
         else:
             self.picture.waiting = "该时刻没有可用的二维骨架" if self.overlay.isChecked() else "骨架已隐藏"
 
@@ -592,7 +632,7 @@ class ReviewDialog(QDialog):
                 ):
                     break
                 if m.data[i + 1][0] - t > 0.25:
-                    panel.rows.appendleft((m.data[i + 1][0] - 1e-6, {}))
+                    panel.rows.appendleft((m.data[i + 1][0] - 1e-6, panel.GAP))
                 panel.rows.appendleft((t, values))
             panel.scope = (result["space"], ref if result["space"] != "3d" else "", result.get("backend", ""))
         panel.graph.cursor = m.data[idx][0]
@@ -610,10 +650,10 @@ class ReviewDialog(QDialog):
             self.skeleton.points = result.get("points3d", {})
             if result.get("quality", {}).get("segment_changed") or not self.skeleton.points:
                 self.skeleton.center = None
-            self.skeleton.hint.setText(source_text(result, ref) if self.skeleton.points else "三维骨架")
+            self.skeleton.hint.setText("单机三维估计" if result.get("space") == "mono" else "三维骨架")
             self.skeleton.update()
-            self.mark.setText(f"{t:.3f} s  ·  {index + 1}/{len(self.measurement.times)}")
-            self.description.setText(f"{result.get('status', '')}  ·  {result.get('backend', '')}")
+            self.mark.setText(f"{t:.3f} s")
+            self.mark.setToolTip(f"第 {index + 1} 帧\n{source_text(result, ref)}\n{result.get('backend', '')}")
         except Exception as exc:
             self.pause()
             self.status.setText(f"当前记录无法读取，请重新打开。{exc}")

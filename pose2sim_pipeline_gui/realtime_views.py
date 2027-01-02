@@ -1,25 +1,38 @@
-"""MotionLab live views. An overlay always belongs to its own observation."""
+"""MotionLab live views. The preview clock is independent of the observation clock."""
 
 from __future__ import annotations
 
-from collections import deque, namedtuple
+import json
 import math
 import time
+from collections import deque, namedtuple
 
-from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QSizePolicy, QMenu
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath
+from PySide6.QtWidgets import (
+    QApplication,
+    QBoxLayout,
+    QMenu,
+    QSizePolicy,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
 
-from .lab_canvas import LINKS, StickView, Trace, curve_style, pen
-from .lab_ui import box, col, label, btn, combo, note, check, prompt
+from .lab_canvas import LINKS, StickView, curve_style, pen
+from .lab_ui import box, btn, check, col, combo, label
+from .realtime_picker import MetricPicker, MetricTrace, availability, joint_filter
 
 _Field = namedtuple("_Field", "joint coordinate field")
 _SPACE = {"2d": "二维投影", "3d": "多目三维", "mono": "单目估计"}
+_GAP = {}  # A path break has no observation and is excluded from the reliability denominator.
 
 
 def source_text(result, ref):
     space = result.get("space", "")
-    return _SPACE.get(space, space) + (f" · {ref}" if space != "3d" else "")
+    group = result.get("quality", {}).get("group") if space == "3d" else None
+    names = " + ".join(group) if group else (ref if space != "3d" else "")
+    return _SPACE.get(space, space) + (f" · {names}" if names else "")
 
 
 def metric_style(key):
@@ -35,9 +48,15 @@ class Picture(QWidget):
         super().__init__()
         self.setMinimumSize(135, 88)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.layers = dict(
-            image=True, bones=True, dots=True, names=False, scores=False, trails=False, angles=False
-        )
+        self.layers = {
+            "image": True,
+            "bones": True,
+            "dots": True,
+            "names": False,
+            "scores": False,
+            "trails": False,
+            "angles": False,
+        }
         self.trail = deque(maxlen=20)
         self.frame = None
         self.points, self.scores, self.angles = {}, {}, {}
@@ -49,15 +68,31 @@ class Picture(QWidget):
         self.waiting = "等待画面"
         self.target = QRectF()
         self.marker = None
+        self.panel = self._observation = self._drag = self.pending = None
+        self.camera = ""
+        self.boxes = {}
+        self.pick = None
+        self._overlay = False
+        self._draw_bones = True
+        self._lag = None
+        self._last_points = {}
+        self.setMouseTracking(True)
         self.click = QTimer(self)
         self.click.setSingleShot(True)
         self.click.timeout.connect(self._focus)
 
     def show_frame(self, frame, points=None, scores=None, angles=None):
+        """Replay supplies an exact frame. Never apply live expiry or live metrics here."""
+        self._draw_bones = True
+        self._overlay = False
+        self._lag = None
         if frame is None:
+            self._observation = self._drag = self.pending = self.pick = None
+            self.click.stop()
+            self.boxes.clear()
             self.frame = None
             self.image = QImage()
-            self.points = {}
+            self.points, self.scores, self.angles = {}, {}, {}
             self.trail.clear()
             self._seen = None
             self.update()
@@ -76,13 +111,117 @@ class Picture(QWidget):
         self.trail.append(self.points)
         self.update()
 
+    def set_observation(self, frame, points, scores, angles):
+        previous = self._observation
+        if (
+            not points
+            or not previous
+            or frame.device != previous[0].device
+            or frame.segment != previous[0].segment
+            or not 0 < frame.received - previous[0].received <= 0.15
+        ):
+            self.trail.clear()
+        self._observation = (frame, points or {}, scores or {}, angles or {})
+        self._seen = None
+        if points:
+            self.trail.append(points)
+
+    def show_live(self, frame, bones, overlay, now):
+        """Always draw the latest frame. Only a recent same-view pose can follow it."""
+        if frame is None:
+            self.show_frame(None)
+            return
+        obs = self._observation
+        if obs:
+            prior = obs[0]
+            if (
+                not obs[1]
+                or prior.device != frame.device
+                or prior.segment != frame.segment
+                or prior.image.shape != frame.image.shape
+                or prior.index > frame.index
+                or not 0 <= now - prior.received <= 0.150
+                or any(
+                    prior.meta.get(k) != frame.meta.get(k)
+                    for k in ("lens", "physicalLens", "physicalId", "crop", "rotation", "mirror", "zoomRatio")
+                )
+            ):
+                self.trail.clear()
+                self._observation = obs = None
+        identity = (frame.device, frame.key, bool(bones), bool(overlay), obs[0].key if obs else None)
+        if identity == self._seen:
+            return
+        self._seen = identity
+        if frame is not self.frame:
+            self.frame = frame
+            bgr = frame.image
+            self.image = QImage(bgr.data, bgr.shape[1], bgr.shape[0], bgr.strides[0], QImage.Format_BGR888)
+        self._overlay = bool(overlay)
+        self._draw_bones = bool(bones)
+        self.points, self.scores, self.angles = obs[1:] if obs else ({}, {}, {})
+        self._lag = (
+            max(0, round((frame.received - obs[0].received) * 1000))
+            if obs and obs[0].key != frame.key
+            else None
+        )
+        self.update()
+
+    def _targeting(self):
+        return self.panel is not None and self.panel.targeting
+
+    def _hit(self, pos):
+        return next((k for k in reversed(self.boxes) if self.boxes[k].contains(pos)), None)
+
+    def _joint(self, pos):
+        distances = [
+            ((p - pos).manhattanLength(), k)
+            for k, p in self._last_points.items()
+            if k in self.points and joint_filter(k)
+        ]
+        distance, key = min(distances, default=(math.inf, None))
+        return key if distance <= 18 else None
+
     def mouseDoubleClickEvent(self, event):
         self.click.stop()
         self.pending = None
+        if self._targeting() or self._hit(event.position()) or event.button() != Qt.LeftButton:
+            return
         self.enlarged.emit()
 
+    def contextMenuEvent(self, event):
+        key = self._hit(event.pos())
+        if not key or not self._showing_boxes():
+            return super().contextMenuEvent(event)
+        self.click.stop()
+        panel = self.panel
+        menu = QMenu(self)
+        size = menu.addMenu("读数框大小")
+        for caption, factor in (("小", 0.85), ("标准", 1.0), ("大", 1.35), ("特大", 1.75)):
+            action = size.addAction(caption)
+            action.setCheckable(True)
+            action.setChecked(panel.sizes.get((self.camera, key), 1.0) == factor)
+            action.triggered.connect(
+                lambda checked=False, s=factor: panel.resize_readout(self.camera, key, s)
+            )
+        menu.addAction("恢复默认位置", lambda: panel.reset_one(self.camera, key))
+        menu.addAction("恢复全部读数框的位置和大小", panel.reset_positions)
+        if len(panel.keys) > 1:
+            menu.addAction("移除这项指标", lambda: panel.remove_metric(key))
+        else:
+            menu.addAction("隐藏画面读数", lambda: panel.overlay.setChecked(False))
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        menu.popup(event.globalPos())
+
     def mousePressEvent(self, event):
-        self.pending = None
+        self.click.stop()
+        self.pending = self.pick = None
+        if self._targeting():
+            self.pick = self._joint(event.position()) if event.button() == Qt.LeftButton else None
+            return
+        if event.button() == Qt.LeftButton and (key := self._hit(event.position())):
+            self._drag = key, event.position() - self.boxes[key].topLeft()
+            self.setCursor(Qt.ClosedHandCursor)
+            return
         if (
             event.button() == Qt.LeftButton
             and self.frame
@@ -97,19 +236,156 @@ class Picture(QWidget):
                 self.frame.segment,
             )
 
-    def mouseReleaseEvent(self, event):
-        if getattr(self, "pending", None):
-            from PySide6.QtWidgets import QApplication
+    def mouseMoveEvent(self, event):
+        if self._drag:
+            self._move_box(event.position())
+        elif self._targeting():
+            self.setCursor(Qt.PointingHandCursor if self._joint(event.position()) else Qt.CrossCursor)
+        elif self._hit(event.position()):
+            self.setCursor(Qt.OpenHandCursor)
+        else:
+            self.unsetCursor()
+            if self.pending:
+                x, y = self.pending[:2]
+                start = self.target.topLeft() + QPointF(x * self.target.width(), y * self.target.height())
+                if (event.position() - start).manhattanLength() > QApplication.startDragDistance():
+                    self.pending = None
 
+    def _move_box(self, pos):
+        key, offset = self._drag
+        if key not in self.boxes:
+            return
+        box = self.boxes[key]
+        p = pos - offset
+        x = min(1.0, max(0.0, (p.x() - 4) / max(1.0, self.width() - box.width() - 8)))
+        y = min(1.0, max(0.0, (p.y() - 4) / max(1.0, self.height() - box.height() - 8)))
+        self.panel.positions[(self.camera, key)] = x, y
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag:
+            self._move_box(event.position())
+            self._drag = None
+            self.panel.remember()
+            self.unsetCursor()
+            return
+        if self._targeting():
+            self.panel.pick_joint(self.pick, self.camera)
+            self.pick = None
+            self.unsetCursor()
+            return
+        if self.pending:
             self.lock = time.monotonic() - self.pending[2] >= 0.5
             self.click.start(0 if self.lock else QApplication.doubleClickInterval())
 
     def _focus(self):
-        if self.pending and self.frame and self.frame.segment == self.pending[3] and self.layers["image"]:
+        if (
+            self.pending
+            and self.frame
+            and self.frame.segment == self.pending[3]
+            and self.layers["image"]
+            and not self._targeting()
+        ):
             self.focusAt.emit(*self.pending[:2], self.lock)
-            self.pending = None
+        self.pending = None
+
+    def _showing_boxes(self):
+        panel = self.panel
+        return bool(
+            self._overlay
+            and panel
+            and panel.show_readouts
+            and not self._targeting()
+            and (panel.space not in ("3d", "mono") or self.camera == panel.reference)
+        )
+
+    def _readout_text(self, key):
+        panel = self.panel
+        if panel.space in ("3d", "mono"):
+            values = panel.primary if self._observation else {}
+        else:
+            values = self.angles if self.camera != panel.reference or not panel._expired else {}
+        name, unit = panel.definitions[key]
+        value = values.get(key)
+        return name, _formatted(value, unit, 2 if unit.startswith("m") else 1)
+
+    def event(self, event):
+        if event.type() == QEvent.ToolTip and (key := self._hit(event.pos())) and self._showing_boxes():
+            text = self.panel.source if self.panel.space in ("3d", "mono") else f"二维投影 · {self.camera}"
+            if self._lag is not None:
+                text += f"\n两帧收帧时间相差 {self._lag} 毫秒"
+            text += "\n拖动可调整位置，右键可调整大小"
+            QToolTip.showText(event.globalPos(), text, self, self.boxes[key].toRect())
+            return True
+        return super().event(event)
+
+    def _readouts(self, p):
+        panel = self.panel
+        title_font = QFont(p.font())
+        title_font.setPixelSize(14)
+        value_font = QFont("Segoe UI")
+        value_font.setPixelSize(19)
+        value_font.setWeight(QFont.DemiBold)
+        titles, numbers = QFontMetricsF(title_font), QFontMetricsF(value_font)
+        cards = []
+        available = self.width() - 8
+        base = max(0.78, min(1.0, self.width() / 396, self.height() / 214))
+        for key in panel.keys:
+            name, text = self._readout_text(key)
+            unit = panel.definitions[key][1]
+            # Reserve digits at a stable width. Wrap between label and value,
+            # never truncate a joint, side, sign or measurement unit.
+            reserve = "180.0°" if unit == "°" else f"−000.0 {unit}"
+            tw = math.ceil(titles.horizontalAdvance(name))
+            vw = math.ceil(max(numbers.horizontalAdvance(x) for x in (reserve, text)))
+            one_line = tw + vw + 30
+            stacked = one_line > 226
+            w = max(tw, vw) + 20 if stacked else one_line
+            h = 52 if stacked else 34
+            scale = min(panel.sizes.get((self.camera, key), 1.0) * base, available / w)
+            cards.append((key, name, text, stacked, w, h, scale))
+
+        gap = 4 if self.height() < 180 else 6
+        room = self.height() - 10 - (len(cards) - 1) * gap
+        total = sum(h * s for *_, h, s in cards)
+        fit = min(1.0, room / max(1.0, total))
+        top = 5
+        for key, name, text, stacked, w, h, scale in cards:
+            scale *= fit
+            width, height = w * scale, h * scale
+            where = panel.positions.get((self.camera, key))
+            if where:
+                x, y = 4 + where[0] * (available - width), 4 + where[1] * (self.height() - height - 8)
+            else:
+                x, y = min(8.0, self.width() - width - 4), top
+            top += height + gap
+            self.boxes[key] = QRectF(x, y, width, height)
+            p.save()
+            p.translate(x, y)
+            p.scale(scale, scale)
+            r = QRectF(0, 0, w, h)
+            p.setPen(pen("#3820201f", 1))
+            p.setBrush(QColor("#edffffff"))
+            p.drawRoundedRect(r, 7, 7)
+            p.setFont(title_font)
+            p.setPen(QColor("#42433e"))
+            p.drawText(
+                r.adjusted(10, 3 if stacked else 0, -10, -28 if stacked else 0),
+                Qt.AlignVCenter | (Qt.AlignHCenter if stacked else Qt.AlignLeft),
+                name,
+            )
+            p.setFont(value_font)
+            p.setPen(QColor("#171814"))
+            p.drawText(
+                r.adjusted(10, 19 if stacked else 0, -10, -2 if stacked else 0),
+                Qt.AlignVCenter | (Qt.AlignHCenter if stacked else Qt.AlignRight),
+                text,
+            )
+            p.restore()
 
     def paintEvent(self, event):
+        self.boxes.clear()
+        self._last_points.clear()
         with QPainter(self) as p:
             p.setRenderHint(QPainter.Antialiasing)
             path = QPainterPath()
@@ -126,8 +402,8 @@ class Picture(QWidget):
             self.target = QRectF(x, y, w * k, h * k)
             if self.layers["image"]:
                 p.drawImage(self.target, self.image)
-            if self._painted != self.frame.key:
-                self._painted = self.frame.key
+            if self.layers["image"] and self._painted != (self.frame.device, self.frame.key):
+                self._painted = self.frame.device, self.frame.key
                 self.displayed.append(time.perf_counter())
                 self.receipt_ms.append((self.displayed[-1] - self.frame.received) * 1000)
                 self.paints += 1
@@ -135,20 +411,31 @@ class Picture(QWidget):
             def point(xy):
                 return QPointF(x + k * xy[0], y + k * xy[1])
 
-            pts = {key: point(v) for key, v in self.points.items()}
-            if self.layers["trails"]:
+            pts = (
+                {key: point(v) for key, v in self.points.items()}
+                if self._draw_bones or self._targeting()
+                else {}
+            )
+            self._last_points.update(pts)
+            if self.layers["trails"] and self._draw_bones:
                 p.setPen(pen("#d29942", 2))
                 for a, b in zip(self.trail, list(self.trail)[1:]):
                     for key in ("LWrist", "RWrist", "LAnkle", "RAnkle", "Hip"):
                         if key in a and key in b:
                             p.drawLine(point(a[key]), point(b[key]))
-            if self.layers["bones"]:
+            if self.layers["bones"] or self._targeting():
                 for color, width in (("#aa151716", 4.6), ("#fafaf5", 2.1)):
                     p.setPen(pen(color, width))
                     for a, b in LINKS:
                         if a in pts and b in pts:
                             p.drawLine(pts[a], pts[b])
             for key, pt in pts.items():
+                if self._targeting():
+                    if joint_filter(key):
+                        p.setBrush(QColor("#dfb253"))
+                        p.setPen(pen("#242420", 1.4))
+                        p.drawEllipse(pt, 6, 6)
+                    continue
                 if self.layers["dots"]:
                     p.setBrush(QColor("#d99a36" if key.startswith("R") else "#a8e1d1"))
                     p.setPen(pen("#22221f", 1.1))
@@ -174,6 +461,8 @@ class Picture(QWidget):
                 p.setBrush(Qt.NoBrush)
                 p.setPen(pen("#e7b653", 2))
                 p.drawRect(QRectF(x + px * w * k - 18, y + py * h * k - 18, 36, 36))
+            if self._showing_boxes():
+                self._readouts(p)
 
 
 class Skeleton(StickView):
@@ -222,149 +511,419 @@ class Skeleton(StickView):
             action.toggled.connect(lambda value, k=key: (setattr(self, k, value), self.update()))
         button = btn("视角", None, kind="flat")
         button.setMenu(menu)
-        self.hint = label("三维骨架", "heading")
-        return col(box(self.hint, None, button), (self, 1))
+        self.hint = label("空间视图", "heading")
+        self.hint.setStyleSheet("font-size:14px")
+        return col(box(self.hint, None, button, gap=1), (self, 1), gap=1)
+
+
+def _formatted(value, unit, digits):
+    if value is None or not math.isfinite(value):
+        return "—"
+    return f"{value:.{digits}f}" + ("" if unit == "°" else " ") + unit
 
 
 class MetricPanel(QWidget):
+    overlayChanged = Signal()
+    GAP = _GAP
+
     def __init__(self):
         super().__init__()
-        from .realtime_vision import METRICS
+        from .realtime_metrics import METRICS
 
         self.definitions = METRICS
         self.keys = ["left_knee_deg", "right_knee_deg"]
+        self.positions = {}
+        self.sizes = {}
+        self.reference, self.space = "", ""
+        self.primary = {}
+        self.prefs = self.picker = None
+        self.targeting = self._live = self._active = False
+        self._visible = None
+        self._layout_signature = None
+        self._expired = False
+        self.last_plot = 0.0
+        self.pending_plot = QTimer(self)
+        self.pending_plot.setSingleShot(True)
+        self.pending_plot.setTimerType(Qt.PreciseTimer)
+        self.pending_plot.timeout.connect(self.refresh)
         self.rows = deque(maxlen=5400)
         self.scope = None
-        self.graph = Trace()
+        self.graph = MetricTrace()
         self.graph.include_zero = False
-        self.graph.setMaximumHeight(210)
         self.graph.setMinimumHeight(80)
         self.window = combo([("最近 3 秒", 3), ("最近 10 秒", 10), ("最近 30 秒", 30), ("最近 60 秒", 60)])
         self.window.setCurrentIndex(1)
         self.window.setFixedWidth(124)
         self.readings = []
-        cells = []
+        self.cells = []
+        self.source = ""
         for i in range(3):
-            field = btn("", lambda n=i: self.promote(n), kind="flat")
+            field = btn("", lambda n=i: self._inspect(n), kind="flat")
             value = label("—", "number")
-            stats = label("", "muted")
-            stats.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            self.readings.append((field, value, stats))
-            cells.append(col(box(field, value, None, gap=2), stats, gap=0))
-        self.cells = cells
-        self.title = label("观察指标", "heading")
-        self.source = label("", "muted")
-        self.large = check("大字")
-        self.large.toggled.connect(self.refresh)
-        self.window.currentIndexChanged.connect(self.refresh)
+            value.setStyleSheet("font-size:18px;font-weight:600")
+            field.installEventFilter(self)
+            value.installEventFilter(self)
+            self.readings.append((field, value))
+            self.cells.append(box(field, value, None, gap=3))
+        self.pick_hint = label("点选高亮关节")
+        self.pick_hint.hide()
+        self.overlay = check("画面读数", True)
+        self.overlay.hide()
+        self.select = btn("添加指标", self.choose, "add")
+        self.window.currentIndexChanged.connect(self.changed)
         self.plot = check("曲线", True)
         self.plot.toggled.connect(self.graph.setVisible)
-        self.plot.toggled.connect(self.refresh)
+        self.plot.toggled.connect(self.window.setEnabled)
+        self.plot.toggled.connect(self.changed)
+        self.overlay.toggled.connect(self.changed)
+        self.graph.rangeChanged.connect(self._manual_range)
+        self.custom_window = None
+        self.legend = box(self.pick_hint, *self.cells, None, gap=8)
+        self.controls = box(None, self.overlay, self.plot, self.window, self.select, gap=8)
+        self.bar = box((self.legend, 1), self.controls, gap=4)
+        self.bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(3)
-        layout.addWidget(
-            box(
-                self.title,
-                self.source,
-                None,
-                self.large,
-                self.plot,
-                self.window,
-                btn("选择指标", self.choose, "tune"),
-            )
-        )
-        layout.addWidget(box(*[(w, 1) for w in cells]))
+        layout.addWidget(self.bar)
         layout.addWidget(self.graph, 1)
         self.refresh()
+
+    def configure(self, prefs):
+        """Only remember layout preferences. No images, measurements or device IDs."""
+        self._live = self._active = True
+        self.overlay.show()
+        try:
+            state = json.loads(prefs.value("realtime/readouts", "{}"))
+            if not isinstance(state, dict):
+                raise TypeError
+            keys = list(dict.fromkeys(k for k in state.get("keys", []) if k in self.definitions))
+            self.keys = keys[:3] or self.keys
+            for name, key, x, y in state.get("positions", []):
+                if (
+                    isinstance(name, str)
+                    and key in self.definitions
+                    and isinstance(x, (int, float))
+                    and isinstance(y, (int, float))
+                    and 0 <= x <= 1
+                    and 0 <= y <= 1
+                ):
+                    self.positions[(name, key)] = (x, y)
+            for name, key, size in state.get("sizes", []):
+                if isinstance(name, str) and key in self.definitions and size in (0.85, 1.0, 1.35, 1.75):
+                    self.sizes[name, key] = float(size)
+            for control, field in ((self.overlay, "overlay"), (self.plot, "plot")):
+                control.setChecked(state.get(field) is not False)
+            index = self.window.findData(state.get("window", 10))
+            if index >= 0:
+                self.window.setCurrentIndex(index)
+        except (KeyError, TypeError, ValueError):
+            pass
+        self.prefs = prefs
+        self.refresh()
+
+    def remember(self):
+        if self.prefs is not None:
+            values = {
+                "keys": self.keys,
+                "positions": [(name, key, x, y) for (name, key), (x, y) in self.positions.items()],
+                "sizes": [(name, key, size) for (name, key), size in self.sizes.items()],
+                "window": self.window.currentData(),
+                "overlay": self.overlay.isChecked(),
+                "plot": self.plot.isChecked(),
+            }
+            self.prefs.setValue("realtime/readouts", json.dumps(values))
+
+    def changed(self, *_):
+        self.custom_window = None
+        self.remember()
+        self.refresh()
+        self.overlayChanged.emit()
+
+    def _manual_range(self, window):
+        self.custom_window = window
+        self.refresh()
+
+    def set_reference(self, key):
+        if key != self.reference:
+            self.reference = key
+            self.clear()
+            self.overlayChanged.emit()
+
+    def bind_picture(self, image, key):
+        image.panel, image.camera = self, key
+        self.overlayChanged.connect(image.update)
+
+    def set_overlays(self, enabled, visible=None):
+        visible = frozenset(visible) if visible is not None else None
+        if self._active == enabled and self._visible == visible:
+            return
+        self._active = enabled
+        self._visible = visible
+        if not enabled:
+            self.cancel_picker()
+        self.refresh()
+        self.overlayChanged.emit()
+
+    @property
+    def show_readouts(self):
+        return self._active and self.overlay.isChecked()
+
+    def reset_positions(self):
+        self.positions.clear()
+        self.sizes.clear()
+        self.remember()
+        self.overlayChanged.emit()
+
+    def resize_readout(self, camera, key, scale):
+        self.sizes[camera, key] = scale
+        self.remember()
+        self.overlayChanged.emit()
+
+    def reset_one(self, camera, key):
+        self.positions.pop((camera, key), None)
+        self.remember()
+        self.overlayChanged.emit()
+
+    def remove_metric(self, key):
+        if len(self.keys) > 1 and key in self.keys:
+            self.keys.remove(key)
+            self.changed()
 
     def clear(self):
         self.rows.clear()
         self.scope = None
-        self.source.clear()
+        self.space, self.primary = "", {}
+        self.custom_window = None
+        self._expired = False
+        self.graph.marker_time = None
+        self.source = ""
         self.refresh()
+        self.overlayChanged.emit()
+
+    def expire(self):
+        """Blank current values while retaining the last visible history."""
+        if self._expired:
+            return
+        self._expired = True
+        self.primary = {}
+        self.graph.marker_time = -math.inf
+        self._numbers()
+        self.graph.update()
+        self.overlayChanged.emit()
+
+    def _numbers(self):
+        for key, (_, value) in zip(self.keys, self.readings):
+            text = _formatted(self.primary.get(key), self.definitions[key][1], 2)
+            if value.text() != text:
+                value.setText(text)
 
     def add(self, t, result, ref, *, paint=True):
+        if not result.get("primary_updated", True):
+            return
         space = result["space"]
+        self.reference, self.space = ref, space
+        self.primary = result.get("metrics", {})
         scope = (space, ref if space != "3d" else "", result.get("backend", ""))
         # Do not connect projection, monocular and triangulated measurements.
+        gap = self._expired or bool(self.rows and t - self.rows[-1][0] > 0.25)
         if (
             scope != self.scope
-            or result.get("quality", {}).get("segment_changed")
             or (self.rows and t <= self.rows[-1][0])
+            or (not gap and result.get("quality", {}).get("segment_changed"))
         ):
             self.rows.clear()
-        if self.rows and t - self.rows[-1][0] > 0.25:
-            self.rows.append((t - 1e-6, {}))
+            self.custom_window = None
+        if self.rows and gap:
+            self.rows.append((max(self.rows[-1][0], t - 1e-6), _GAP))
+        self._expired = False
+        self.graph.marker_time = None
         self.scope = scope
-        self.rows.append((t, result.get("metrics", {})))
-        self.source.setText(source_text(result, ref))
+        self.rows.append((t, self.primary))
+        self.source = source_text(result, ref)
         if paint:
-            self.refresh()
+            wait = 0.04 - (time.perf_counter() - self.last_plot)
+            if not self._live or wait <= 0.0 or len(self.rows) == 1:
+                self.refresh()
+            else:
+                self._numbers()
+                if not self.pending_plot.isActive():
+                    self.pending_plot.start(max(1, math.ceil(wait * 1000)))
 
     def promote(self, i):
-        if i < len(self.keys):
+        if 0 < i < len(self.keys):
             self.keys.insert(0, self.keys.pop(i))
+            self.remember()
             self.refresh()
+            self.overlayChanged.emit()
 
     def choose(self):
-        dialog, layout = prompt(self, "观察指标", 494)
-        options = []
-        for i in range(3):
-            control = combo(
-                [("不显示", "")] + [(f"{name}  ·  {unit}", key) for key, (name, unit) in self.definitions.items()]
-            )
-            control.setCurrentIndex(max(0, control.findData(self.keys[i] if i < len(self.keys) else "")))
-            control.setMaxVisibleItems(15)
-            options.append(control)
-            layout.addWidget(control)
-        layout.addWidget(note("曲线比较与第一项单位相同的读数。点指标名称切换主曲线。"))
-        layout.addWidget(box(None, btn("取消", dialog.reject), btn("应用", dialog.accept, primary=True)))
-        if dialog.exec():
-            self.keys = list(dict.fromkeys(c.currentData() for c in options if c.currentData())) or self.keys
-            self.refresh()
+        if self.targeting:
+            self._target(False)
+        if self.picker is None:
+            self.picker = MetricPicker(self, self.definitions, self.keys, live=self._live)
+            self.picker.pickJoint.connect(self._start_pick)
+            self.picker.finished.connect(self._finish_pick)
+        self.picker.show()
+        self.picker.raise_()
+        self.picker.search.setFocus()
+
+    def _finish_pick(self, result):
+        dialog, self.picker = self.picker, None
+        if result and dialog.keys:
+            self.keys = dialog.keys[:3]
+            self.changed()
         dialog.deleteLater()
+        self._target(False)
+
+    def _target(self, active):
+        self.targeting = active
+        self.pick_hint.setVisible(active)
+        self.select.setText("返回选择" if active else "添加指标")
+        self._layout_readings()
+        self.overlayChanged.emit()
+
+    def _start_pick(self):
+        self.picker.hide()
+        self._target(True)
+
+    def pick_joint(self, point, camera):
+        if self.targeting and joint_filter(point):
+            self.picker.filter_joint(point)
+            self.choose()
+
+    def cancel_picker(self):
+        if self.picker:
+            self.picker.reject()
+
+    def hideEvent(self, event):
+        self.cancel_picker()
+        super().hideEvent(event)
+
+    def _layout_readings(self):
+        # When the reference picture is hidden the toolbar is the only place
+        # to read the primary value (also true for saved-data playback).
+        numbers = not (self.show_readouts and (self._visible is None or self.reference in self._visible))
+        signature = (
+            self.width(),
+            self.targeting,
+            numbers,
+            self._live,
+            tuple(self.keys),
+            self.plot.isChecked(),
+        )
+        if signature == self._layout_signature:
+            return
+        self._layout_signature = signature
+        for i, (_, value) in enumerate(self.readings):
+            self.cells[i].setVisible(not self.targeting and i < len(self.keys))
+            value.setVisible(numbers)
+            self.cells[i].layout().activate()
+
+        width = self.width()
+        fields = [cell for cell in self.cells if not cell.isHidden()]
+        needed = sum(c.sizeHint().width() for c in fields) + len(fields) * 8
+        if self.targeting:
+            needed = self.pick_hint.sizeHint().width()
+        wrap = needed + self.controls.sizeHint().width() + 4 > width
+        self.legend.layout().invalidate()
+        self.legend.layout().setDirection(
+            QBoxLayout.TopToBottom if needed > width else QBoxLayout.LeftToRight
+        )
+        self.bar.layout().setDirection(QBoxLayout.TopToBottom if wrap else QBoxLayout.LeftToRight)
+        self.legend.layout().activate()
+        self.bar.layout().activate()
+        self.setMaximumHeight(16777215 if self.plot.isChecked() else self.bar.sizeHint().height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout_readings()
+
+    def _inspect(self, index):
+        if index >= len(self.keys):
+            return
+        if index:
+            self.promote(index)
+        field = self.readings[0][0]
+        QToolTip.showText(field.mapToGlobal(field.rect().bottomLeft()), self.details(self.keys[0]), field)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.ToolTip, QEvent.FocusIn):
+            for key, pair in zip(self.keys, self.readings):
+                if watched in pair:
+                    text = self.details(key)
+                    if key != self.keys[0]:
+                        text += "\n点按名称设为主曲线"
+                    if event.type() == QEvent.FocusIn:
+                        watched.setAccessibleDescription(text)
+                        break
+                    QToolTip.showText(event.globalPos(), text, watched)
+                    return True
+        return super().eventFilter(watched, event)
+
+    def details(self, key):
+        """Summarise the visible interval on demand, excluding synthetic gap markers."""
+        name, unit = self.definitions[key]
+        current = _formatted(self.primary.get(key), unit, 2)
+        lines = [f"{name}    当前 {current}"]
+        if self.source:
+            lines.append(f"当前来源    {self.source}")
+        start, end = self.graph.window
+        rows = [(t, d.get(key)) for t, d in self.rows if start <= t <= end and d is not _GAP]
+        valid = [(t, v) for t, v in rows if v is not None and math.isfinite(v)]
+        if valid:
+            at_high, high = max(valid, key=lambda pair: pair[1])
+            at_low, low = min(valid, key=lambda pair: pair[1])
+            avg = math.fsum(v for _, v in valid) / len(valid)
+            lines.extend(
+                [
+                    f"时段    {rows[0][0]:.3f} – {rows[-1][0]:.3f} 秒",
+                    f"最大值    {_formatted(high, unit, 2)}    {at_high:.3f} 秒",
+                    f"最小值    {_formatted(low, unit, 2)}    {at_low:.3f} 秒",
+                    f"平均值    {_formatted(avg, unit, 2)}",
+                ]
+            )
+            if len(valid) > 1:
+                name = "时段角度变化范围" if unit == "°" else "最大值与最小值之差"
+                lines.append(f"{name}    {_formatted(high - low, unit, 2)}")
+            lines.append(f"有效采样    {len(valid)} / {len(rows)}（{len(valid) / len(rows):.0%}）")
+        else:
+            lines.extend(["时段内暂无有效读数", f"适用条件    {availability(key, unit)}"])
+        return "\n".join(lines)
 
     def refresh(self, *_):
+        self.pending_plot.stop()
+        self.last_plot = time.perf_counter()
+        self._numbers()
         end = self.rows[-1][0] if self.rows else 0.0
         span = self.window.currentData()
         start = max(0.0, end - span)
-        rows = [(t, vals) for t, vals in self.rows if t >= start]
-        curves, styles = [], []
+        window = (start, max(end, start + 0.1))
+        if self.custom_window and self.rows and self.custom_window[0] >= self.rows[0][0]:
+            window = self.custom_window
+        else:
+            self.custom_window = None
+        rows = [(t, vals) for t, vals in self.rows if window[0] <= t <= window[1]]
+        curves, styles, legends = [], [], []
         unit = self.definitions.get(self.keys[0], ("", ""))[1]
-        for i, (field, value, stats) in enumerate(self.readings):
-            visible = i < len(self.keys) and (not self.large.isChecked() or not i)
-            self.cells[i].setVisible(visible)
-            if i >= len(self.keys):
-                continue
-            key = self.keys[i]
-            name, u = self.definitions.get(key, (key, ""))
+        for key, (field, value) in zip(self.keys, self.readings):
+            name, u = self.definitions[key]
             style = metric_style(key)
-            if field.text() != name:
+            if field.property("metric") != key:
+                field.setProperty("metric", key)
                 field.setText(name)
+                field.setAccessibleDescription(f"{name}（{u}），点按查看详情并设为主曲线")
                 field.setStyleSheet(f"color:{style.color};padding:3px 4px;font-weight:600")
-            text = rows[-1][1].get(key) if rows else None
-            value.setText("—" if text is None else f"{text:.2f} {u}")
-            size = 54 if self.large.isChecked() else 20
-            if value.property("valueSize") != size:
-                value.setProperty("valueSize", size)
-                value.setStyleSheet(f"font-size:{size}px;color:{style.color};font-weight:600")
-            series = [(t, vals.get(key)) for t, vals in rows]
-            valid = [(v, t) for t, v in series if v is not None and math.isfinite(v)]
-            if valid:
-                peak, at = max(valid)
-                low = min(valid)[0]
-                avg = sum(v for v, _ in valid) / len(valid)
-                summary = f"范围 {low:.1f}–{peak:.1f}  ·  均值 {avg:.1f}  ·  有效 {len(valid) / len(rows):.0%}"
-                stats.setText(stats.fontMetrics().elidedText(summary, Qt.ElideRight, max(10, stats.width())))
-                stats.setToolTip(f"{summary}\n最大值出现于 {at:.3f} 秒，变化范围 {peak - low:.2f} {u}")
-            else:
-                stats.setText("暂无有效观测")
-                stats.setToolTip("")
+                reserve = "180.00°" if u == "°" else f"−0000.00 {u}"
+                value.setMinimumWidth(value.fontMetrics().horizontalAdvance(reserve))
             if u == unit:
-                curves.append(series)
+                curves.append([(t, vals.get(key)) for t, vals in rows])
                 styles.append(style)
+                legends.append((name, u))
         self.graph.samples = curves[0] if curves else []
         self.graph.overlays, self.graph.styles = curves[1:], styles
-        self.graph.window = (start, max(end, start + 0.1))
+        self.graph.labels = legends
+        self.graph.window = window
+        self.graph.domain = (self.rows[0][0], end) if self.rows else None
+        self._layout_readings()
         self.graph.update()

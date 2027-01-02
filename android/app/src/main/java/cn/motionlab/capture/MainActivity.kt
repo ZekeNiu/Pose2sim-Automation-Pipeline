@@ -19,6 +19,7 @@ class MainActivity : Activity(), ServiceConnection {
     private var pendingExport: String? = null
     private var overlay: AlertDialog? = null
     private var launched = false
+    private var usbRequested = false
     private var pendingScan = false
     private var visible = false
     private var identifyUntil = 0L
@@ -34,6 +35,7 @@ class MainActivity : Activity(), ServiceConnection {
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        usbRequested = saved == null && UsbTestActivity.consume(intent)
         pendingExport = saved?.getString("export")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 30) {
@@ -125,7 +127,28 @@ class MainActivity : Activity(), ServiceConnection {
         phone.display(PhoneStatus("${Build.MODEL} · ${s.library.device.take(4).uppercase()}",
             s.status, s.note, s.transfer, filesDir.usableSpace, s.active, s.scan, s.paired,
             SystemClock.elapsedRealtime() < identifyUntil, window.attributes.screenBrightness == 0.15f,
-            s.paused, s.hidden, s.cameraOpening, s.focusState, s.resumedPreview, s.previewFailed, s.joinNetwork))
+            s.paused, s.hidden, s.cameraOpening, s.focusState, s.resumedPreview, s.previewFailed, s.joinNetwork, s.usbTest))
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (UsbTestActivity.consume(intent)) {
+            usbRequested = true
+            service?.let { requestUsb(it) }
+        }
+    }
+
+    private fun requestUsb(s: CaptureService) {
+        usbRequested = false
+        val issue = s.usbIssue()
+        if (issue != null) return toast(issue)
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PERMISSION_GRANTED)
+            return toast("请先正常打开 MotionLab 并授权相机")
+        try {
+            startForegroundService(Intent(this, CaptureService::class.java).setAction(UsbTestActivity.ACTION))
+        } catch (_: RuntimeException) {
+            toast("无法启动 USB 测试，请保持应用在前台")
+        }
     }
 
     private fun launch(scan: Boolean) {
@@ -165,7 +188,8 @@ class MainActivity : Activity(), ServiceConnection {
             handler.postDelayed(::render, 3_000)
         }
         render()
-        if (!launched && !s.active && pendingExport == null) launch(false)
+        if (usbRequested) requestUsb(s)
+        else if (!launched && !s.active && pendingExport == null) launch(false)
         launched = true
     }
 

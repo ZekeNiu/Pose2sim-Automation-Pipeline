@@ -176,6 +176,9 @@ internal class Wire(endpoint: Endpoint, connect: (Socket, String, Int) -> Unit) 
         send(hello)
         val answer = read()
         require(answer.getString("type") == "welcome")
+        // Keep only a small amount of media waiting below the application's bounded queue.
+        // Control replies and original-file transfers retain their independent socket policies.
+        if (media != null) runCatching { socket.sendBufferSize = 64 * 1024 }
         mediaSession = answer.optString("session").takeIf {
             answer.optInt("media") == 1 && it.matches(Regex("[a-f0-9]{32}"))
         }

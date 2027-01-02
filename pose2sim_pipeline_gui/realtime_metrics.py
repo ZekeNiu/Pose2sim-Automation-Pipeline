@@ -53,6 +53,32 @@ for _key, (_label, _) in _POSITIONS.items():
         METRICS[f"{_key}_speed_{_unit}_s"] = (_label + "速率", _unit + "/s")
         METRICS[f"{_key}_acc_{_unit}_s2"] = (_label + "加速度大小", _unit + "/s²")
 
+# Existing spreadsheets use the exact 0.15 column headings. Keep that interface
+# separate from screen labels and preserve every key, unit and computation.
+CSV_METRICS = METRICS.copy()
+for _joint, _name in _JOINTS.items():
+    for _prefix, _side_label in (("left", "左"), ("right", "右")):
+        _stem = f"{_prefix}_{_joint}"
+        _base = f"{_side_label}{_name}关节"
+        METRICS[_stem + "_deg"] = (_base + "角度", "°")
+        METRICS[_stem + "_deg_s"] = (_base + "角速度", "°/s")
+        if _joint == "ankle":
+            METRICS[_stem + "_index_deg"] = (_base + "角度（足尖参照）", "°")
+            METRICS[_stem + "_index_deg_s"] = (_base + "角速度（足尖参照）", "°/s")
+    METRICS[_joint + "_diff_deg"] = (_name + "关节角度左右差", "°")
+    METRICS[_joint + "_diff_deg_s"] = (_name + "关节角速度左右差", "°/s")
+METRICS["ankle_index_diff_deg"] = ("踝关节角度左右差（足尖参照）", "°")
+METRICS["ankle_index_diff_deg_s"] = ("踝关节角速度左右差（足尖参照）", "°/s")
+for _key, (_label, _) in _POSITIONS.items():
+    _part = _key.partition("_")[2]
+    if _part in _JOINTS or _part in ("wrist", "heel"):
+        _location = _label + ("部" if _part == "heel" else "关节")
+        if _part == "heel":
+            _location = _label[0] + "足跟"
+        for _field, (_title, _unit) in CSV_METRICS.items():
+            if _field.startswith(_key + "_") and _unit not in ("°", "°/s"):
+                METRICS[_field] = (_title.replace(_label, _location, 1), _unit)
+
 
 # Winter, Biomechanics and Motor Control of Human Movement, 4th ed., ch 4.
 # 12-segment approximation. Hand mass belongs to the forearm+hand segment.
@@ -145,7 +171,8 @@ class Kinematics:
     def update(self, points, t, space, context, *, scale=True, trusted=True, vertical=True):
         """Angles for every source. Distances only for pixels or scaled geometric 3D."""
         state = (space, context, scale, trusted, vertical)
-        if state != self.context or self.t is None or not 1e-6 < t - self.t <= self.max_gap:
+        self.segment_changed = state != self.context or self.t is None or not 1e-6 < t - self.t <= self.max_gap
+        if self.segment_changed:
             self.samples.clear()
             self.origins.clear()
         self.context, self.t = state, t

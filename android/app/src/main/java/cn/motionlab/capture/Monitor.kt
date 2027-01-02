@@ -14,11 +14,11 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
 
 internal data class MonitorFrame(val meta: JSONObject, val bytes: ByteArray,
-                                 val created: Long = SystemClock.elapsedRealtime())
+                                 val created: Long = SystemClock.elapsedRealtime(), val stats: PreviewStats? = null)
 
 /** ImageReader and Camera2 callbacks run on different loopers. Match only an exact, unique timestamp. */
 internal class PreviewEvidence(
@@ -29,6 +29,8 @@ internal class PreviewEvidence(
 ) {
     private val rows = LinkedHashMap<Long, JSONObject?>()
     private var serial = 0L
+    val capture = options.optString("capture")
+    val useSource = capture.isNotEmpty() && options.optString("previewCodec") == "source"
 
     @Synchronized fun add(sensor: Long, row: JSONObject) {
         rows[sensor] = if (rows.containsKey(sensor)) null else row
@@ -76,10 +78,16 @@ internal class PreviewEvidence(
 
 /** Plane padding varies between encoders. The input is the existing unrotated Camera2 NV21 copy. */
 internal fun putMonitorPlane(target: ByteBuffer, rowStride: Int, pixelStride: Int, width: Int, height: Int,
-                             input: ByteArray, start: Int, step: Int) {
+                             input: ByteArray, start: Int, step: Int, scratch: ByteArray? = null) {
     val offset = target.position()
     require(width > 0 && height > 0 && rowStride >= (width - 1) * pixelStride + 1 && pixelStride > 0)
     require((height - 1) * rowStride + (width - 1) * pixelStride < target.remaining())
+    if (step == 1 && pixelStride == 1 && rowStride == width) {
+        target.put(input, start, width*height)
+        target.position(offset)
+        return
+    }
+    val span = (width-1)*pixelStride+1
     var src = start
     for (y in 0 until height) {
         val line = offset + y * rowStride
@@ -87,6 +95,18 @@ internal fun putMonitorPlane(target: ByteBuffer, rowStride: Int, pixelStride: In
             target.position(line)
             target.put(input, src, width)
             src += width
+        } else if (scratch != null && span <= scratch.size) {
+            // The U and V buffers may overlap. Preserve every byte outside this plane.
+            if (pixelStride > 1) {
+                target.position(line)
+                target.get(scratch, 0, span)
+            }
+            for (x in 0 until width) {
+                scratch[x*pixelStride] = input[src]
+                src += step
+            }
+            target.position(line)
+            target.put(scratch, 0, span)
         } else {
             for (x in 0 until width) {
                 target.put(line + x * pixelStride, input[src])
@@ -98,10 +118,12 @@ internal fun putMonitorPlane(target: ByteBuffer, rowStride: Int, pixelStride: In
 }
 
 private class PreviewCodec(val mime: String, private val width: Int, private val height: Int,
-                           private val evidence: PreviewEvidence, recordingCodec: String?) : AutoCloseable {
+                           private val evidence: PreviewEvidence, recordingCodec: String?,
+                           private val stats: PreviewStats) : AutoCloseable {
     private val codec: MediaCodec
     private var csd = ByteArray(0)
-    private var bitrate = (width * height * 3).coerceIn(700_000, 3_000_000)
+    private val bitrate = (width * height * 3).coerceIn(700_000, 3_000_000)
+    private val scratch = ByteArray(width)
     private var number = 0L
     private var dropped = 0
     private val metadata = LinkedHashMap<Long, JSONObject>()
@@ -140,14 +162,10 @@ private class PreviewCodec(val mime: String, private val width: Int, private val
             link.sync = false
             runCatching { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
         }
-        val target = (width * height * (if (now < link.congestedUntil) 1 else 3)).coerceIn(700_000, 3_000_000)
-        if (bitrate != target) {
-            bitrate = target
-            runCatching { codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target) }) }
-        }
         drain(link)
         val index = codec.dequeueInputBuffer(0)
         if (index < 0) {
+            stats.encoderSkipped.incrementAndGet()
             check(++dropped < 8)
             return
         }
@@ -157,7 +175,7 @@ private class PreviewCodec(val mime: String, private val width: Int, private val
             val factor = if (i == 0) 1 else 2
             val start = if (i == 0) 0 else width * height + (2 - i)
             putMonitorPlane(plane.buffer, plane.rowStride, plane.pixelStride, width/factor, height/factor,
-                bytes, start, factor)
+                bytes, start, factor, scratch)
         }
         // This PTS is an internal correlation key. Only Camera2 supplies the exposure time.
         val us = SystemClock.elapsedRealtimeNanos() / 1000L
@@ -191,7 +209,7 @@ private class PreviewCodec(val mime: String, private val width: Int, private val
                 meta.put("previewEncodedNs", SystemClock.elapsedRealtimeNanos())
                 meta.put("codec", mime.removePrefix("video/")).put("sequence", number++)
                     .put("key", key).put("previewBitrate", bitrate)
-                link.offer(MonitorFrame(meta, if (key) csd + bytes else bytes, info.presentationTimeUs / 1000))
+                link.offer(MonitorFrame(meta, if (key) csd + bytes else bytes, meta.getLong("previewReadNs") / 1000000, stats))
             } finally {
                 codec.releaseOutputBuffer(index, false)
             }
@@ -207,15 +225,27 @@ private class PreviewCodec(val mime: String, private val width: Int, private val
 /** A separate worker owns the optional encoder. It never holds an ImageReader or recorder buffer. */
 internal class Monitor : AutoCloseable {
     private val worker = ScheduledThreadPoolExecutor(1) { task -> Thread(task, "monitor-codec") }
-    private val busy = AtomicBoolean()
+    private data class Input(val link: Link, val sample: PreviewSample, val protect: Boolean, val hot: Boolean)
+    private val drops = AtomicLong()
+    val skipped get() = drops.get()
+    private val pending = LatestOnly<Input>(worker, { item ->
+        skip(item.sample)
+        item.sample.release()
+    }, { item ->
+        try { encode(item.link, item.sample, item.protect, item.hot) }
+        catch (_: Exception) { skip(item.sample); lower() }
+        finally { item.sample.release() }
+    })
+    private fun skip(sample: PreviewSample) {
+        sample.stats.encoderSkipped.incrementAndGet()
+        drops.incrementAndGet()
+    }
     private var encoder: PreviewCodec? = null
     private var session = -1L
     private var fallback = ""
     private var last = 0L
     private var serial = 0L
     private var current: Link? = null
-    @Volatile var skipped = 0L
-        private set
 
     private var polling: ScheduledFuture<*>? = null
     private fun schedule() {
@@ -243,69 +273,68 @@ internal class Monitor : AutoCloseable {
     }
 
     fun reset() {
+        pending.clear()
         if (!worker.isShutdown) worker.execute { release(); current = null }
     }
 
-    fun offer(link: Link, nv21: ByteArray, w: Int, h: Int, meta: JSONObject, reduce: Boolean,
-              evidence: PreviewEvidence) {
-        if (worker.isShutdown || !busy.compareAndSet(false, true)) {
-            skipped++
-            return
+    fun offer(link: Link, sample: PreviewSample, protect: Boolean, hot: Boolean) {
+        pending.offer(Input(link, sample.retain(), protect, hot))
+    }
+
+    private fun encode(link: Link, sample: PreviewSample, protect: Boolean, hot: Boolean) {
+        val stats = sample.stats
+        if (!link.binary) return skip(sample)
+        if (session != stats.session || link !== current) {
+            release()
+            session = stats.session
+            current = link
+            fallback = ""
+            serial = 0
+            last = 0
         }
-        val bytes = nv21.copyOf()
-        worker.execute {
+        val now = SystemClock.elapsedRealtime()
+        val acquired = sample.readNs/1_000_000
+        val waiting = now < link.congestedUntil
+        val reduce = protect || hot
+        if (now - acquired > 90 || now - last < (if (reduce) 120 else if (waiting) 55 else 0))
+            return skip(sample)
+        last = now
+        val evidence = sample.evidence
+        val w = sample.pixels.w
+        val h = sample.pixels.h
+        val bytes = sample.pixels.nv21
+        val meta = evidence.header(sample.sensorNs, sample.view.rotation)
+            .put("previewReadNs", sample.readNs).put("width", w).put("height", h).put("skipped", skipped)
+        val wanted = meta.optString("requestedPreview")
+        if (reduce || link.forceJpeg || wanted == "jpeg") release()
+        else if (fallback.isEmpty()) {
             try {
-                if (!link.binary) return@execute
-                val generation = meta.getLong("session")
-                if (generation != session || link !== current) {
-                    release()
-                    session = generation
-                    current = link
-                    fallback = ""
-                    serial = 0
-                }
-                val now = SystemClock.elapsedRealtime()
-                if (now - last < (if (reduce) 120 else if (now < link.congestedUntil) 55 else 0)) {
-                    skipped++
-                    return@execute
-                }
-                last = now
-                meta.put("width", w).put("height", h).put("skipped", skipped)
-                val wanted = meta.optString("requestedPreview")
-                if (reduce || link.forceJpeg || wanted == "jpeg") release()
-                else if (fallback.isEmpty()) {
-                    try {
-                        val primary = if (meta.optString("capture").isEmpty()) null else
-                            "video/" + meta.optString("recordingCodec")
-                        val codec = encoder ?: PreviewCodec(if (wanted == "hevc") "video/hevc" else "video/avc",
-                            w, h, evidence, primary).also { encoder = it; schedule() }
-                        codec.offer(bytes, meta, link)
-                        return@execute
-                    } catch (_: Exception) { lower() }
-                }
-                val quality = if (reduce || now < link.congestedUntil) 46 else 72
-                val data = ByteArrayOutputStream()
-                if (YuvImage(bytes, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), quality, data)) {
-                    evidence.reconcile(meta)
-                    meta.put("previewEncodedNs", SystemClock.elapsedRealtimeNanos())
-                    meta.put("codec", "jpeg").put("sequence", serial++).put("key", true)
-                        .put("fallback", when {
-                            reduce -> "正在优先保障录像或控制温度"
-                            link.forceJpeg -> "电脑解码异常"
-                            else -> fallback
-                        })
-                    link.offer(MonitorFrame(meta, data.toByteArray(), now))
-                }
-            } catch (_: Exception) {
-                skipped++
-                lower()
-            } finally {
-                busy.set(false)
-            }
+                val primary = if (evidence.capture.isEmpty()) null else "video/" + meta.optString("recordingCodec")
+                val codec = encoder ?: PreviewCodec(if (wanted == "hevc") "video/hevc" else "video/avc",
+                    w, h, evidence, primary, stats).also { encoder = it; schedule() }
+                if (waiting) meta.put("fallback", "监看网络繁忙，已限制发送帧率")
+                codec.offer(bytes, meta, link)
+                return
+            } catch (_: Exception) { lower() }
         }
+        val data = ByteArrayOutputStream()
+        if (!YuvImage(bytes, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 72, data))
+            return skip(sample)
+        evidence.reconcile(meta)
+        meta.put("previewEncodedNs", SystemClock.elapsedRealtimeNanos())
+        meta.put("codec", "jpeg").put("sequence", serial++).put("key", true)
+            .put("fallback", when {
+                hot -> "温度过高，正在限制监看"
+                protect -> "正在优先保障录像"
+                link.forceJpeg -> link.jpegReason
+                waiting -> "监看网络繁忙，已限制发送帧率"
+                else -> fallback
+            })
+        link.offer(MonitorFrame(meta, data.toByteArray(), acquired, stats))
     }
 
     override fun close() {
+        pending.close()
         if (!worker.isShutdown) worker.execute { release(); current = null }
         worker.shutdown()
     }

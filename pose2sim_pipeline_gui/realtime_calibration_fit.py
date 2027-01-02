@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from dataclasses import dataclass
 from itertools import combinations
+from pathlib import Path
 
 import cv2
 import numpy as np
 
-from .live_geometry import Camera
+if __name__ != "__main__":
+    from .live_geometry import Camera
+
+
+_CHESS_TIMEOUT_S = 3.0
 
 
 @dataclass(frozen=True)
@@ -40,6 +49,47 @@ class Detection:
 
 
 def detect(image, target: Target):
+    """Isolate SB's native search without changing OpenCV for the preview or recorder."""
+    if target.kind != "chess":
+        return _detect_board(image, target)
+    if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3 or not image.size:
+        raise ValueError("棋盘格画面格式不完整，请等待下一帧")
+    h, w = image.shape[:2]
+    command = [
+        sys.executable, "-IB", str(Path(__file__).resolve()), "--chess",
+        str(h), str(w), str(target.rows), str(target.cols), str(target.mm),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            input=image.tobytes(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_CHESS_TIMEOUT_S,
+            check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0),
+            env=dict(os.environ, OPENCV_OPENCL_RUNTIME="disabled", OPENBLAS_NUM_THREADS="1"),
+        )
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict):
+            raise ValueError
+        if "error" not in data:
+            xyz, uv = np.asarray(data["xyz"], float), np.asarray(data["uv"], float)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("棋盘格识别超时，已保留此前板位。请让板面完整、清晰后重试") from exc
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("棋盘格识别中断，已保留此前板位。请重试或改用其他标定方法") from exc
+    if "error" in data:
+        raise ValueError(data["error"])
+    count = target.rows * target.cols
+    if (xyz.shape != (count, 3) or uv.shape != (count, 2)
+            or not np.isfinite(xyz).all() or not np.isfinite(uv).all()):
+        raise ValueError("角点不完整，请让整块棋盘格入画后重试")
+    return Detection(xyz, uv)
+
+
+def _detect_board(image, target: Target):
     """Use the same board dimensions and dictionary as checkerboard.py."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     size = (target.cols, target.rows)
@@ -460,3 +510,20 @@ def fit_motion(intrinsics, samples, baseline_m=None):
         origin=a,
         axes="first_camera_back_right_up",
     )
+
+
+if __name__ == "__main__":
+    # Read just one original BGR frame from the private pipe. No image files,
+    # video sources, Qt application or device handles are opened here.
+    if len(sys.argv) != 7 or sys.argv[1] != "--chess":
+        raise SystemExit(2)
+    cv2.ocl.setUseOpenCL(False)
+    cv2.setNumThreads(1)
+    h, w, rows, cols = map(int, sys.argv[2:6])
+    pixels = np.frombuffer(sys.stdin.buffer.read(), np.uint8).reshape(h, w, 3)
+    try:
+        detection = _detect_board(pixels, Target("chess", cols, rows, float(sys.argv[6])))
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}))
+    else:
+        print(json.dumps({"xyz": detection.xyz.tolist(), "uv": detection.uv.tolist()}, allow_nan=False))

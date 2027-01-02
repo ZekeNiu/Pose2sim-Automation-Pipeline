@@ -8,79 +8,110 @@ import android.os.SystemClock
 import android.util.Size
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
-import org.json.JSONObject
 
-/** The bitmap is an independent snapshot. The NV21 bytes are borrowed only during onPreview. */
+/** A frame owns one buffer until both the encoder and the local display have let go. */
+internal class PreviewSample(
+    val pixels: PreviewPixels, val view: FocusFrame, val sensorNs: Long, val readNs: Long,
+    val evidence: PreviewEvidence, val stats: PreviewStats, private val pool: java.util.Queue<PreviewPixels>
+) {
+    private val clients = java.util.concurrent.atomic.AtomicInteger(1)
+    fun retain(): PreviewSample { clients.incrementAndGet(); return this }
+    fun release() { if (clients.decrementAndGet() == 0) pool.offer(pixels) }
+}
+
 internal class CameraPreview(
-    val size: Size,
+    val size: Size, fps: Int,
     private val handler: Handler,
     private val transform: () -> FocusFrame,
     private val wanted: () -> Boolean,
     private val bitmapWanted: () -> Boolean,
     private val evidence: PreviewEvidence,
-    private val onPreview: (Bitmap?, ByteArray, Int, Int, FocusFrame, JSONObject) -> Unit
+    private val stats: PreviewStats,
+    private val onPreview: (PreviewSample, Boolean) -> Unit,
+    private val onBitmap: (Bitmap, FocusFrame, PreviewStats) -> Unit,
+    private val protect: () -> Boolean
 ) : AutoCloseable {
-    private val pixels = PreviewPixels(size.width, size.height)
     private val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
     val surface = reader.surface
-    private val worker = Executors.newSingleThreadExecutor()
-    private var nextNs = 0L
-    @Volatile private var converting = false
+    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "motionlab-viewfinder") }
+    private val cadence = PreviewCadence(fps)
+    // Capture, encoder and display can have 1 + 2 + 2 distinct images at once.
+    private val pool = java.util.concurrent.ArrayBlockingQueue<PreviewPixels>(5)
+    private var allocated = 0
+    private val colors by lazy { IntArray(size.width * size.height) }
     @Volatile private var retired = false
+
+    private val display = LatestOnly<PreviewSample>(worker, {
+        stats.screenSkipped.incrementAndGet()
+        it.release()
+    }) { sample ->
+        try {
+            if (!retired && bitmapWanted()) {
+                val image = sample.pixels.snapshot(sample.view.rotation, colors)
+                if (!retired) onBitmap(image, sample.view, stats) else image.recycle()
+            } else stats.screenSkipped.incrementAndGet()
+        } catch (_: Exception) {
+            stats.screenSkipped.incrementAndGet()
+        } finally {
+            sample.release()
+        }
+    }
 
     init {
         reader.setOnImageAvailableListener({ source ->
             if (retired) return@setOnImageAvailableListener
+            var owned: PreviewPixels? = null
             try {
-                // Drain even when hidden or busy. No Image is retained across threads.
-                val frame = source.acquireLatestImage() ?: return@setOnImageAvailableListener
-                val sensor = frame.timestamp
-                frame.use {
+                // Always drain. Release the camera output before any user of a copied frame can run.
+                val sample = (source.acquireLatestImage() ?: return@setOnImageAvailableListener).use { image ->
                     val now = SystemClock.elapsedRealtimeNanos()
-                    if (converting || now < nextNs || !wanted()) return@setOnImageAvailableListener
-                    // Keep the 30 Hz cadence with a little tolerance for arrival jitter.
-                    nextNs = maxOf(nextNs + 33_333_333L, now + 28_000_000L)
-                    frame.planes.forEachIndexed { index, plane ->
+                    stats.images.mark(now)
+                    if (!wanted()) return@setOnImageAvailableListener
+                    val sensor = image.timestamp
+                    if (!cadence.accept(sensor, now)) {
+                        stats.cadenceSkipped.incrementAndGet()
+                        return@setOnImageAvailableListener
+                    }
+                    val pixels = pool.poll() ?: if (allocated < 5) {
+                        allocated++
+                        PreviewPixels(size.width, size.height)
+                    } else {
+                        stats.captureSkipped.incrementAndGet()
+                        return@setOnImageAvailableListener
+                    }
+                    owned = pixels
+                    image.planes.forEachIndexed { index, plane ->
                         pixels.copyPlane(index, plane.buffer, plane.rowStride, plane.pixelStride)
                     }
+                    PreviewSample(pixels, transform(), sensor, now, evidence, stats, pool)
                 }
-                converting = true
-                val read = SystemClock.elapsedRealtimeNanos()
-                worker.execute { publish(sensor, read) }
+                owned = null
+                try {
+                    if (!retired) {
+                        stats.accepted.incrementAndGet()
+                        if (bitmapWanted()) display.offer(sample.retain())
+                        onPreview(sample, protect())
+                    }
+                } finally { sample.release() }
             } catch (_: Exception) {
-                // A failed copy or closing reader must not stop the camera.
-            }
+                stats.captureSkipped.incrementAndGet()
+            } finally { owned?.let(pool::offer) }
         }, handler)
-    }
-
-    private fun publish(sensor: Long, read: Long) {
-        try {
-            if (retired) return
-            val frame = transform()
-            val bitmap = if (bitmapWanted()) pixels.snapshot(frame.rotation) else null
-            if (retired) bitmap?.recycle()
-            else onPreview(bitmap, pixels.nv21, size.width, size.height, frame,
-                evidence.header(sensor, frame.rotation).put("previewReadNs", read))
-        } catch (_: Exception) {
-            // A retired preview consumer must never terminate a recording.
-        } finally {
-            converting = false
-        }
     }
 
     override fun close() {
         retired = true
+        display.close()
         worker.shutdown()
         reader.setOnImageAvailableListener(null, null)
         if (!handler.post { reader.close() }) reader.close()
     }
 }
 
-/** One reusable NV21 and ARGB buffer per preview stream. */
-internal class PreviewPixels(private val w: Int, private val h: Int) {
+/** Pooled unrotated pixels, with one reusable colour buffer per display worker. */
+internal class PreviewPixels(val w: Int, val h: Int) {
     init { require(w > 0 && h > 0 && w % 2 == 0 && h % 2 == 0) }
     val nv21 = ByteArray(w * h * 3 / 2)
-    private val colors = IntArray(w * h)
     private var row = ByteArray(w)
 
     fun copyPlane(index: Int, data: ByteBuffer, rowStride: Int, pixelStride: Int) {
@@ -89,6 +120,12 @@ internal class PreviewPixels(private val w: Int, private val h: Int) {
         val columns = w / step
         val span = (columns - 1) * pixelStride + 1
         val start = data.position()
+        if (index == 0 && pixelStride == 1 && rowStride == w) {
+            require(data.remaining() >= w * h)
+            data.get(nv21, 0, w * h)
+            data.position(start)
+            return
+        }
         // The last row may end immediately after its last pixel.
         require(rowStride >= span && data.remaining() >= (h / step - 1) * rowStride + span)
         if (span > row.size) row = ByteArray(span)
@@ -109,7 +146,7 @@ internal class PreviewPixels(private val w: Int, private val h: Int) {
         data.position(start)
     }
 
-    fun snapshot(rotation: Int): Bitmap {
+    fun snapshot(rotation: Int, colors: IntArray = IntArray(w*h)): Bitmap {
         val start: Int
         val across: Int
         val down: Int

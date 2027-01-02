@@ -151,7 +151,7 @@ class LabWindow(TrialFlow, QMainWindow):
         rail = col(
             box(logo, label("MotionLab", "brand"), None, gap=5),
             12,
-            btn("实时监看", self.open_monitor, "cam", True),
+            btn("实时监控", self.open_monitor, "cam", True),
             7,
             *self.nav,
             None,
@@ -210,7 +210,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.placement = LayoutPage()
         self.placement.proceed.connect(self.continue_layout)
         self.placement.changed.connect(self.layout_edited)
-        self.video_tabs, self.video_buttons = tabs(["现场采集", "已有录像"], lambda i: self.video_mode(0 if i else 2))
+        self.video_tabs, self.video_buttons = tabs(["现场采集", "导入录像"], lambda i: self.video_mode(0 if i else 2))
         self.devices_btn = self.video_buttons[0]
         self.to_video = btn("添加录像", self.after_calibration, "next", True)
         self.cal_order = label("", "status")
@@ -238,7 +238,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.live_notice = label("", "status")
         self.live_notice.setSizePolicy(self.status.sizePolicy())
         self.live_stop = btn("结束全部录像", self.end_live, "stop", True)
-        self.live_bar = box((self.live_notice,1), btn("返回监看",self.open_monitor,"cam"),self.live_stop)
+        self.live_bar = box((self.live_notice,1), btn("返回实时监控",self.open_monitor,"cam"),self.live_stop)
         self.live_bar.hide()
         self.live_review = btn("实时数据", self.open_live_review, "pulse", kind="flat")
         self.live_review.hide()
@@ -443,14 +443,14 @@ class LabWindow(TrialFlow, QMainWindow):
         if n == 2:
             self.force.read_result()
 
-    def open_monitor(self, *, project=False, sources=(), with_data=False):
+    def open_monitor(self, *, project=False, sources=(), with_data=False, embedded=False):
         try:
             if self.mobile.control is None:
                 raise ValueError("采集设置未能读取，请检查工作区中的采集记录。")
             if self.monitor is None:
                 from .realtime_monitor import Monitor
                 self.monitor = Monitor(self)
-            self.monitor.enter(project, sources, with_data)
+            self.monitor.enter(project, sources, with_data, embedded=embedded)
         except (OSError, RuntimeError, ValueError, ImportError) as exc:
             self.alert(str(exc))
 
@@ -785,7 +785,7 @@ class LabWindow(TrialFlow, QMainWindow):
         self.change_trial()
         self.prefs.setValue("recent", w.name)
         self.prefs.sync()
-        self.message("已打开　" + self.current_project)
+        self.message("")
 
     def change_trial(self):
         if not self.trials.currentData():
@@ -842,8 +842,8 @@ class LabWindow(TrialFlow, QMainWindow):
         self.cameras.addWidget(
             scroll(
                 col(
-                    box(btn("返回手机采集", lambda: self.video_mode(2), "prev", kind="flat"), None),
-                    note("进入实时监看后可独立开始和结束录像。关闭监看窗口仍可在主窗口停录。"),
+                    box(btn("返回现场采集", lambda: self.video_mode(2), "prev", kind="flat"), None),
+                    note("关闭独立窗口后仍可在主窗口停录。"),
                     self.device_picker,
                     self.device_order,
                     self.addresses,
@@ -1218,7 +1218,7 @@ class LabWindow(TrialFlow, QMainWindow):
             "实时空间标定",
             "实时运动数据",
         ]
-        selector = combo(list(zip(["入门","安装与迁移","手机采集","实时监看与录像","人体标定","受力",
+        selector = combo(list(zip(["入门","安装与迁移","手机采集","实时监控与录像","人体标定","受力",
                                     "标点","关节指标","校准维护","手机远程控制","实时空间标定","实时运动数据"],topics)))
         selector.setAccessibleName("使用指南目录")
         selector.currentIndexChanged.connect(open_topic)

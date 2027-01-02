@@ -10,8 +10,8 @@ android {
         applicationId 'cn.motionlab.capture'
         minSdk 29
         targetSdk 36
-        versionCode 150
-        versionName '0.15.0'
+        versionCode 160
+        versionName '0.16.0'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

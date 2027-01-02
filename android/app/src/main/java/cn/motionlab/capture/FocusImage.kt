@@ -17,6 +17,7 @@ internal class FocusImage(context: Context) : ImageView(context) {
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val bounds = RectF()
     private var enabledForFocus = false
+    private var awaitingDraw: PreviewStats? = null
 
     init {
         scaleType = ScaleType.FIT_CENTER
@@ -25,7 +26,9 @@ internal class FocusImage(context: Context) : ImageView(context) {
         controls(null, false)
     }
 
-    fun showFrame(bitmap: Bitmap, view: FocusFrame) {
+    fun showFrame(bitmap: Bitmap, view: FocusFrame, stats: PreviewStats? = null) {
+        awaitingDraw?.screenSkipped?.incrementAndGet()
+        awaitingDraw = stats
         if (view != current) {
             cancelLongPress()
             touch = null
@@ -36,6 +39,8 @@ internal class FocusImage(context: Context) : ImageView(context) {
     }
 
     fun clearFrame() {
+        awaitingDraw?.screenSkipped?.incrementAndGet()
+        awaitingDraw = null
         cancelLongPress()
         current = null
         touch = null
@@ -91,6 +96,8 @@ internal class FocusImage(context: Context) : ImageView(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        awaitingDraw?.screen?.mark()
+        awaitingDraw = null
         if (!enabledForFocus) return
         val state = focus ?: return
         val (u, v) = state.point(current ?: return) ?: return

@@ -60,7 +60,7 @@ class CaptureService : Service() {
     private var foreground = false
 
     internal var refresh: (() -> Unit)? = null
-    @Volatile internal var frame: ((Bitmap, FocusFrame) -> Unit)? = null
+    @Volatile internal var frame: ((Bitmap, FocusFrame, PreviewStats) -> Unit)? = null
     @Volatile internal var focusState: FocusState? = null
         private set
     @Volatile internal var paused = false
@@ -81,6 +81,7 @@ class CaptureService : Service() {
         private set
     internal val scan get() = scanning
     internal val paired get() = peer != null
+    internal val usbTest get() = link?.usbTest == true
     internal val remembered get() = identity.remembered
     internal val active get() = foreground
     internal val status get() = current
@@ -90,12 +91,27 @@ class CaptureService : Service() {
 
     override fun onBind(intent: Intent?) = LocalBinder()
 
+    internal fun usbIssue(): String? {
+        if (!usbAvailable(state, scanning, invitation != null || link?.requestedNetwork == true,
+                closing || cameraOpening || paused || link?.returning == true))
+            return "请在待机、未回传且未使用临时网络请求时开启 USB 测试"
+        val endpoint = identity.load() ?: return "请先正常连接并配对电脑"
+        if (identity.previous(endpoint.pin)?.optString("state") in inFlight)
+            return "请先正常打开应用，核对上次采集状态"
+        return null
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PERMISSION_GRANTED) {
             stopSelf()
             return START_NOT_STICKY
         }
         val action = intent?.action
+        val usb = action == UsbTestActivity.ACTION
+        if (usb && usbIssue() != null) {
+            if (!foreground) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         notifications.createNotificationChannel(NotificationChannel("capture", "现场采集", NotificationManager.IMPORTANCE_LOW))
         val mask = if (Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
             (if (mic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) else 0
@@ -112,6 +128,13 @@ class CaptureService : Service() {
             if (recorder == null) initialize()
             if (state !in inFlight && invitation == null) {
                 if (action == "scan") beginScan()
+                else if (usb && !usbTest) {
+                    val controller = checkNotNull(identity.load())
+                    detach()
+                    restore(controller)
+                    attach(controller, true)
+                    preview()
+                }
                 else if (link == null && !scanning) {
                     val controller = identity.load()
                     if (controller != null) {
@@ -157,8 +180,13 @@ class CaptureService : Service() {
             },
             { !paused && ((!hidden && frame != null) || link?.wantsPreview == true) },
             { (!hidden && frame != null) || (link?.wantsPreview == true && link?.binary != true) },
-            { bitmap, nv21, w, h, view, meta, evidence ->
-                if (generation == gen && !paused) process(bitmap, nv21, w, h, view, gen, meta, evidence)
+            { sample, protect ->
+                if (generation == gen && !paused && recorder?.previewStats === sample.stats)
+                    process(sample, gen, protect)
+            },
+            { bitmap, view, stats ->
+                if (generation == gen && !paused && recorder?.previewStats === stats)
+                    display(bitmap, view, stats, gen)
             },
             { _, _, _ -> main.post { if (generation == gen) changed() } },
             { focus -> main.post {
@@ -205,43 +233,51 @@ class CaptureService : Service() {
             .put("audio", false).put("stabilize", false).put("lockFocus", false).put("lockExposure", false))
     }
 
-    private fun process(bitmap: Bitmap?, nv21: ByteArray, width: Int, height: Int, view: FocusFrame,
-                        gen: Int, meta: JSONObject, evidence: PreviewEvidence) {
-        // Keep at most one UI update and one scan/network job in flight. The local
-        // view never waits for a JPEG, the network or a QR decode.
-        if (bitmap != null && !hidden && frame != null && drawing.compareAndSet(false, true)) {
+    private fun display(bitmap: Bitmap, view: FocusFrame, stats: PreviewStats, gen: Int) {
+        if (!hidden && frame != null && drawing.compareAndSet(false, true)) {
             main.post {
-                try { if (gen == generation && !paused && !hidden) frame?.invoke(bitmap, view) }
+                try {
+                    if (gen == generation && !paused && !hidden && recorder?.previewStats === stats)
+                        frame?.invoke(bitmap, view, stats)
+                }
                 finally { drawing.set(false) }
             }
+        } else stats.screenSkipped.incrementAndGet()
+        // Only older controllers receive a rotated JPEG through the control socket.
+        val remote = link ?: return
+        if (scanner != null || !remote.wantsPreview || remote.binary || images.isShutdown) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastImage < 200 || !decoding.compareAndSet(false, true)) return
+        lastImage = now
+        images.execute {
+            try {
+                val bytes = ByteArrayOutputStream()
+                if (remote === link && !remote.binary && remote.wantsPreview && !paused &&
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 75, bytes)) remote.frame(bytes.toByteArray())
+            } catch (_: Exception) {
+                stats.encoderSkipped.incrementAndGet()
+            } finally { decoding.set(false) }
         }
+    }
+
+    private fun process(sample: PreviewSample, gen: Int, protect: Boolean) {
         val scan = scanner
-        val remote = link
-        if (scan == null && remote?.wantsPreview != true) return
-        if (scan == null && remote != null && remote.binary) {
-            if (meta.optString("capture") != (if (state in inFlight) id else "")) return
-            if (meta.optString("requestedPreview") == "source" && meta.optString("capture").isNotEmpty()
-                && !remote.forceJpeg) return
-            monitor.offer(remote, nv21, width, height, meta,
-                thermal >= PowerManager.THERMAL_STATUS_SEVERE || meta.optBoolean("protect"), evidence)
+        if (scan == null) {
+            val remote = link?.takeIf { it.binary } ?: return
+            if (sample.evidence.capture != (if (state in inFlight) id else "")) return
+            if (sample.evidence.useSource && !remote.forceJpeg) return
+            monitor.offer(remote, sample, protect, thermal >= PowerManager.THERMAL_STATUS_SEVERE)
             return
         }
         val now = SystemClock.elapsedRealtime()
-        if (now - lastImage < (if (scan == null) 200 else 110) ||
-            images.isShutdown || !decoding.compareAndSet(false, true)) return
+        if (now - lastImage < 110 || images.isShutdown || !decoding.compareAndSet(false, true)) return
         lastImage = now
-        val luma = if (scan == null) null else nv21.copyOf(width * height)
+        val width = sample.pixels.w
+        val height = sample.pixels.h
+        val luma = sample.pixels.nv21.copyOf(width * height)
         images.execute {
             try {
-                if (scan == null) {
-                    if (remote != null && remote === link && remote.wantsPreview) {
-                        val bytes = ByteArrayOutputStream()
-                        if (bitmap?.compress(Bitmap.CompressFormat.JPEG, 75, bytes) == true && !paused)
-                            remote.frame(bytes.toByteArray())
-                    }
-                    return@execute
-                }
-                val destination = scan.read(checkNotNull(luma), width, height, now) { enlarge ->
+                val destination = scan.read(luma, width, height, now) { enlarge ->
                     main.post { if (scanner === scan && gen == generation) recorder?.scanZoom(enlarge) }
                 } ?: return@execute
                 main.post {
@@ -347,6 +383,9 @@ class CaptureService : Service() {
         val out = JSONObject(current.toString())
         thermal = power.currentThermalStatus
         return out.put("type", "status").put("caps", caps)
+            .put("appVersion", BuildConfig.VERSION_NAME).put("versionCode", BuildConfig.VERSION_CODE)
+            .put("previewProtocol", 2).put("previewStats", recorder?.previewStats?.describe())
+            .put("usbTest", usbTest).put("transport", if (usbTest) "usb_test" else "lan")
             .put("remote", true).put("controls", controls).put("commandResult", response)
             .put("hidden", hidden).put("dim", dim).put("thermal", thermal)
             .put("viewConfig", viewConfig).put("focusMessage", focusState?.message)
@@ -359,8 +398,8 @@ class CaptureService : Service() {
             .put("battery", battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
     }
 
-    private fun attach(to: Endpoint) {
-        note = "正在连接  ${to.host}"
+    private fun attach(to: Endpoint, usb: Boolean = false) {
+        note = if (usb) "正在连接 USB 测试" else "正在连接  ${to.host}"
         lateinit var session: Link
         fun received(block: () -> Unit) {
             main.post { if (link === session) block() }
@@ -374,7 +413,7 @@ class CaptureService : Service() {
                 changed()
             } },
             { obj -> received { control(obj) } },
-            { text -> received { transfer = text; refresh?.invoke() } })
+            { text -> received { transfer = text; refresh?.invoke() } }, if (usb) to else null)
         link = session
         session.run(to)
         changed()
@@ -413,7 +452,7 @@ class CaptureService : Service() {
                     previewOpen = false
                     viewConfig = null
                     monitor.reset()
-                    link?.clearPreview()
+                    link?.newCamera()
                     focusState = null
                     val settings = obj.getJSONObject("config")
                     settings.put("capture", requested).put("device", identity.device)
@@ -488,7 +527,7 @@ class CaptureService : Service() {
             cameraOpening = true
             previewOpen = true
             focusState = null
-            link?.clearPreview()
+            link?.newCamera()
             monitor.reset()
             recorder?.prepare(options.put("capture", "").put("device", identity.device).put("audio", false))
             return "正在应用取景参数，请核对设备回报"

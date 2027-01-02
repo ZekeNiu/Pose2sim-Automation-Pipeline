@@ -504,11 +504,18 @@ def replay_batches(options, ids, stop, log):
             yield Batch(frame.index, common, frames, first.fps, skew, reason)
 
 
-def _open_camera(source, fps, size):
+def _open_camera(source, fps, size, *, software_msmf=False):
     import cv2
 
     if str(source).isdigit():
-        capture = cv2.VideoCapture(int(source))
+        if software_msmf and cv2.CAP_MSMF <= int(source) < cv2.CAP_MSMF + 100:
+            # Keep the same backend and index, bypass the failed graphics device.
+            capture = cv2.VideoCapture(
+                int(source) - cv2.CAP_MSMF, cv2.CAP_MSMF,
+                [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_NONE],
+            )
+        else:
+            capture = cv2.VideoCapture(int(source))
         if size:
             capture.set(cv2.CAP_PROP_FRAME_WIDTH, size[0])
             capture.set(cv2.CAP_PROP_FRAME_HEIGHT, size[1])
